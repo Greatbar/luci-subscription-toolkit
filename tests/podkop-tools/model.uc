@@ -33,6 +33,18 @@ let parsed = parse_provider(sprintf('%J', [profile]));
 assert(length(parsed.nodes) == 1 && parsed.nodes[0].name == profile.remarks, 'provider_names');
 let uri = proxy_uri(parsed.nodes[0]);
 assert(decode(split(uri, '#')[1]) == profile.remarks, 'utf8_fragment_roundtrip');
+profile.outbounds[0].streamSettings = { network: 'grpc', security: 'tls',
+    grpcSettings: { serviceName: 'test' }, tlsSettings: { serverName: '' } };
+let empty_sni = parse_provider(sprintf('%J', [profile])).nodes[0];
+assert(!('server_name' in empty_sni.outbound.tls), 'empty_sni_matches_native_outbound');
+assert(index(proxy_uri(empty_sni), 'sni=') < 0, 'empty_sni_is_omitted_from_uri');
+delete profile.outbounds[0].streamSettings.tlsSettings.serverName;
+let default_sni = parse_provider(sprintf('%J', [profile])).nodes[0];
+assert(canonical(empty_sni.outbound) == canonical(default_sni.outbound), 'absent_sni_uses_same_default');
+profile.outbounds[0].streamSettings.tlsSettings.serverName = 'localhost';
+let explicit_sni = parse_provider(sprintf('%J', [profile])).nodes[0];
+assert(explicit_sni.outbound.tls.server_name == 'localhost' && index(proxy_uri(explicit_sni), 'sni=localhost') >= 0,
+    'explicit_sni_is_preserved');
 let metrics = { http_code: 200, size_download: 1048576, time_starttransfer: 1, time_total: 3 };
 assert(sample(metrics, 28, 4194304, 262144, 0.5).mbps > 4, 'time_bound_partial_valid');
 metrics.size_download = 100;

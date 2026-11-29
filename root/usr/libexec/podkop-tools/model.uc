@@ -44,7 +44,9 @@ function parse_provider(raw) {
             if (index(['none', 'tls', 'reality'], security) < 0) { push(skipped, 'unsupported_security'); continue; }
             if (security != 'none') {
                 let tls = (security == 'reality' ? stream.realitySettings : stream.tlsSettings) ?? {};
-                out.tls = { enabled: true, server_name: tls.serverName ?? '' };
+                out.tls = { enabled: true };
+                // Podkop omits an empty SNI so sing-box can use the server address.
+                if ((tls.serverName ?? '') !== '') out.tls.server_name = tls.serverName;
                 if (tls.fingerprint) out.tls.utls = { enabled: true, fingerprint: tls.fingerprint };
                 if (tls.alpn) out.tls.alpn = tls.alpn;
                 if (tls.allowInsecure) out.tls.insecure = true;
@@ -105,7 +107,7 @@ function proxy_uri(node) {
     let o = node.outbound, query = { encryption: 'none', type: o.transport?.type ?? 'tcp', security: o.tls?.reality ? 'reality' : o.tls?.enabled ? 'tls' : 'none' };
     if (o.flow) query.flow = o.flow;
     if (o.tls?.enabled) {
-        query.sni = o.tls.server_name;
+        if ((o.tls.server_name ?? '') !== '') query.sni = o.tls.server_name;
         if (o.tls.utls?.enabled) query.fp = o.tls.utls.fingerprint;
         if (o.tls.alpn) query.alpn = join(',', o.tls.alpn);
         if (o.tls.insecure) query.allowInsecure = '1';

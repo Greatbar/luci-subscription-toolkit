@@ -57,7 +57,7 @@
     "source": "root/usr/libexec/podkop-tools/model.uc",
     "target": "usr/libexec/podkop-tools/model.uc",
     "mode": 420,
-    "sha256": "785acac128eca37f081c02f3cfa5b03dac0b64faf25ee44942fee0eb50031204"
+    "sha256": "caac6d6e98301ccef46fa1cfcb9389e16f199c46b455b6d0e706a66d48b5642c"
   },
   {
     "source": "root/usr/libexec/podkop-tools/task",
