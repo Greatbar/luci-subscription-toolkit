@@ -9,7 +9,11 @@ const fs = require('node:fs');
  try {
  const page=await browser.newPage({ignoreHTTPSErrors:true,viewport:{width:1440,height:1000}});
  const methods=[],batchTokens=[],errors=[];
+ let serversModuleLoaded=false;
  page.on('pageerror',e=>errors.push(e.message));
+ page.on('response',response=>{
+   if(new URL(response.url()).pathname.endsWith('/view/podkop-tools/servers-v3.js')&&response.ok())serversModuleLoaded=true;
+ });
  page.on('request',r=>{
    if(!r.url().includes('/ubus'))return;
    try {
@@ -28,6 +32,7 @@ const fs = require('node:fs');
  await page.locator('[name=luci_password]').fill('PodkopLabOnly123');
  await page.locator('button.cbi-button-positive').click();
  await page.getByRole('heading',{name:'Серверы и подписка',exact:true}).waitFor();
+ assert.ok(serversModuleLoaded,'the Servers tab loads the current module at its new URL');
  errors.length=0;
  const read=(token='')=>page.evaluate(async token=>{const rpc=await L.require('rpc');return rpc.declare({object:'podkop-tools',method:'status',params:['token'],expect:{}})(token);},token);
  const baseline=await read();assert.equal(baseline.nodes.length,11);assert.equal(baseline.nodes.find(n=>n.selected).name,'Латвия');
@@ -93,7 +98,7 @@ const fs = require('node:fs');
  let actual=await read();assert.equal(actual.selected_id,baseline.selected_id);
  assert.ok(actual.nodes[0].test.latency_at);assert.ok(actual.nodes[0].test.service.at);
  assert.equal(actual.nodes[0].test.latency_stale,false);assert.equal(actual.nodes[0].test.service.stale,false);
- assert.ok(!methods.some(m=>['select','apply','seed'].includes(m)));
+ assert.ok(!methods.some(m=>['select','apply','apply_prepared','seed'].includes(m)));
  console.log('PASS real RPC: latency/service, cleanup, unchanged Selector');
  const start=Date.now(), quick=page.getByRole('button',{name:'Проверить задержку всех серверов',exact:true});
  await quick.click();
@@ -114,7 +119,7 @@ const fs = require('node:fs');
  fixture.compatibility.warnings=['untested_versions'];
  fixture.compatibility.versions={openwrt:'25.12.5',podkop:'0.7.24',sing_box:'1.14.4'};
  let failId=fixture.nodes[0].id,delay=0;
- const batches=[];
+ const batches=[],preparedVersions=[];
  await page.route('**/ubus/**',async route=>{
    const input=route.request().postDataJSON(),items=Array.isArray(input)?input:[input];
    if(!items.every(item=>item.params?.[1]==='podkop-tools'))return route.continue();
@@ -123,6 +128,7 @@ const fs = require('node:fs');
      if(kind==='status') {
        const snapshot=structuredClone(fixture);
        if(params.token&&snapshot.batch?.token!==params.token)snapshot.batch=null;
+       if(snapshot.apply_result?.token!==params.token)delete snapshot.apply_result;
        replies.push({jsonrpc:'2.0',id:item.id,result:[0,snapshot]});
      } else if(kind==='batch') {
        assert.equal(fixture.busy,false);fixture.busy=true;batches.push(params);
@@ -153,6 +159,11 @@ const fs = require('node:fs');
      } else if(kind==='cancel') {
        assert.equal(params.token,fixture.batch.token);fixture.batch.state='cancelled';fixture.busy=false;
        replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true}]});
+     } else if(kind==='apply_prepared') {
+       assert.match(params.token,/^[0-9a-f]{64}$/);
+       preparedVersions.push(params.version);
+       fixture.apply_result={token:params.token,ok:false,error:'busy'};
+       replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,queued:true}]});
      } else {assert.equal(kind,'fetch');replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,queued:true}]});}
    }
    await route.fulfill({contentType:'application/json',body:JSON.stringify(Array.isArray(input)?replies:replies[0])});
@@ -165,7 +176,7 @@ const fs = require('node:fs');
  assert.equal(await page.locator('.stk-dashboard').getByText('Совместимость',{exact:true}).count(),0);
  await routing.click();
  const diagnostics=page.locator('.stk-dashboard details').filter({has:routing}).first();
- await diagnostics.getByText('Ответ сайта',{exact:true}).waitFor();
+ await diagnostics.getByText('Проверка связи по HTTPS',{exact:true}).waitFor();
  assert.equal(await diagnostics.getByText('Неудачные пробы',{exact:true}).isVisible(),false);
  assert.equal(await diagnostics.getByText('Пауза до',{exact:true}).isVisible(),false);
  await page.setViewportSize({width:997,height:900});
@@ -176,6 +187,31 @@ const fs = require('node:fs');
  await page.screenshot({path:dir+'/diagnostics-mobile.png',fullPage:true});
  await page.evaluate(()=>document.documentElement.removeAttribute('data-darkmode'));
  await routing.click();
+ const originalPending=fixture.pending, originalVersion=fixture.pending_version, originalApplyError=fixture.last_apply_error;
+ fixture.fetch_stage_error=null;
+ const shownVersion='d'.repeat(64);
+ Object.assign(fixture,{pending:true,pending_confirmable:true,pending_stale:false,pending_version:shownVersion,pending_count:3,
+   pending_verified_at:Math.floor(Date.now()/1000),last_apply_error:'pending_changed'});
+ const rotatedNotice=notice.getByText('Подписка изменилась во время проверки',{exact:true});
+ await rotatedNotice.waitFor();
+ assert.equal(await page.getByRole('button',{name:'Применить изменения',exact:true}).isEnabled(),true);
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,'apply notice fits mobile width');
+ await page.getByRole('button',{name:'Применить изменения',exact:true}).click();
+ const confirmation=page.getByRole('dialog');
+ await confirmation.getByText('Серверов',{exact:true}).waitFor();
+ assert.equal(await confirmation.getByText('3',{exact:true}).count(),1);
+ assert.ok(!(await confirmation.innerText()).includes(shownVersion),'the hash is internal to this confirmation');
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,'confirmation fits mobile width');
+ fixture.pending_version='e'.repeat(64);fixture.last_apply_error=null;
+ await rotatedNotice.waitFor({state:'hidden'});
+ await Promise.all([
+   page.waitForResponse(response=>response.url().includes('/ubus')&&response.request().postData()?.includes('"apply_prepared"')),
+   confirmation.getByRole('button',{name:'Применить',exact:true}).click()
+ ]);
+ assert.deepEqual(preparedVersions,[shownVersion]);
+ await page.getByText('Роутер занят. Повторите применение после завершения задания.',{exact:true}).waitFor();
+ fixture.pending=originalPending;fixture.pending_version=originalVersion;fixture.last_apply_error=originalApplyError;
+ await rotatedNotice.waitFor({state:'hidden'});
  await page.setViewportSize({width:1440,height:1000});
  await page.getByText('Статистика HTTPS',{exact:true}).click();
  await page.locator('.stk-dashboard svg[role=img]').first().waitFor();

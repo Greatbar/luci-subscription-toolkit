@@ -23,6 +23,7 @@
           "seed",
           "fetch",
           "apply",
+          "apply_prepared",
           "select",
           "speed",
           "latency",

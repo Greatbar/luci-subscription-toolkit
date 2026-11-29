@@ -224,6 +224,45 @@ print(snapshot_version(reconcile(accepted.nodes, parsed.nodes, hash)));
         record('verified_apply_uses_a_single_fresh_candidate_and_preserves_selection',
                not public()['pending'] and public()['selected_id']==selected and pid()!=old_pid and
                next(n['outbound']['server_port'] for n in read('/etc/podkop-tools/state.json')['nodes'] if n['name']=='Швеция')==14504)
+
+        selected=reset((14501,14502,14503,14504,14505))
+        change('Швеция',14504);task('fetch');approved=public()['pending_version']
+        change('Швеция',14505);task('fetch');ready=public();version=ready['pending_version']
+        before=fingerprint();old_pid=pid()
+        record('prepared_apply_displays_fresh_version_for_confirmation',ready['pending_confirmable'] and version!=approved)
+        missing=dex('/usr/libexec/podkop-tools/task','apply-prepared',check=False)
+        changed=task('apply-prepared',approved,check=False)
+        record('prepared_apply_requires_exact_explicit_approval',missing.returncode!=0 and not changed['ok'] and
+               changed['error']=='pending_changed' and public()['last_apply_error']=='pending_changed' and
+               public()['pending_version']==version and fingerprint()==before and pid()==old_pid)
+        pending_path='/etc/podkop-tools/pending.json'
+        original_pending=read(pending_path)
+        expired={**original_pending,'verified_at':int(time.time())-301}
+        write(pending_path,json.dumps(expired));ready=public();rejected=task('apply-prepared',version,check=False)
+        record('prepared_apply_rejects_candidate_older_than_five_minutes',not ready['pending_confirmable'] and
+               not ready['pending_stale'] and rejected['error']=='pending_expired' and
+               read(pending_path)==expired and fingerprint()==before and pid()==old_pid)
+        tampered=copy.deepcopy(original_pending)
+        next(n for n in tampered['nodes'] if n['name']=='Швеция')['outbound']['server_port']=14504
+        write(pending_path,json.dumps(tampered));rejected=task('apply-prepared',version,check=False)
+        record('prepared_apply_recomputes_the_staged_version',rejected['error']=='state_conflict' and
+               read(pending_path)==tampered and fingerprint()==before and pid()==old_pid)
+        write(pending_path,json.dumps(original_pending))
+        busy_token=os.urandom(32).hex();apply_token=os.urandom(32).hex()
+        rejected=dex('flock','/tmp/podkop-tools/job.lock','/usr/libexec/podkop-tools/task','apply-prepared',version,busy_token,check=False)
+        record('prepared_apply_reports_early_busy_only_for_the_requested_token',rejected.returncode==1 and
+               task('status',busy_token)['apply_result']=={'token':busy_token,'ok':False,'error':'busy'} and
+               task('status',apply_token)['apply_result'] is None and public()['apply_result'] is None and
+               read(pending_path)==original_pending and fingerprint()==before and pid()==old_pid)
+        change('Швеция',14504)
+        unexpected_download=lambda:change('Швеция',14501)
+        state['on_sub']=unexpected_download
+        assert task('apply-prepared',version,apply_token)['ok']
+        record('prepared_apply_uses_confirmed_version_without_refetch',state.pop('on_sub',None) is unexpected_download and
+               task('status',apply_token)['apply_result']=={'token':apply_token,'ok':True,'error':None} and
+               not public()['pending'] and public()['selected_id']==selected and pid()!=old_pid and
+               next(n['outbound']['server_port'] for n in read('/etc/podkop-tools/state.json')['nodes'] if n['name']=='Швеция')==14505)
+
         # Keep series age independent from every newly downloaded revision.
         selected=reset((14501,14502,14503,14504,14505));change('Латвия',14504);task('fetch')
         series_start=int(time.time())-12*3600

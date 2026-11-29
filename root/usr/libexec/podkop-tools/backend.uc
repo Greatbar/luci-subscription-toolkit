@@ -156,7 +156,7 @@ function require_operation(name) {
     }
     compatible();
     if (name == 'health') dependency(['/usr/bin/timeout']);
-    if (index(['apply', 'due', 'apply-verified'], name) >= 0) {
+    if (index(['apply', 'due', 'apply-verified', 'apply-prepared'], name) >= 0) {
         generation_requirements(); dependency(['/etc/init.d/podkop', '/usr/bin/timeout', '/usr/bin/dig']);
     } else if (index(['speed', 'latency', 'service', 'batch', 'recovery'], name) >= 0) measurement_requirements();
 }
@@ -511,6 +511,11 @@ function pending_fresh(pending) {
     let age = number('pending_max_age_hours', 12, 1, 72) * 3600;
     return pending?.verified_at > 0 && pending.verified_at <= time() && time() - pending.verified_at < age;
 }
+function pending_confirmable(pending) {
+    let at = pending?.verified_at, now = time();
+    return type(at) == 'int' && at > 0 && at <= now && now - at <= 300 &&
+        type(pending.source_hash) == 'string' && !!match(pending.source_hash, /^[a-f0-9]{64}$/);
+}
 function snapshot_version(nodes) {
     let signature = {};
     for (let node in nodes) signature[node.id] = { name: node.name, outbound: node.outbound };
@@ -767,7 +772,7 @@ function rollback() {
     }
     die('rollback_failed');
 }
-function apply_candidate(candidate, urgent, selection_reason) {
+function apply_candidate(candidate, urgent, selection_reason, confirmed) {
     require_operation('apply');
     let accepted_from = filehash(BASE + '/state.json');
     let state = state_seed(), selected = actual_selection(state);
@@ -782,6 +787,7 @@ function apply_candidate(candidate, urgent, selection_reason) {
     if (actual_selection(state) != selected) die('selection_changed');
     if (antigravity_selection(state.nodes) != candidate.antigravity_before_id) die('selection_changed');
     if (filehash(BASE + '/state.json') != accepted_from) die('state_conflict');
+    if (confirmed && !pending_confirmable(confirmed)) die('pending_expired');
     must(['/bin/mkdir', '-p', BASE + '/rollback'], 'backup_failed');
     for (let file in ['podkop', 'dhcp', 'sing-box']) must(['/bin/cp', '/etc/config/' + file, BASE + '/rollback/' + file], 'backup_failed');
     state.selected_id = selected; save_state(BASE + '/rollback/state.json', state);
@@ -902,6 +908,13 @@ function fetch() {
         fetch_path: used == 'system' ? 'system' : used == 'direct' ? 'direct' : 'saved_server', error: null, fetch_error: null, fetch_stage_error: stage_error });
     return { nodes: incoming, verified_at, skipped: downloaded.skipped };
 }
+function apply_pending_candidate(state, pending, confirmed) {
+    let selected = actual_selection(state), present = filter(pending.nodes, n => n.id == selected)[0], fallback = null;
+    if (!present) fallback = healthy_fallback(pending.nodes, selected);
+    let candidate = plan(state.nodes, pending.nodes, selected, hash, fallback); candidate.before_selected = selected;
+    if (confirmed && snapshot_version(candidate.nodes) != confirmed.source_hash) die('pending_changed');
+    apply_candidate(candidate, false, null, confirmed);
+}
 function apply_pending(manual, approved_version) {
     let pending = expire_pending();
     let series = load(BASE + '/change-series.json');
@@ -932,10 +945,17 @@ function apply_pending(manual, approved_version) {
     }
     if (!pending_fresh(pending)) die('pending_expired');
     status_update({ apply_blocked_reason: null, apply_trigger: manual ? 'manual' : gate.trigger });
-    let selected = actual_selection(state), present = filter(pending.nodes, n => n.id == selected)[0], fallback = null;
-    if (!present) fallback = healthy_fallback(pending.nodes, selected);
-    let candidate = plan(state.nodes, pending.nodes, selected, hash, fallback); candidate.before_selected = selected;
-    apply_candidate(candidate, false);
+    apply_pending_candidate(state, pending);
+}
+function apply_prepared(approved_version) {
+    status_update({ last_apply_attempt: time(), last_apply_error: null, apply_blocked_reason: null });
+    let pending = load(BASE + '/pending.json');
+    if (!match(approved_version ?? '', /^[a-f0-9]{64}$/) || pending?.source_hash != approved_version) die('pending_changed');
+    if (!pending_confirmable(pending)) die('pending_expired');
+    validate_state({ nodes: pending.nodes, selected_id: pending.selected_id });
+    if (snapshot_version(pending.nodes) != approved_version) die('state_conflict');
+    status_update({ apply_trigger: 'manual_prepared' });
+    apply_pending_candidate(state_seed(), pending, pending);
 }
 function apply_verified(approved_version) {
     if (!match(approved_version ?? '', /^[a-f0-9]{64}$/)) die('invalid_settings');
@@ -1511,7 +1531,12 @@ function public_status() {
     status.speed_bytes = number('speed_bytes', 4194304, 262144, 16777216);
     let service_url = cfg('service_url', 'https://web.telegram.org/k/');
     status.service_name = match(service_url, /^https:\/\/web\.telegram\.org\//) ? 'Telegram Web' : match(service_url, /^https:\/\/([^\/]+)/)?.[1] ?? 'Проверка HTTPS';
-    if (match(ARGV[1] ?? '', /^[a-f0-9]{64}$/)) status.batch = load(TMP + '/batch-' + ARGV[1] + '.json');
+    let token = ARGV[1] ?? '';
+    status.apply_result = null;
+    if (match(token, /^[a-f0-9]{64}$/)) {
+        status.batch = load(TMP + '/batch-' + token + '.json');
+        status.apply_result = load(TMP + '/apply-result-' + token + '.json', null);
+    }
     let tests = load(TMP + '/tests.json', {});
     status.speed_next_at = 0; // Retained RPC field: there is no global speed cooldown.
     let selection = load(BASE + '/selection.json', {});
@@ -1525,6 +1550,7 @@ function public_status() {
     status.pending = pending != null; status.count = length(state.nodes ?? []); status.pending_count = length(pending?.nodes ?? []);
     status.pending_version = pending?.source_hash;
     status.pending_stale = pending != null && !pending_fresh(pending);
+    status.pending_confirmable = pending_confirmable(pending);
     status.pending_version_at = pending?.first_seen;
     status.pending_verified_at = pending?.verified_at;
     let series = load(BASE + '/change-series.json');
@@ -1613,7 +1639,7 @@ try {
         if (type(batch_request?.token) != 'string' || !match(batch_request.token, /^[a-f0-9]{64}$/)) die('invalid_settings');
     }
     if (index(['check', 'health', 'due'], command) >= 0 && cfg('enabled', '0') != '1') { print('{"ok":true,"disabled":true}\n'); exit(0); }
-    if (index(['migrate', 'apply-verified'], command) >= 0 && fs.stat(BASE + '/transaction.json')) die('recovery_required');
+    if (index(['migrate', 'apply-verified', 'apply-prepared'], command) >= 0 && fs.stat(BASE + '/transaction.json')) die('recovery_required');
     if (fs.stat(BASE + '/transaction.json') && index(['source', 'fetch', 'check'], command) < 0) {
         rollback(); fs.unlink(BASE + '/transaction.json');
         if (command == 'rollback') { print('{"ok":true}\n'); exit(0); }
@@ -1638,6 +1664,7 @@ try {
     else if (command == 'fetch' || command == 'check') fetch();
     else if (command == 'health') check_active();
     else if (command == 'apply') apply_pending(true, id);
+    else if (command == 'apply-prepared') apply_prepared(id);
     else if (command == 'apply-verified') apply_verified(id);
     else if (command == 'due') apply_pending(false);
     else if (command == 'select') { let state = state_seed(); select_node(state, id, 'selected', actual_selection(state)); }
@@ -1668,7 +1695,7 @@ try {
     status_update({ state: 'error', error: code });
     if (batch_request?.token && match(batch_request.token, /^[a-f0-9]{64}$/)) batch_receipt({ token: batch_request.token, state: 'failed', done: 0, total: length(batch_request.ids ?? []), error: code });
     if (command == 'fetch' || command == 'check') status_update({ fetch_error: code });
-    if (index(['due', 'apply', 'apply-verified'], command) >= 0) status_update({ apply_blocked_reason: code, last_apply_error: code });
+    if (index(['due', 'apply', 'apply-verified', 'apply-prepared'], command) >= 0) status_update({ apply_blocked_reason: code, last_apply_error: code });
     measurement_finished(command, id, code);
     task_log(code);
     print(sprintf('%J\n', { ok: false, error: code })); exit(1);
