@@ -156,7 +156,7 @@ let command = ARGV[0]''',1)
             task('select',selected);allow_auto_switch()
             cached=seed_latency(('Латвия','Швеция'))
             write('/tmp/fixture-unknown-sweden','1')
-            next_health()
+            task('health')
             record('auto_latency_unknown_preserves_last_sample',
                    read(tests_path)[sweden]==cached[sweden] and public()['selected_id']==selected)
             next_health()
