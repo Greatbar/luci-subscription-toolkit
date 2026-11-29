@@ -7,23 +7,30 @@
 'require ui';
 
 const status = rpc.declare({ object: 'podkop-tools', method: 'status', expect: {} });
+const sourceGet = rpc.declare({ object: 'podkop-tools', method: 'source_get', expect: {}, nobatch: true, reject: true });
 const source = rpc.declare({ object: 'podkop-tools', method: 'source', params: ['url'], expect: {} });
 const schedule = rpc.declare({ object: 'podkop-tools', method: 'schedule', expect: {} });
 return view.extend({
-    load: function() { return status(); },
+    load: async function() {
+        const [state, currentSource] = await Promise.all([
+            status(),
+            L.hasViewPermission?.() === true ? sourceGet().catch(() => null) : null
+        ]);
+        this.subscriptionUrl = typeof currentSource?.url === 'string' ? currentSource.url : '';
+        return state;
+    },
     render: function(state) {
         document.addEventListener('uci-applied', () => schedule().catch(() => ui.addNotification(null, E('p', {}, 'Не удалось обновить расписание'), 'warning')), { once: true });
-        const m = new form.Map('podkop_tools', 'Subscription Toolkit: настройки',
-            'Получение подписки отделено от применения. Файлы официального Podkop не изменяются. URL хранится приватно и не включается в диагностику.');
+        const m = new form.Map('podkop_tools', 'Subscription Toolkit: настройки');
         const s = m.section(form.NamedSection, 'main', 'tools'); s.anonymous = true;
         let o = s.option(form.Flag, 'enabled', 'Периодические проверки и восстановление выбора при старте'); o.rmempty = false;
-        o = s.option(form.Value, 'subscription_url', 'URL подписки'); o.password = true;
-        o.description = state.subscription_configured ? 'Подписка настроена. Для замены введите новый URL; оставьте пустым для сохранения.' : 'Введите HTTPS URL подписки. Он сохраняется отдельно от общих изменений LuCI.';
-        o.cfgvalue = () => '';
-        o.write = async function(section, value) {
-            if (!value) return;
+        o = s.option(form.Value, 'subscription_url', 'URL подписки');
+        o.cfgvalue = () => this.subscriptionUrl || '';
+        o.write = async (section, value) => {
+            if (!value || value === this.subscriptionUrl) return;
             const result = await source(value);
             if (result.ok === false) throw new Error(result.error || 'Не удалось сохранить подписку');
+            this.subscriptionUrl = value;
         };
         o.remove = () => {};
         o.validate = function(section, value) {

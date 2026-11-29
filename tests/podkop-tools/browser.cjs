@@ -241,7 +241,12 @@ const fs = require('node:fs');
  await page.getByText('URL подписки',{exact:true}).waitFor();
  await page.getByText('Обязательные фрагменты ответа',{exact:true}).waitFor();
  assert.equal(await page.locator('input[id$="service_status"]').inputValue(),'200');
- const field=page.locator('input[id$="subscription_url"]');assert.equal(await field.getAttribute('type'),'password');assert.equal(await field.inputValue(),'');
+ const field=page.locator('input[id$="subscription_url"]');assert.equal(await field.evaluate(input=>input.type),'text');
+ assert.ok(await field.evaluate(async input=>{
+   const rpc=await L.require('rpc');
+   const source=await rpc.declare({object:'podkop-tools',method:'source_get',expect:{},nobatch:true})();
+   return !!input.value&&input.value===source.url;
+ }),'the saved subscription fills the text field');
  await field.fill('https://subscription.invalid/sub?token=GENERATED_BROWSER_TEST');
  await page.getByRole('button',{name:'Save',exact:true}).click();await page.waitForTimeout(1500);
  const changes=await page.evaluate(async()=>{const uci=await L.require('uci');return uci.changes();});assert.ok(!JSON.stringify(changes).includes('GENERATED_BROWSER_TEST'));
