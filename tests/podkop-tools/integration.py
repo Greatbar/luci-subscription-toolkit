@@ -92,6 +92,55 @@ def recovery_scenarios(state,start_exit,endpoint):
         write('/etc/podkop-tools/pending.json',json.dumps(p));return p
 
     if '--rotation' in sys.argv:
+        selected=reset()
+        backend='/usr/libexec/podkop-tools/backend.uc'
+        original=dex('cat',backend).stdout
+        # Keep the real endpoint checks and selector. Set comparable delays in the local lab.
+        instrumented=original.replace('let command = ARGV[0]', '''
+let actual_delay_probe = delay_probe;
+delay_probe = function(state,node) {
+    let result = actual_delay_probe(state,node);
+    if (result?.ok) result.delay = ({ 'Швеция': 150, 'Латвия': 120, 'Германия': 190 })[node.name] ?? result.delay;
+    return result;
+};
+let actual_strict_measure = strict_measure;
+strict_measure = function(node, seconds) {
+    let result = actual_strict_measure(node, seconds);
+    if (result?.ok) result.delay = ({ 'Швеция': fs.stat('/tmp/fixture-slow-sweden') ? 450 : 180,
+        'Латвия': 500, 'Германия': 280 })[node.name] ?? result.delay;
+    return result;
+};
+let command = ARGV[0]''',1)
+        assert instrumented!=original
+        before=fingerprint();old_pid=pid()
+        uci('podkop_tools.main.best_latency_enabled',1)
+        try:
+            write(backend,instrumented)
+            measured={'Швеция':180,'Латвия':500,'Германия':280}
+            cached={node['id']:{'latency':measured[node['name']], 'latency_at':int(time.time()), 'latency_basis':'isolated',
+                                'latency_profile_signature':json.dumps(node['outbound'],sort_keys=True,separators=(',',':'))}
+                    for node in read('/etc/podkop-tools/state.json')['nodes']}
+            write('/tmp/podkop-tools/tests.json',json.dumps(cached))
+            task('health')
+            record('auto_latency_respects_manual_switch_cooldown',public()['selected_id']==selected and fingerprint()==before and pid()==old_pid)
+            meta=read('/etc/podkop-tools/selection.json');meta['last_switch']-=601
+            write('/etc/podkop-tools/selection.json',json.dumps(meta))
+            write('/tmp/fixture-slow-sweden','1')
+            def next_health():
+                health=read('/tmp/podkop-tools/health-v2.json');health['at']-=60;health['mono']-=60
+                write('/tmp/podkop-tools/health-v2.json',json.dumps(health))
+                task('health')
+            next_health()
+            record('auto_latency_rejects_cached_winner_if_new_probe_is_slow',public()['selected_id']==selected and fingerprint()==before)
+            next_health()
+            status=public();winner=next(n for n in status['nodes'] if n['selected'])
+            record('auto_latency_promotes_verified_winner_without_reload',winner['name']=='Германия' and
+                   status['preferred_id']==winner['id'] and status['selection_origin']=='best_latency' and
+                   status['policy']['best_latency_enabled'] and fingerprint()==before and pid()==old_pid)
+        finally:
+            write(backend,original)
+            uci('podkop_tools.main.best_latency_enabled',0)
+            dex('rm','-f','/tmp/fixture-slow-sweden')
         selected=reset((14501,14502,14503,14504))
         marker='/etc/podkop-tools/transaction.json'
         write(marker,'{}');before=fingerprint();old_pid=pid();before_status=read('/tmp/podkop-tools/status.json')

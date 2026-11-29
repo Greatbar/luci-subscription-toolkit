@@ -2,13 +2,13 @@
 import * as fs from 'fs';
 import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
-import { priority_order, observe, reserve_slot, nonemergency_allowed, latency_better, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import { priority_order, rank_by_latency, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
 import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
 import { canonical, parse_provider, reconcile, plan, proxy_uri, encode, decode, sample, service_sample, deferred_gate } from '/usr/libexec/podkop-tools/model.uc';
 
-const BASE = '/etc/podkop-tools', TMP = '/tmp/podkop-tools', JOB = TMP + '/job';
+const BASE = '/etc/podkop-tools', TMP = '/tmp/podkop-tools', JOB = TMP + '/job', SETTINGS = '/etc/config/podkop_tools';
 let ctx = cursor(), probe_pid = null, batch_request = null;
 let execution_deadline = null, runtime_cache = null;
 function monotime() { return +split(trim(fs.readfile('/proc/uptime')), ' ')[0]; }
@@ -47,6 +47,10 @@ function atomic_copy(source, target) {
         !fs.chmod(target + '.podkop-tools-new', 0600) || !fs.rename(target + '.podkop-tools-new', target)) die('apply_failed');
 }
 function cfg(key, fallback) { return ctx.get('podkop_tools', 'main', key) ?? fallback; }
+function best_latency_enabled() {
+    let committed = cursor();
+    return committed.load(SETTINGS) == true && committed.get('podkop_tools', 'main', 'best_latency_enabled') == '1';
+}
 function priorities() { let p=ctx.get('podkop_tools','main','priority_ids') ?? []; return type(p)=='array'?p:[p]; }
 function owns_ag(config) { let marker = config.get('podkop', 'antigravity', 'subscription_node_id'); return type(marker) == 'string' && length(marker) > 0; }
 function number(key, fallback, min, max) {
@@ -398,6 +402,25 @@ function write_main(source, expected) {
     } catch (e) { file.close(); die(e.message); }
     file.close();
 }
+function set_best_latency(value) {
+    if (value != '0' && value != '1') die('invalid_settings');
+    let file = fs.open(SETTINGS, 'r+');
+    if (!file || !file.lock('xn')) { if (file) file.close(); die('uci_busy'); }
+    try {
+        // Absolute UCI paths omit global CLI deltas. Keep the live inode locked
+        // while editing the snapshot so queued UCI writers see the new value.
+        let staged = JOB + '/uci/podkop_tools', config = cursor(JOB + '/uci', JOB + '/delta', '');
+        let original = file.read('all');
+        if (original == null || fs.writefile(staged, original) == null || !config.load(staged)) die('state_write_failed');
+        if ((config.get('podkop_tools', 'main', 'best_latency_enabled') ?? '0') == value) { file.close(); return; }
+        if (!config.set('podkop_tools', 'main', 'best_latency_enabled', value) || !config.commit('podkop_tools')) die('state_write_failed');
+        let changed = fs.readfile(staged), fdstat = fs.stat('/proc/self/fd/' + file.fileno()), pathstat = fs.stat(SETTINGS);
+        if (!pathstat || fdstat.inode != pathstat.inode || canonical(fdstat.dev) != canonical(pathstat.dev)) die('uci_changed');
+        if (changed == null || file.seek(0) == null || file.write(changed) != length(changed) ||
+            !file.flush() || !file.truncate(length(changed))) die('state_write_failed');
+    } catch (e) { file.close(); die(e.message); }
+    file.close();
+}
 function probe_port_open(port) {
     let address = sprintf(':%04X', port);
     for (let line in split(fs.readfile('/proc/net/tcp') ?? '', '\n')) {
@@ -463,7 +486,13 @@ function health(node) {
 }
 function healthy_fallback(nodes, chosen) {
     let meta=load(BASE+'/selection.json',{});
-    let order=filter(priority_order(nodes,meta.preferred_id,priorities()),n=>n.id!=chosen);
+    let preferred = meta.preferred_id, reserves = priorities();
+    if (best_latency_enabled()) {
+        let ranked = ranked_reserves(nodes, time());
+        reserves = [...map(ranked, n => n.id), preferred, ...reserves];
+        preferred = null;
+    }
+    let order=filter(priority_order(nodes,preferred,reserves),n=>n.id!=chosen);
     let deadline = time() + 90;
     for (let node in order) {
         if (time() >= deadline) break;
@@ -922,9 +951,52 @@ function apply_verified() {
 }
 function policy_config() {
     return { failure_seconds: number('failure_seconds',120,1,86400), failure_count: number('failure_count',3,1,100),
+        best_latency: best_latency_enabled(),
         latency_threshold_ms: number('latency_threshold_ms',1000,1,60000), latency_duration_seconds: number('latency_duration_seconds',300,1,86400),
         improvement_percent: number('improvement_percent',20,0,100), improvement_ms: number('improvement_ms',50,0,60000),
         cooldown_seconds: number('cooldown_seconds',600,0,86400) };
+}
+function recent_sample(at, now, max_age) {
+    return type(at) == 'int' && at > 0 && at <= now && now - at <= max_age;
+}
+function best_latency_metrics(nodes, records, now, basis) {
+    let tests = {}, metrics = {};
+    // Optional benchmark data must not block periodic checks or recovery.
+    try { tests = load(TMP + '/tests.json', {}) ?? {}; } catch (e) {}
+    for (let node in nodes) {
+        let profile = canonical(node.outbound), record = records[node.id], test = tests[node.id];
+        let fresh_record = record?.profile_signature == profile && recent_sample(record.at, now, 900);
+        let fresh_test = test?.latency_basis == basis && test.latency_profile_signature == profile && recent_sample(test.latency_at, now, 900);
+        // A more recent failed check supersedes a previous successful measurement.
+        if (basis == 'isolated' && fresh_record && !record.ok && (!fresh_test || record.at >= test.latency_at)) continue;
+        let delay = basis == 'clash' && fresh_record && (!fresh_test || record.at >= test.latency_at)
+            ? (record.ok ? record.delay : null) : (fresh_test && !test.latency_error ? test.latency : null);
+        if (delay == null) continue;
+        let speed = test?.profile_signature == profile && recent_sample(test.at, now, 1800) && !test.error ? test.mbps : null;
+        metrics[node.id] = { delay, speed };
+    }
+    return metrics;
+}
+function save_isolated_comparison(active, target, a, b) {
+    let tests = load(TMP + '/tests.json', {}) ?? {}, at = time();
+    for (let pair in [[active, a], [target, b]]) {
+        let node = pair[0], result = pair[1];
+        let item = tests[node.id] ?? {};
+        if (result?.ok) { item.latency = result.delay; delete item.latency_error; }
+        else { delete item.latency; item.latency_error = 'latency_failed'; }
+        item.latency_profile_signature = canonical(node.outbound);
+        item.latency_at = at;
+        item.latency_basis = 'isolated';
+        tests[node.id] = item;
+    }
+    save(TMP + '/tests.json', tests);
+}
+function ranked_reserves(nodes, now) {
+    let records = {};
+    try { records = load(TMP + '/health-v2.json', {})?.records ?? {}; } catch (e) {}
+    let isolated = rank_by_latency(nodes, best_latency_metrics(nodes, records, now, 'isolated'));
+    let clash = rank_by_latency(nodes, best_latency_metrics(nodes, records, now, 'clash'));
+    return [...isolated, ...clash];
 }
 function delay_probe(state,node) {
     let position=index(map(state.nodes,n=>n.id),node.id);
@@ -939,12 +1011,13 @@ function delay_probe(state,node) {
     } catch(e) { return null; }
 }
 function observed(state,node,now,records,config,preferred) {
-    let key=hash(canonical(node.outbound)), sample=delay_probe(state,node);
+    let profile=canonical(node.outbound), key=hash(profile), sample=delay_probe(state,node);
     if(!sample){delete records[node.id];return null;}
     let old=records[node.id], gap=node.id==preferred && state.selected_id!=preferred?330:90;
     if(old && (now<old.at || now-old.at>gap))old=null;
     // Preferred is sampled every five minutes; use an explicit sparse success window.
     let observation=observe(old,key,now,sample.ok,sample.delay,config);
+    if(config.best_latency)observation.profile_signature=profile;
     if(node.id==preferred && state.selected_id!=preferred && sample.ok) {
         observation.successes=old?.ok && old.key==key?(old.successes ?? 0)+1:1;
         observation.success_since=old?.ok && old.key==key?old.success_since:now;
@@ -1026,10 +1099,13 @@ function recover_active(state,selected) {
     }
     let pending=expire_pending(), incoming=pending_fresh(pending)?pending.nodes:[];
     let candidates=[], seen={};
-    function add(n){if(!n)return;let key=hash(canonical(n.outbound));if(!seen[key]){push(candidates,n);seen[key]=true;}}
+    function add(n){if(!n)return;let key=canonical(n.outbound);if(!seen[key]){push(candidates,n);seen[key]=true;}}
     // Current stable ID with provider-rotated parameters precedes all reserves.
     let changed=filter(incoming,n=>n.id==selected && canonical(n.outbound)!=canonical(node.outbound))[0];
     add(changed);
+    if (best_latency_enabled()) {
+        for (let n in ranked_reserves(state.nodes, now)) if (n.id != selected) add(n);
+    }
     let order=priority_order([...incoming,...state.nodes],meta.preferred_id,priorities());
     for(let n in order)if(n.id!=selected)add(n);
     // Include saved profiles even when provider offers an unreachable new revision.
@@ -1066,14 +1142,15 @@ function recover_active(state,selected) {
 function check_active() {
     expire_pending();
     let state=state_seed(), meta=selection_state(state), selected=meta.selected_id;
-    let config=policy_config(), now=time(), tick_mono=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
+    let config=policy_config(), recovery_enabled=cfg('priority_recovery','1')=='1';
+    let now=time(), tick_mono=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
     state.selected_id=selected;
     let health_state=load(TMP+'/health-v2.json',{boot,records:{},cursor:0});
     let clock_delta=health_state.mono!=null ? (now-health_state.at)-(monotime()-health_state.mono) : 0;
     let clock_changed=clock_delta>5 || clock_delta < -5;
     if(health_state.boot!=boot || clock_changed){health_state={boot,records:{},cursor:0};fs.unlink(TMP+'/recovery-v2.json');}
     let progress=load(TMP+'/recovery-v2.json');
-    if(progress && progress.selected_id==selected && cfg('priority_recovery','1')=='1'){recover_active(state,selected);return;}
+    if(progress && progress.selected_id==selected && recovery_enabled){recover_active(state,selected);return;}
     if(health_state.at!=null && now>=health_state.at && now-health_state.at<45)return;
     let active=filter(state.nodes,n=>n.id==selected)[0];
     let current=observed(state,active,now,health_state.records,config,meta.preferred_id);
@@ -1081,7 +1158,7 @@ function check_active() {
     let pending=expire_pending(), pending_preferred=filter(pending?.nodes ?? [],n=>n.id==meta.preferred_id)[0];
     if(slot && execution_deadline-monotime()>2) {
         let node=filter(state.nodes,n=>n.id==slot.id)[0];
-        if (slot.id==meta.preferred_id && selected!=meta.preferred_id && pending_fresh(pending) && pending_preferred && canonical(pending_preferred.outbound)!=canonical(node.outbound)) {
+        if (!config.best_latency && slot.id==meta.preferred_id && selected!=meta.preferred_id && pending_fresh(pending) && pending_preferred && canonical(pending_preferred.outbound)!=canonical(node.outbound)) {
             // Recovery of a provider-rotated preferred profile is exceptional work,
             // not a third normal probe or a permanent probe process.
             execution_deadline=monotime()+15;
@@ -1100,12 +1177,22 @@ function check_active() {
     record_uptime(active, now, current?.ok ?? null);
     health_state.at=now;health_state.mono=tick_mono;save(TMP+'/health-v2.json',health_state);
     status_update({state:'control_checked',error:null,control:{selected_id:selected,ok:current?.ok,at:now,failures:current?.failures ?? 0,basis:'HTTPS_CONTROL_ENDPOINT',delay:current?.delay}});
-    if(cfg('priority_recovery','1')!='1')return;
-    if(current?.confirmed){recover_active(state,selected);return;}
+    if(!recovery_enabled && !config.best_latency)return;
+    if(current?.confirmed && recovery_enabled){recover_active(state,selected);return;}
     if(!current?.ok || !nonemergency_allowed(meta,now,config))return;
-    let target=null, reason=null;
+    let target=null, reason=null, isolated=false;
     let preferred=health_state.records[meta.preferred_id];
-    if(selected!=meta.preferred_id && cfg('failback_enabled','1')=='1' && preferred?.ok &&
+    if(config.best_latency) {
+        let metrics = best_latency_metrics(state.nodes, health_state.records, now, 'isolated');
+        isolated = metrics[selected] != null && length(keys(metrics)) > 1;
+        if (!isolated) metrics = best_latency_metrics(state.nodes, health_state.records, now, 'clash');
+        let current_delay = metrics[selected]?.delay ?? current.delay, best = rank_by_latency(state.nodes, metrics)[0];
+        if (best && best.id != selected && metrics[best.id].delay < current_delay &&
+            latency_improves(current_delay, metrics[best.id].delay, config)) {
+            target = best;
+            reason = 'best_latency';
+        }
+    } else if(selected!=meta.preferred_id && cfg('failback_enabled','1')=='1' && preferred?.ok &&
         preferred.successes>=number('failback_successes',3,1,100) && now-preferred.success_since>=number('failback_seconds',600,1,86400) && now-preferred.at<=360) {
         target=pending_fresh(pending) && pending_preferred && hash(canonical(pending_preferred.outbound))==preferred.key?pending_preferred:filter(state.nodes,n=>n.id==meta.preferred_id)[0];reason='failback';
     } else if(cfg('latency_enabled','0')=='1' && current.high) {
@@ -1114,18 +1201,28 @@ function check_active() {
     // Comparison and strict verification are a separate bounded exceptional phase.
     if(target){
         execution_deadline=monotime()+30;
-        let a=delay_probe(state,active), live=filter(state.nodes,n=>n.id==target.id)[0];
+        let a=isolated ? strict_measure(active,5) : delay_probe(state,active), live=filter(state.nodes,n=>n.id==target.id)[0];
         let changed=canonical(live?.outbound)!=canonical(target.outbound);
-        let b=changed?strict_measure(target,5):delay_probe(state,target);
-        let acceptable=reason=='failback'?(cfg('latency_enabled','0')!='1' || (b.delay!=null && b.delay<=config.latency_threshold_ms*0.8)):latency_better(a?.delay,b?.delay,config);
-        if(a?.ok && b?.ok && acceptable && strict_probe(target,5)) {
+        let b=isolated || changed ? strict_measure(target,5) : delay_probe(state,target);
+        let acceptable=reason=='failback'?(cfg('latency_enabled','0')!='1' || (b.delay!=null && b.delay<=config.latency_threshold_ms*0.8)):
+            reason=='best_latency' ? b?.delay < a?.delay && latency_improves(a?.delay,b?.delay,config) : latency_better(a?.delay,b?.delay,config);
+        if (isolated) save_isolated_comparison(active, target, a, b);
+        if(a?.ok && b?.ok && acceptable && (isolated || strict_probe(target,5))) {
             if(actual_selection(state)!=selected)die('selection_changed');
             activate_verified(state,selected,target,reason);
+        } else if (reason == 'best_latency' && !isolated) {
+            // Replace the candidate's old ranking sample with what was just observed.
+            // A failed strict check must not keep the same candidate at the top.
+            let profile = canonical(target.outbound), ok = b?.ok === true && !acceptable;
+            let sample = observe(null, hash(profile), time(), ok, ok ? b.delay : null, config);
+            sample.profile_signature = profile;
+            health_state.records[target.id] = sample;
+            save(TMP + '/health-v2.json', health_state);
         }
         return;
     }
     // Subscription refresh while on reserve is recovery work, never ordinary monitoring.
-    if(selected!=meta.preferred_id){
+    if(!config.best_latency && selected!=meta.preferred_id){
         let refresh=load(TMP+'/reserve-fetch.json',{at:now});
         if(!fs.stat(TMP+'/reserve-fetch.json'))save(TMP+'/reserve-fetch.json',refresh);
         if(now-refresh.at>=900){
@@ -1198,6 +1295,7 @@ function latency(id) {
         item.latency = result.delay; delete item.latency_error;
     } catch (e) { delete item.latency; item.latency_error = 'latency_failed'; }
     item.latency_profile_signature = canonical(state.nodes[position].outbound);
+    item.latency_basis = 'clash';
     item.latency_at = time(); tests[id] = item; save(TMP + '/tests.json', tests);
 }
 function service_contract() {
@@ -1310,7 +1408,7 @@ function batch(request) {
             if (code == 0 && +metrics.http_code == 204 && +metrics.time_total > 0) {
                 item.latency = int(+metrics.time_total * 1000); delete item.latency_error;
             } else { delete item.latency; item.latency_error = 'latency_failed'; }
-            item.latency_profile_signature = canonical(node.outbound); item.latency_at = time();
+            item.latency_profile_signature = canonical(node.outbound); item.latency_at = time(); item.latency_basis = 'isolated';
         } else if (job.kind == 'service') {
             result = service_sample(metrics, code, fs.readfile(JOB + '/' + job.key + '.body', 524289) ?? '', contract.expected, contract.mime, contract.markers);
             result.at = time(); result.configuration_hash = configuration_hash; result.profile_signature = canonical(node.outbound);
@@ -1362,7 +1460,8 @@ function public_status() {
     status.selection_origin = selection.origin ?? 'unmigrated';
     status.last_switch_reason = selection.reason;
     status.recovery = load(TMP + '/recovery-v2.json', {});
-    status.policy = { latency_enabled: cfg('latency_enabled','0') == '1', cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds',600,60,86400) };
+    status.policy = { latency_enabled: cfg('latency_enabled','0') == '1', best_latency_enabled: best_latency_enabled(),
+        cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds',600,60,86400) };
     status.enabled = cfg('enabled', '0') == '1'; status.selected_id = state.selected_id; status.last_apply = state.last_apply;
     status.pending = pending != null; status.count = length(state.nodes ?? []); status.pending_count = length(pending?.nodes ?? []);
     status.pending_version = pending?.source_hash;
@@ -1400,7 +1499,7 @@ function public_status() {
             delete test.service.profile_signature;
         }
         // Profile signatures contain private outbound data. Never return them through RPC.
-        delete test.latency_profile_signature; delete test.profile_signature;
+        delete test.latency_profile_signature; delete test.profile_signature; delete test.latency_basis;
         return { id: n.id, name: n.name, selected: n.id == status.selected_id, test };
     });
     status.busy = fs.stat(TMP + '/lock') != null;
@@ -1445,6 +1544,10 @@ try {
         print('{"ok":true}\n'); exit(0);
     }
     if (command == 'status') { print(sprintf('%J\n', public_status())); exit(0); }
+    if (command == 'best-latency-set') {
+        set_best_latency(id);
+        print(sprintf('%J\n', { ok: true, best_latency_enabled: id == '1' })); exit(0);
+    }
     if (command == 'batch') {
         try { batch_request = json(id); } catch (e) { die('invalid_settings'); }
         if (type(batch_request?.token) != 'string' || !match(batch_request.token, /^[a-f0-9]{64}$/)) die('invalid_settings');

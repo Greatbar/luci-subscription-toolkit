@@ -109,6 +109,7 @@ function harness() {
   assert.equal(h.options.find(o => o.name === 'priority_ids').type, 4);
   assert.ok(h.options.find(o => o.name === 'priority_ids').values.some(([id]) => id === h.a));
   assert.equal(h.options.find(o => o.name === 'latency_enabled').default, '0');
+  assert.equal(h.options.find(o => o.name === 'best_latency_enabled').default, '0');
   assert.equal(h.options.find(o => o.name === 'failback_enabled').default, '1');
   assert.ok(!h.options.some(o => o.name === 'fallback_id'));
   console.log('PASS policy UI: preferred/active, policy settings, lazy statistics, periods/IDs, SVG gaps, corrupt data');

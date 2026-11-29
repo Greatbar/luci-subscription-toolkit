@@ -8,6 +8,7 @@
 'require ui';
 
 const status = rpc.declare({ object: 'podkop-tools', method: 'status', params: ['token'], expect: {} });
+const bestLatencySet = rpc.declare({ object: 'podkop-tools', method: 'best_latency_set', params: ['enabled'], expect: {}, nobatch: true });
 const uptime = rpc.declare({ object: 'podkop-tools', method: 'uptime', params: ['start', 'end'], expect: {}, nobatch: true });
 function uptimePanel() {
     const from = E('input', { type: 'date', 'aria-label': 'Начало периода' });
@@ -86,7 +87,7 @@ const labels = { latency: 'Задержка', service: 'Telegram Web', speed: '�
 function policyLabel(value) {
     return ({manual:'Выбор пользователя', selected:'Выбор пользователя', external:'Выбор в Podkop', migrated:'Принят при обновлении',
         active_unavailable:'Нет ответа активного сервера', boot_adopted_unknown:'Принят при загрузке', outage:'Восстановление после отказа', failback:'Возврат на основной',
-        profile_update:'Обновление адреса сервера', latency:'Высокая задержка', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
+        profile_update:'Обновление адреса сервера', latency:'Высокая задержка', best_latency:'Автовыбор по задержке', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
         confirm:'Подтверждение отказа', fetch:'Обновление подписки', same:'Проверка нового адреса', reserves:'Проверка резервов',
         node_removed:'Сервер удалён из подписки'})[value] || '—';
 }
@@ -319,6 +320,32 @@ return view.extend({
     },
     selectedTests: function() { return Object.keys(labels).filter(kind => this.tests[kind]); },
     notify: function(message) { ui.addNotification(null, E('p', {}, [message]), 'warning'); },
+    setBestLatency: async function(enabled) {
+        if (this.running || this.localBusy || this.state.busy || !this.canWrite) return;
+        const doc = this.container.ownerDocument, restoreFocus = doc?.activeElement?.id === 'stk-auto-selection';
+        this.policyRevision++;
+        this.policySaving = this.localBusy = true;
+        this.redraw();
+        try {
+            const result = await bestLatencySet(enabled);
+            if (!result.ok || result.best_latency_enabled !== enabled) throw new Error();
+            this.state = { ...this.state, policy: { ...this.state.policy, best_latency_enabled: enabled } };
+        } catch (_) {
+            this.notify('Не удалось сохранить автовыбор. Повторите попытку.');
+        } finally {
+            this.policySaving = this.localBusy = false;
+            this.redraw();
+            if (restoreFocus && doc.activeElement === doc.body)
+                this.container.querySelector('#stk-auto-selection')?.focus({ preventScroll: true });
+        }
+    },
+    showBestLatencyHelp: function() {
+        ui.showModal('Автоматический выбор сервера', [
+            E('p', {}, 'Toolkit может перейти на сервер с заметно меньшей задержкой после проверки доступности. При переключении могут измениться внешний IP и страна.'),
+            E('p', {}, 'Снимите галочку, чтобы сохранить текущий сервер и отключить подбор по задержке. Аварийное переключение, возврат на предпочтительный сервер, переключение при высокой задержке и обновление подписки регулируются отдельно.'),
+            E('div', { 'class': 'stk-buttons right' }, [button('Закрыть', ui.hideModal)])
+        ]);
+    },
     operation: async function(kind, arg) {
         if (this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, operationCapability(kind))) return;
         this.localBusy = true; this.redraw();
@@ -428,7 +455,7 @@ return view.extend({
         const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
         const unavailable = capability => disabled || capabilityBlocked(s, capability);
         const nodes = s.nodes || [], active = nodes.find(n => n.selected), preferred = nodes.find(n => n.id === s.preferred_id), serviceName = s.service_name || 'Telegram Web';
-        const preferredNote = preferred ? (s.selection_origin === 'manual' ? 'Выбран вручную' : null) : null;
+        const preferredNote = preferred ? {manual: 'Выбран вручную', best_latency: 'Выбран автоматически'}[s.selection_origin] : null;
         const activeNote = active && preferred && active.id !== preferred.id ? policyLabel(s.last_switch_reason) : null;
         const testNodes = () => this.scope === 'all' ? nodes : nodes.filter(node => node.selected);
         const testsUnavailable = () => unavailable('measurement') || !this.selectedTests().length || !testNodes().length;
@@ -470,6 +497,8 @@ return view.extend({
                 .stk-dashboard .stk-summary {
                     grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); margin-bottom: 12px;
                 }
+                .stk-dashboard .stk-auto-selection label { cursor: pointer; min-height: 2.25rem; }
+                .stk-dashboard .stk-auto-help { border-radius: 50%; width: 2.25rem; height: 2.25rem; padding: 0; }
                 .stk-dashboard .stk-summary dd { margin: 4px 0 0; }
                 .stk-dashboard .stk-servers { margin-top: 12px; }
                 .stk-dashboard .stk-servers:has(.stk-server details[open]) { align-items: start; }
@@ -574,6 +603,12 @@ return view.extend({
                         ...(this.running ? [button('Остановить', () => this.stopTests(), this.stopping)] : [])
                     ])
                 ]),
+                ...(typeof s.policy?.best_latency_enabled === 'boolean' ? [E('div', { 'class': 'stk-buttons stk-auto-selection' }, [
+                    E('label', {}, [E('input', { id: 'stk-auto-selection', type: 'checkbox', checked: s.policy.best_latency_enabled ? true : null,
+                        disabled: disabled ? true : null, change: event => this.setBestLatency(event.target.checked) }), 'Автоматический выбор сервера']),
+                    E('button', { type: 'button', 'class': 'cbi-button stk-auto-help',
+                        'aria-label': 'Как работает автоматический выбор сервера', click: () => this.showBestLatencyHelp() }, '?')
+                ])] : []),
                 ...(this.progress ? [E('div', { 'class': 'stk-progress' }, [
                     E('div', { role: 'status', 'aria-live': 'polite' }, ['Проверено ' + this.progress.done + ' из ' + this.progress.total + '. ' +
                         (this.stopping && this.running ? 'Останавливаем проверку…' : this.progress.message)]),
@@ -605,17 +640,18 @@ return view.extend({
     },
     render: function(data) {
         this.canWrite = !L.hasViewPermission || L.hasViewPermission();
+        this.policyRevision = 0;
         this.tests = { latency: true, service: true, speed: false }; this.scope = 'all'; this.openDetails = {}; this.failures = {};
         this.statisticsId = data.preferred_id || (data.nodes || []).find(n => n.selected)?.id || (data.nodes || [])[0]?.id || '';
         this.statisticsPeriod = '24h'; this.statisticsData = null; this.statisticsLoading = false; this.statisticsError = false;
         this.container = E('div');
         this.redraw(data);
         poll.add(async () => {
-            if (this.running) return;
-            const token = this.batchToken;
+            if (this.running || this.policySaving) return;
+            const token = this.batchToken, policyRevision = this.policyRevision;
             try {
                 const state = await status(token || '');
-                if (!this.running && this.batchToken === token) this.redraw(state, true);
+                if (!this.running && this.batchToken === token && this.policyRevision === policyRevision) this.redraw(state, true);
             } catch (_) { /* Keep the last successful state during a transient RPC failure. */ }
         }, 3);
         return this.container;

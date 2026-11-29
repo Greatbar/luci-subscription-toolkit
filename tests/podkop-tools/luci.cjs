@@ -14,13 +14,18 @@ function button(n,label) { return walk(n).find(n=>n.tag==='button' && text(n)===
 function env(write=true) {
   const requests=[], polls=[], modal={}, options=[];const hooks={};
   let clock=1000000;
-  const state={speed_bytes:4194304,speed_next_at:0,count:2,pending:true,pending_version:'c'.repeat(64),nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
+  const state={policy:{best_latency_enabled:false},speed_bytes:4194304,speed_next_at:0,count:2,pending:true,pending_version:'c'.repeat(64),nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
      {id:'b'.repeat(64),name:'<img src=x onerror=alert(1)>',test:{speed_next_at:0,error:'speed_failed',at:1,service:{ok:false,error:'service_content_mismatch',at:2}}}]};
   const rpc={declare:spec=>async (...args)=>{const request={method:spec.method,args};if(spec.nobatch)request.nobatch=true;requests.push(request);if(hooks.time)hooks.time(spec.method,clock);if(hooks.request)hooks.request(spec.method,args);
     if(['latency','service','speed'].includes(spec.method)) {state.measurement={sequence:(state.measurement?.sequence||0)+1,id:args[0],kind:spec.method,ok:args[0]!==state.failId||!!state.failKind&&spec.method!==state.failKind,error:'router_busy'};if(spec.method==='speed'){state.speed_next_at=clock/1000+60;state.nodes.find(n=>n.id===args[0]).test.speed_next_at=state.speed_next_at;}}
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
     if(spec.method==='uptime'&&hooks.uptime)return hooks.uptime(...args);
     if(spec.method==='source_get')return {url:hooks.sourceUrl};
+    if(spec.method==='best_latency_set') {
+      if(hooks.saveError) return {ok:false,error:'state_write_failed'};
+      state.policy.best_latency_enabled=args[0];
+      return {ok:true,best_latency_enabled:args[0]};
+    }
     return spec.method==='status'?state:{ok:true,queued:true};}};
   const form={NamedSection:0,Flag:1,Value:2,ListValue:3,DynamicList:4,
     Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
@@ -49,6 +54,22 @@ function env(write=true) {
   const start=button(root,'Запустить проверку');assert.equal(start.disabled,false);
   scope.attrs.change({target:{value:'active'}});assert.equal(start.disabled,true,'the active scope requires an active server');
   scope.attrs.change({target:{value:'all'}});assert.equal(start.disabled,false,'changing scope works without a new status');
+  const automatic=env(), autoView=automatic.load('dashboard'), autoTree=autoView.render(await autoView.load());
+  const autoCheckbox=tree=>walk(tree).find(n=>n.tag==='label'&&text(n).trim()==='Автоматический выбор сервера')?.children[0];
+  assert.ok(autoCheckbox(autoTree),'the server dashboard has a checkbox for automatic selection');
+  assert.equal(!!autoCheckbox(autoTree).attrs.checked,false);
+  await autoCheckbox(autoTree).attrs.change({target:{checked:true}});
+  assert.equal(autoCheckbox(autoTree).attrs.checked,true);
+  automatic.hooks.saveError=true;
+  await autoCheckbox(autoTree).attrs.change({target:{checked:false}});
+  assert.equal(autoCheckbox(autoTree).attrs.checked,true,'failure restores the last saved selection mode');
+  delete automatic.hooks.saveError;
+  await autoCheckbox(autoTree).attrs.change({target:{checked:false}});
+  assert.equal(!!autoCheckbox(autoTree).attrs.checked,false);
+  assert.deepEqual(automatic.requests.filter(r=>r.method!=='status').map(r=>[r.method,...r.args]),
+    [['best_latency_set',true],['best_latency_set',false],['best_latency_set',false]]);
+  button(autoTree,'?').attrs.click();
+  assert.match(text(automatic.modal.tree),/внешний IP.*стран/);
   const h=env(), v=h.load('dashboard'), tree=v.render(await v.load());
   assert.ok(text(tree).includes('Серверы и подписка'));
   assert.ok(walk(tree).some(n=>n.attrs?.role==='group'&&n.attrs['aria-label']==='Параметры проверки'));
@@ -130,8 +151,9 @@ function env(write=true) {
   assert.ok(text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('короткая выборка'));
   h.state.nodes[0].test.speed_stale=true;h.state.nodes[0].test.latency_stale=true;h.state.nodes[0].test.latency_at=1;
   await h.polls[0]();assert.ok(!text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('Устарела'));
-  h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм'].includes(text(n))).every(n=>n.disabled));
-  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм'].includes(text(n))).every(n=>n.disabled));
+  h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?'].includes(text(n))).every(n=>n.disabled));
+  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?'].includes(text(n))).every(n=>n.disabled));
+  assert.equal(autoCheckbox(rt).disabled,true,'read-only users cannot change the selection mode');
   const reports=[];
   ro.hooks.uptime=(start,end)=>new Promise((resolve,reject)=>reports.push({start,end,resolve,reject}));
   const reportPanel=walk(rt).find(n=>n.tag==='details'&&text(n.children[0])==='Аптайм серверов');

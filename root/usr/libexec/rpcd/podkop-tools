@@ -3,7 +3,7 @@
 set -eu
 case "$1" in
 list)
-    printf '%s\n' '{"source":{"url":""},"source_get":{},"status":{"token":""},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"seed":{},"fetch":{},"apply":{"version":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{}}'
+    printf '%s\n' '{"source":{"url":""},"source_get":{},"status":{"token":""},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{},"apply":{"version":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{}}'
     ;;
 call)
     case "$2" in
@@ -11,6 +11,9 @@ call)
             token=$(jq -r '.token // ""' 2>/dev/null)
             case "$token" in '' ) ;; *[!a-f0-9]* ) exit 2 ;; *) [ "${#token}" -eq 64 ] ;; esac
             exec /usr/libexec/podkop-tools/task status "$token" ;;
+        best_latency_set)
+            enabled=$(jq -er '.enabled | select(type == "boolean") | if . then "1" else "0" end' 2>/dev/null) || exit 2
+            exec /usr/libexec/podkop-tools/task best-latency-set "$enabled" ;;
         uptime)
             dates=$(jq -ser '
                 def valid_date: . == null or (type == "string" and length <= 10 and (explode | all(. >= 48 and . <= 57)));

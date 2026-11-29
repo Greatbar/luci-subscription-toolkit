@@ -63,7 +63,16 @@ def main():
                 exec_('/etc/init.d/uhttpd','restart')
                 image=json.loads((ROOT/'tools/sources.lock.json').read_text())['browser_fixture']['image']
                 before=lab.fingerprint();old_pid=lab.pid();selection=lab.public()['selected_id']
+                # The dashboard commits one option even when the CLI has pending edits.
+                auto_enabled=lab.public()['policy']['best_latency_enabled']
+                exec_('uci','set',f'podkop_tools.main.best_latency_enabled={int(not auto_enabled)}')
+                exec_('uci','set','podkop_tools.main.fixture_draft_only=1')
+                draft=lab.dex('uci','changes','podkop_tools').stdout
+                assert lab.public()['policy']['best_latency_enabled']==auto_enabled, 'status shows an uncommitted UCI flag'
                 docker('run','--rm','--network','container:'+MAIN,'-e','TOOLKIT_LAB_URL=http://127.0.0.1:80','-v',str(ROOT)+':/work','-w','/work',image,'node','tests/podkop-tools/browser.cjs')
+                assert lab.dex('uci','changes','podkop_tools').stdout==draft, 'browser changed unrelated UCI drafts'
+                assert 'fixture_draft_only' not in lab.dex('cat','/etc/config/podkop_tools').stdout, 'browser committed a UCI draft'
+                exec_('uci','revert','podkop_tools')
                 assert lab.fingerprint()==before and lab.pid()==old_pid and lab.public()['selected_id']==selection, 'browser tests changed MAIN/PID/Selector'
                 assert not lab.public()['busy'], 'unfinished browser diagnostic job'
                 exec_('sh','-c',"test ! -e /tmp/podkop-tools/job/probe.pid && ! pgrep -f '^/usr/bin/sing-box run -c /tmp/podkop-tools/job/probe.json'")
