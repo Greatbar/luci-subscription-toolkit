@@ -3,7 +3,7 @@
     "source": "htdocs/luci-static/resources/view/podkop-tools/dashboard.js",
     "target": "www/luci-static/resources/view/podkop-tools/dashboard.js",
     "mode": 420,
-    "sha256": "3fa0b931b29d05732ac21d70d3f6eba2a89d4131f8b297f5ea02b722584949f7"
+    "sha256": "d26b5ace284599b42fc2e295c590f67fbc8c12e1532e8de8ee34024d9b686cfb"
   },
   {
     "source": "htdocs/luci-static/resources/view/podkop-tools/settings.js",
@@ -39,7 +39,7 @@
     "source": "root/usr/libexec/podkop-tools/backend.uc",
     "target": "usr/libexec/podkop-tools/backend.uc",
     "mode": 420,
-    "sha256": "5260300202337eab517ddeb25b7c1b5403598fc4622292a136bad1fc8d13a0b0"
+    "sha256": "11c3b4c1d35b6540750b0e6c3a4b983e8ecafb28d21255fce189cbaab65cfaf0"
   },
   {
     "source": "root/usr/libexec/podkop-tools/boot",
@@ -69,7 +69,7 @@
     "source": "root/usr/libexec/rpcd/podkop-tools",
     "target": "usr/libexec/rpcd/podkop-tools",
     "mode": 493,
-    "sha256": "b0ccbdbe57104d8eabcc5ff2257da29ad2e3b7b2af005b551950232e19c8ff7b"
+    "sha256": "803a9fce643bd2f4f8a4212ff673b485e5aa292d2ea21c92256f99339555d0c9"
   },
   {
     "source": "root/usr/share/luci/menu.d/luci-app-subscription-toolkit.json",
@@ -87,7 +87,7 @@
     "source": "root/usr/share/rpcd/acl.d/luci-app-subscription-toolkit.json",
     "target": "usr/share/rpcd/acl.d/luci-app-subscription-toolkit.json",
     "mode": 420,
-    "sha256": "819cfbdf0b4d45ddc1ccf79c63a1ffd37732820c3a960a9e61495c8ccc6920f3"
+    "sha256": "0eb845bc427e554c67f851bffd4ccc3180d7484cad8df164dab76f5518536faa"
   },
   {
     "source": "root/usr/share/subscription-toolkit/LICENSE",
@@ -130,6 +130,12 @@
     "target": "usr/libexec/podkop-tools/statistics.uc",
     "mode": 420,
     "sha256": "d89572b45676e31f6d6f61201e08c6975653a9b8612941dee7160ecc2013f63c"
+  },
+  {
+    "source": "root/usr/libexec/podkop-tools/uptime.uc",
+    "target": "usr/libexec/podkop-tools/uptime.uc",
+    "mode": 420,
+    "sha256": "5b311c708b1d44d05405ba339304bc3a98ac444444a4bbfce62dfb05cfd3157d"
   },
   {
     "source": "root/usr/libexec/podkop-tools/compatibility.uc",

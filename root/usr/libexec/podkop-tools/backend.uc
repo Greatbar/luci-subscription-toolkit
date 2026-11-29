@@ -4,6 +4,7 @@ import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
 import { priority_order, observe, reserve_slot, nonemergency_allowed, latency_better, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
+import { uptime_event, uptime_report } from "/usr/libexec/podkop-tools/uptime.uc";
 import { cursor } from 'uci';
 import { canonical, parse_provider, reconcile, plan, proxy_uri, encode, decode, sample, service_sample, deferred_gate } from '/usr/libexec/podkop-tools/model.uc';
 
@@ -640,6 +641,7 @@ function select_node(state, id, reason) {
     fs.unlink(TMP + '/health.json');
     fs.unlink(TMP + '/health-v2.json');
     fs.unlink(TMP + '/recovery-v2.json');
+    if(reason=="selected")try { uptime_event(state.nodes[position],time(),null,number("health_minutes",5,1,5)*60); } catch(e) {}
     status_update({ state: reason, selected_id: id, control: null });
 }
 function rollback() {
@@ -926,6 +928,7 @@ function activate_verified(state,selected,chosen,reason) {
         status_update({state:'recovery_apply',recovery_stage:'apply'});
         apply_candidate(candidate,true,chosen.id==selected?'profile_update':reason);
     }
+    try { uptime_event(chosen,time(),true,number("health_minutes",5,1,5)*60); } catch(e) {}
     fs.unlink(TMP+'/recovery-v2.json');
 }
 function strict_measure(node, seconds) {
@@ -1014,6 +1017,7 @@ function check_active() {
     if(health_state.at!=null && now>=health_state.at && now-health_state.at<45)return;
     let active=filter(state.nodes,n=>n.id==selected)[0];
     let current=observed(state,active,now,health_state.records,config,meta.preferred_id);
+    try { uptime_event(active,now,current?.ok ?? null,number("health_minutes",5,1,5)*60); } catch(e) {}
     let slot=reserve_slot(state.nodes,selected,meta.preferred_id,health_state,now), reserve=null;
     let pending=expire_pending(), pending_preferred=filter(pending?.nodes ?? [],n=>n.id==meta.preferred_id)[0];
     if(slot && execution_deadline-monotime()>2) {
@@ -1363,6 +1367,7 @@ let command = ARGV[0], id = ARGV[1];
 let source_payload = command == 'source' ? fs.stdin.read(8193) : null;
 try {
     if (command == 'history-restore') { history_restore(); fs.writefile(TMP + '/history-ready','1'); print('{"ok":true}\n'); exit(0); }
+    if (command == "uptime") { print(sprintf("%J\n", uptime_report(ARGV[1],ARGV[2],time()))); exit(0); }
     if (command == 'statistics') { try { history_restore(); fs.writefile(TMP + '/history-ready','1'); } catch(e) {} print(sprintf('%J\n', history_query(id, ARGV[2]))); exit(0); }
     if (command == 'history-save') { if (cfg('enabled','0') == '1') history_snapshot(time()); print('{"ok":true}\n'); exit(0); }
     if (command == 'status') { print(sprintf('%J\n', public_status())); exit(0); }

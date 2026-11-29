@@ -120,6 +120,19 @@ not fetch a subscription, reload MAIN or enable periodic checks. Open
 **Services → Subscription Toolkit: подписка и скорость**. The existing UI remains
 in Russian; the English documentation does not imply an English UI translation.
 
+## Active-node uptime
+
+Open **Аптайм серверов** on the Servers page. The report defaults to the
+current calendar month in the browser's time zone and supports a date range
+within the last 180 days. A reserve appears only for intervals when it was
+selected for MAIN. The current preferred node is always shown.
+
+Availability is estimated from the scheduled control probes over each
+node's active time. The report exposes unknown time separately and excludes
+it from the percentage. Collection starts after installation and stores
+only node IDs, display names, timestamps and probe outcomes on the router.
+It does not change the control probe or switching policy.
+
 ## Configure a subscription
 
 The Servers page refreshes public status without importing or applying changes.

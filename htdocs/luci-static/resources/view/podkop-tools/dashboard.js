@@ -8,6 +8,52 @@
 'require ui';
 
 const status = rpc.declare({ object: 'podkop-tools', method: 'status', params: ['token'], expect: {} });
+const uptime = rpc.declare({ object: 'podkop-tools', method: 'uptime', params: ['start', 'end'], expect: {} });
+function uptimePanel() {
+    const from = E('input', { type: 'date', 'aria-label': 'Начало периода' });
+    const to = E('input', { type: 'date', 'aria-label': 'Конец периода' });
+    const output = E('div', { role: 'status' });
+    function epoch(input, nextDay) {
+        return input.value ? String((() => {
+            const [year, month, day] = input.value.split('-').map(Number);
+            return new Date(year, month - 1, day + Number(nextDay)).getTime() / 1000;
+        })()) : '';
+    }
+    function duration(seconds) {
+        return seconds ? Math.floor(seconds / 3600) + ' ч ' + Math.floor(seconds % 3600 / 60) + ' мин ' + seconds % 60 + ' с' : '0 с';
+    }
+    async function load() {
+        dom.content(output, 'Загрузка…');
+        try {
+            const now = new Date();
+            const monthStart = String(new Date(now.getFullYear(), now.getMonth(), 1).getTime() / 1000);
+            const report = await uptime(epoch(from, false) || monthStart, epoch(to, true));
+            if (!report.ok) throw new Error('range');
+            const titles = ['Сервер', 'Использовался', 'Доступен', 'Недоступен', 'Нет данных', 'Аптайм'];
+            const format = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
+            dom.content(output, [
+                E('p', {}, format.format(report.start * 1000) + ' — ' + format.format(report.end * 1000)),
+                E('table', { class: 'table' }, [
+                    E('tr', { class: 'tr table-titles' }, titles.map(title => E('th', { class: 'th' }, title))),
+                    ...report.rows.sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.used - a.used).map(row =>
+                        E('tr', { class: 'tr' }, [row.name + (row.preferred ? ' (приоритетный)' : ''),
+                            duration(row.used), duration(row.up), duration(row.down), duration(row.unknown),
+                            row.uptime == null ? '—' : row.uptime.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + '%']
+                            .map(value => E('td', { class: 'td' }, value))))
+                ]),
+                E('p', {}, 'Аптайм оценивается по контрольным HTTPS-проверкам за время работы узла. Пропуски исключаются из процента.')
+            ]);
+        } catch (_) {
+            dom.content(output, 'Не удалось получить отчёт. Проверьте даты: доступны последние 180 дней.');
+        }
+    }
+    return E('details', { class: 'stk-section', toggle: event => { if (event.target.open && !output.hasChildNodes()) load(); } }, [
+        E('summary', {}, 'Аптайм серверов'),
+        E('p', {}, ['С ', from, ' по ', to, ' ', button('Показать аптайм', load, false)]),
+        output
+    ]);
+}
+
 const actions = {};
 ['seed', 'fetch', 'apply', 'select', 'latency', 'service', 'speed'].forEach(function(name) {
     actions[name] = rpc.declare({ object: 'podkop-tools', method: name,
@@ -602,6 +648,7 @@ return view.extend({
                     button('Запустить проверку', () => this.startTests(nodes.filter(n => this.scope === 'all' || n.selected).map(n => n.id), this.selectedTests()),
                         unavailable('measurement') || !this.selectedTests().length || !nodes.some(n => this.scope === 'all' || n.selected))
                 ]))]),
+                (this.uptimeReportPanel ??= uptimePanel()),
                 this.statisticsPanel(nodes),
                 cards.length ? E('div', { 'class': 'stk-grid stk-servers' }, cards) :
                     E('p', {}, 'Серверов пока нет. В разделе «Подписка и маршрутизация» нажмите «Прочитать текущий MAIN».')

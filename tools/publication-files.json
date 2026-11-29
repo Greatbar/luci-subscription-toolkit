@@ -33,6 +33,7 @@
   "root/usr/libexec/podkop-tools/policy.uc",
   "root/usr/libexec/podkop-tools/probe-worker",
   "root/usr/libexec/podkop-tools/statistics.uc",
+  "root/usr/libexec/podkop-tools/uptime.uc",
   "root/usr/libexec/podkop-tools/task",
   "root/usr/libexec/rpcd/podkop-tools",
   "root/usr/share/luci/menu.d/luci-app-subscription-toolkit.json",
