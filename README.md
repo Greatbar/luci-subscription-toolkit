@@ -26,7 +26,8 @@ v0.2.0: [policy, deadlines and history](docs/V0.2.0.md). [Changelog](CHANGELOG.m
   Measurements do not switch MAIN. Full 4 MiB downloads below 0.5 seconds remain
   numeric and are marked as short samples.
 - Private subscription URL and state. Public RPC excludes URLs, server addresses,
-  UUIDs and keys. The masked URL field writes outside the shared LuCI UCI queue.
+  UUIDs and keys. The saved URL is visible to users who can edit Toolkit settings.
+  The URL is stored outside the shared LuCI UCI queue.
 
 ## Compatibility
 

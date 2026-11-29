@@ -29,7 +29,8 @@
           "batch",
           "cancel",
           "schedule",
-          "source"
+          "source",
+          "source_get"
         ]
       }
     }

@@ -33,8 +33,8 @@ function harness() {
   v.redraw(h.state);
   const summary = walk(tree).find(n => n.attrs['aria-label'] === 'Сводка');
   assert.ok(text(summary).includes('Активный и предпочтительный сервер <script>bad</script>'));
+  assert.ok(text(summary).includes('Выбран вручную'));
   assert.ok(!text(summary).includes('Предпочтительный сервер Предпочтение'));
-  assert.ok(text(tree).includes('Выбор сервера Выбор пользователя'));
   assert.ok(!text(tree).includes('Причина переключения Выбор пользователя'));
   h.state.preferred_id = h.a;
   v.redraw(h.state);
@@ -46,7 +46,10 @@ function harness() {
   probeHarness.state.control = {ok: null, at: 1700000000, failures: 0};
   assert.ok(text(probeView.render(await probeView.load())).includes('Неизвестно'));
   probeHarness.state.control.ok = true;
-  assert.ok(text(probeView.render(await probeView.load())).includes('Ответ сайта Получен'));
+  const probeTree = probeView.render(await probeView.load());
+  assert.ok(text(probeTree).includes('Ответ сайта Получен'));
+  assert.ok(!text(probeTree).includes('Неудачные пробы'));
+  assert.ok(!text(probeTree).includes('По задержке Выключено'));
   assert.equal(h.requests.filter(r => r.method === 'statistics').length, 0);
   const panel = walk(tree).find(n => n.tag === 'details' && text(n.children[0]) === 'Статистика HTTPS');
   assert.ok(panel);
@@ -55,7 +58,7 @@ function harness() {
   assert.ok(text(tree).includes('75 %'));
   assert.ok(text(tree).includes('Успешных проб: 3 из 4'));
   assert.ok(text(tree).includes('Подтверждённых отказов: 1'));
-  assert.ok(text(tree).includes('Часы без проб исключены из расчёта доступности'));
+  assert.ok(text(tree).includes('История неполная.'));
   assert.ok(!text(tree).includes('История с:'));
   assert.equal(walk(tree).filter(n => n.tag === 'svg').length, 3);
   assert.ok(walk(tree).filter(n => n.tag === 'svg').every(n => n.ns === 'http://www.w3.org/2000/svg'));

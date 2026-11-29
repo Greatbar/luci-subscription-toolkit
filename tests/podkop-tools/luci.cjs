@@ -20,18 +20,39 @@ function env(write=true) {
     if(['latency','service','speed'].includes(spec.method)) {state.measurement={sequence:(state.measurement?.sequence||0)+1,id:args[0],kind:spec.method,ok:args[0]!==state.failId||!!state.failKind&&spec.method!==state.failKind,error:'router_busy'};if(spec.method==='speed'){state.speed_next_at=clock/1000+60;state.nodes.find(n=>n.id===args[0]).test.speed_next_at=state.speed_next_at;}}
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
     if(spec.method==='uptime'&&hooks.uptime)return hooks.uptime(...args);
+    if(spec.method==='source_get')return {url:hooks.sourceUrl};
     return spec.method==='status'?state:{ok:true,queued:true};}};
   const form={NamedSection:0,Flag:1,Value:2,ListValue:3,DynamicList:4,
     Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
-  const args={E,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];}},rpc,poll:{add:f=>polls.push(f)},
+  const args={E,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];if(hooks.content)hooks.content(n);}},rpc,poll:{add:f=>polls.push(f)},
     ui:{showModal:(title,children)=>{modal.tree=E('div',{},children);},hideModal:()=>{modal.tree=null;},addNotification(){ }},
     setTimeout:(resolve,ms)=>{clock+=ms;resolve();},Date:class extends Date {static now(){return clock;}},L:{hasViewPermission:()=>write},document:{addEventListener(){}},form};
   function load(name){return new Function(...Object.keys(args),fs.readFileSync(path.join(root,name+'.js'),'utf8'))(...Object.values(args));}
   return {requests,polls,modal,options,state,load,hooks};
 }
 (async()=>{
+  const interaction=env(), dashboard=interaction.load('dashboard'), root=dashboard.render(await dashboard.load());
+  const picker={tagName:'SELECT'}, viewport={scrollX:20,scrollY:640,scrollTo({left,top}){this.scrollX=left;this.scrollY=top;}};
+  root.ownerDocument={activeElement:picker,defaultView:viewport};root.contains=element=>element===picker;
+  interaction.hooks.content=node=>{if(node===root){viewport.scrollX=0;viewport.scrollY=0;}};
+  const original=root.children[0];
+  interaction.state.nodes[0].test.latency=154;await interaction.polls[0]();
+  assert.equal(root.children[0],original,'a changed status must not replace an active picker');
+  assert.equal(dashboard.state.nodes[0].test.latency,154,'poll still reads status while interaction is active');
+  root.ownerDocument.activeElement=null;await interaction.polls[0]();
+  assert.ok(text(root).includes('154 мс'),'deferred state becomes visible after closing the picker');
+  assert.deepEqual([viewport.scrollX,viewport.scrollY],[20,640],'redraw preserves both scroll axes');
+  const updated=root.children[0];await interaction.polls[0]();
+  assert.equal(root.children[0],updated,'an unchanged status leaves the DOM in place');
+  interaction.state.nodes[0].selected=false;await interaction.polls[0]();
+  const scope=walk(root).find(node=>node.tag==='select'&&node.children.some(option=>option.attrs.value==='active'));
+  const start=button(root,'Запустить проверку');assert.equal(start.disabled,false);
+  scope.attrs.change({target:{value:'active'}});assert.equal(start.disabled,true,'the active scope requires an active server');
+  scope.attrs.change({target:{value:'all'}});assert.equal(start.disabled,false,'changing scope works without a new status');
   const h=env(), v=h.load('dashboard'), tree=v.render(await v.load());
   assert.ok(text(tree).includes('Серверы и подписка'));
+  assert.ok(walk(tree).some(n=>n.attrs?.role==='group'&&n.attrs['aria-label']==='Параметры проверки'));
+  assert.ok(!text(tree).includes('ID сервера'));
   const cards=walk(tree).filter(n=>n.tag==='article');
   assert.equal(cards.length,2);
   assert.match(cards[0].attrs.class,/\bstk-server-active\b/);
@@ -139,8 +160,7 @@ function env(write=true) {
   await initialReport;
   const cell=walk(reportPanel).find(n=>n.tag==='td'&&text(n)===literalName);
   assert.ok(cell?.textNodes,'LuCI must receive untrusted names as text nodes');
-  assert.ok(text(reportPanel).includes('Время без подтверждённого узла'));
-  assert.ok(text(reportPanel).includes('История за этот период неполная'));
+  assert.ok(text(reportPanel).includes('За часть периода нет данных.'));
   const busyReport=showReport.attrs.click();
   dates[1].value='2026-10-04';
   showReport.attrs.click();
@@ -181,11 +201,12 @@ function env(write=true) {
     apply:{available:false,reason:'generator_unavailable'},rollback:{available:false,reason:'rollback_unavailable'},
     recovery:{available:false,reason:'generator_unavailable'},measurement:{available:true}}};
   const compatibilityTree=compatibilityView.render(await compatibilityView.load());
-  assert.ok(text(compatibilityTree).includes('Эта связка версий не проверена'));
-  assert.ok(text(compatibilityTree).includes('0.7.14'));
-  assert.ok(text(compatibilityTree).includes('Нет подходящего генератора Podkop'));
+  assert.ok(!walk(compatibilityTree).some(n=>n.tag==='summary'&&text(n)==='Совместимость'));
+  assert.ok(!text(compatibilityTree).includes('Эта связка версий не проверена'));
+  assert.ok(walk(compatibilityTree).some(n=>n.tag==='summary'&&text(n)==='Диагностика'));
+  assert.ok(!walk(compatibilityTree).some(n=>n.tag==='dt'&&text(n)==='Проверено'));
   assert.equal(button(compatibilityTree,'Проверить подписку').disabled,false);
-  assert.equal(button(compatibilityTree,'Прочитать текущий MAIN').disabled,false);
+  assert.equal(button(compatibilityTree,'Прочитать текущий MAIN'),undefined);
   assert.equal(button(compatibilityTree,'Применить изменения').disabled,true);
   assert.equal(button(compatibilityTree,'Запустить проверку').disabled,false);
   await button(compatibilityTree,'Проверить подписку').attrs.click();
@@ -226,19 +247,16 @@ function env(write=true) {
   await compatibility.polls[0]();
   assert.ok(!text(compatibilityTree).includes('Нет готового обновления'));
   assert.ok(!text(compatibilityTree).includes('Кандидат Нет'));
-  assert.ok(text(compatibilityTree).includes('Путь загрузки Системное подключение'));
-  compatibility.state.fetch_path='direct';
-  await compatibility.polls[0]();
-  assert.ok(text(compatibilityTree).includes('Путь загрузки Изолированное прямое подключение'));
-  compatibility.state.fetch_path='saved_server';
-  await compatibility.polls[0]();
-  assert.ok(text(compatibilityTree).includes('Путь загрузки Сохранённый сервер подписки'));
-  compatibility.state.compatibility.versions.podkop='<img src=x onerror=alert(1)>';
-  await compatibility.polls[0]();
-  assert.ok(text(compatibilityTree).includes('<img src=x onerror=alert(1)>'));
+  assert.ok(!text(compatibilityTree).includes('Путь загрузки'));
   assert.ok(!JSON.stringify(compatibilityTree).includes('innerHTML'));
+  const readOnlySettings=ro.load('settings');readOnlySettings.render(await readOnlySettings.load());
+  assert.ok(!ro.requests.some(request=>request.method==='source_get'));
+  h.hooks.sourceUrl='https://provider.invalid/sub?token=PRIVATE';
   const settings=h.load('settings');settings.render(await settings.load());
-  const url=h.options.find(o=>o.name==='subscription_url');assert.equal(url.password,true);assert.equal(url.cfgvalue(),'');await url.write('main','https://provider.invalid/sub?token=TEST');assert.deepEqual(h.requests.at(-1),{method:'source',args:['https://provider.invalid/sub?token=TEST']});assert.equal(url.validate('', 'https://provider.invalid/sub?token=PRIVATE'),true);assert.notEqual(url.validate('','http://provider.invalid/sub'),true);
+  const url=h.options.find(o=>o.name==='subscription_url');assert.ok(!url.password);assert.equal(url.cfgvalue(),h.hooks.sourceUrl);
+  assert.ok(h.requests.some(request=>request.method==='source_get'&&request.nobatch));
+  const requestCount=h.requests.length;await url.write('main',h.hooks.sourceUrl);assert.equal(h.requests.length,requestCount);
+  await url.write('main','https://provider.invalid/sub?token=TEST');assert.deepEqual(h.requests.at(-1),{method:'source',args:['https://provider.invalid/sub?token=TEST']});assert.equal(url.validate('', 'https://provider.invalid/sub?token=PRIVATE'),true);assert.notEqual(url.validate('','http://provider.invalid/sub'),true);
   assert.ok(!text(tree).includes('subscription_url'));assert.ok(h.options.some(o=>o.name==='apply_policy'&&o.values.some(v=>v[0]==='manual')));
   console.log('PASS LuCI: batch request, independent results, token receipts, cancel, refreshed speed cap, short sample, permissions, stale metrics, uptime queue');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -17,4 +17,9 @@ class AuditTests(unittest.TestCase):
   changed=audit.scan(('https://'+'fixture.example.invalid/two').encode(),'allowed')[0]
   self.assertNotEqual(audit.key(original),audit.key(moved))
   self.assertNotEqual(audit.key(original),audit.key(changed))
+ def test_reviewed_merge_does_not_allow_other_commit_identities(self):
+  identity=b'committer Forge <robot@example.invalid> 1 +0000\n'
+  audit.validate_commit_identities(identity,'4e134d434c8171802aa19f7d59a3e832ab6c7412')
+  with self.assertRaisesRegex(audit.SecurityError,'unreviewed Git author metadata'):
+   audit.validate_commit_identities(identity,'0'*40)
 if __name__=='__main__':unittest.main()
