@@ -22,4 +22,15 @@ class AuditTests(unittest.TestCase):
   audit.validate_commit_identities(identity,'4e134d434c8171802aa19f7d59a3e832ab6c7412')
   with self.assertRaisesRegex(audit.SecurityError,'unreviewed Git author metadata'):
    audit.validate_commit_identities(identity,'0'*40)
+ def test_github_merge_accepts_only_the_reviewed_public_roles(self):
+  parents=(b'parent '+b'0'*40+b'\n')*2
+  author=b'author Greatbar <49417698+Greatbar@users.noreply.github.com> 1 +0000\n'
+  committer=b'committer GitHub <noreply@github.com> 1 +0000\n'
+  signature=b'gpgsig -----BEGIN PGP SIGNATURE-----\n'
+  message=b'\nMerge pull request #2 from Greatbar/fix/luci\n'
+  audit.validate_commit_identities(parents+author+committer+signature+message,'0'*40)
+  with self.assertRaisesRegex(audit.SecurityError,'unreviewed Git author metadata'):
+   audit.validate_commit_identities(parents+author.replace(b'Greatbar',b'Other')+committer+signature+message,'0'*40)
+  with self.assertRaisesRegex(audit.SecurityError,'unreviewed Git author metadata'):
+   audit.validate_commit_identities(parents+author+committer+message,'0'*40)
 if __name__=='__main__':unittest.main()

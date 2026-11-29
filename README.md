@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.3.2-r1 (Experimental)
+# LuCI Subscription Toolkit — v0.3.3-r1 (Experimental)
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -95,8 +95,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.2-r1.apk`,
-`luci-subscription-toolkit-0.3.2-r1-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.3-r1.apk`,
+`luci-subscription-toolkit-0.3.3-r1-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -113,7 +113,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.2-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.3-r1.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does
@@ -158,13 +158,24 @@ is under Details. Pending candidates are excluded from this panel.
 3. Review changes and the selected node; confirm the exact candidate version.
    Apply always fetches and validates the source again.
 4. Enable automation explicitly. Defaults: fetch every 6 hours, health every
-   15 minutes, candidate TTL 12 hours, window deferral 6 hours and maximum change
+   minute, candidate TTL 12 hours, window deferral 6 hours and maximum change
    series delay 24 hours.
 
 An apply requiring reload can interrupt connections. Removing the selected node
 requires a verified fallback. If all candidates fail, MAIN remains unchanged;
-there is no automatic DIRECT fallback for PROXY. Recovery requires two separated
-failed health probes, with at least 30 minutes between recovery attempts.
+there is no automatic DIRECT fallback for PROXY. Recovery defaults to three
+consecutive failed HTTPS probes covering at least two minutes, followed by a
+confirmation probe.
+
+The dashboard's automatic server selection is optional. It compares recent
+HTTPS latency on the same endpoint and can use a saved speed measurement as a
+tiebreaker. Switching can change the public IP address and country. Turning the
+checkbox off keeps the current server. Emergency recovery and deferred
+subscription updates are configured separately.
+
+From a root shell, pass the exact `pending_version` from `task status` as the
+argument to `task apply-verified`. The command fetches and checks the approved
+revision again and probes every profile before applying it.
 
 The URL lives in `/etc/config/podkop_tools_subscription` (0600); settings in
 `/etc/config/podkop_tools`; accepted state, pending candidates and rollback data

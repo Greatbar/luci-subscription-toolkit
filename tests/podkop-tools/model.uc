@@ -41,6 +41,13 @@ assert(index(proxy_uri(empty_sni), 'sni=') < 0, 'empty_sni_is_omitted_from_uri')
 delete profile.outbounds[0].streamSettings.tlsSettings.serverName;
 let default_sni = parse_provider(sprintf('%J', [profile])).nodes[0];
 assert(canonical(empty_sni.outbound) == canonical(default_sni.outbound), 'absent_sni_uses_same_default');
+let old_sni = json(sprintf('%J', empty_sni));
+old_sni.id = hash('accepted');
+old_sni.outbound.tls.server_name = '';
+let renamed = { ...default_sni, name: 'Renamed' };
+let migrated = plan([old_sni], [renamed], old_sni.id, hash);
+assert(!migrated.runtime_changed && migrated.labels_changed && migrated.selected_id == old_sni.id &&
+    migrated.nodes[0].id == old_sni.id, 'empty_sni_rename_keeps_accepted_id_without_reload');
 profile.outbounds[0].streamSettings.tlsSettings.serverName = 'localhost';
 let explicit_sni = parse_provider(sprintf('%J', [profile])).nodes[0];
 assert(explicit_sni.outbound.tls.server_name == 'localhost' && index(proxy_uri(explicit_sni), 'sni=localhost') >= 0,

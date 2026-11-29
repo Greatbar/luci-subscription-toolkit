@@ -62,6 +62,19 @@ export function latency_improves(active, candidate, config) {
     return active != null && candidate != null &&
         active - candidate >= max(config.improvement_ms ?? 50, active * (config.improvement_percent ?? 20) / 100);
 };
+export function latency_target(nodes, active, metrics, deferred, cursor, config) {
+    let candidates = filter(nodes, n => n.id != active && !deferred[n.id]);
+    let best = rank_by_latency(candidates, metrics)[0], current = metrics[active]?.delay;
+    if (best && nonnegative_measurement(current) && metrics[best.id].delay < current &&
+        latency_improves(current, metrics[best.id].delay, config)) return { node: best, cursor };
+
+    for (let offset = 0; offset < length(nodes); offset++) {
+        let position = (cursor + offset) % length(nodes), node = nodes[position];
+        if (node.id != active && !deferred[node.id] && !metrics[node.id])
+            return { node, cursor: (position + 1) % length(nodes) };
+    }
+    return null;
+};
 export function latency_better(active, candidate, config) {
     return latency_improves(active, candidate, config) && candidate <= (config.latency_threshold_ms ?? 1000) * 0.8;
 };

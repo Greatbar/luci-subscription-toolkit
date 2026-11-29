@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.3-r1 — 2026-11-29 (Experimental)
+
+- Keep the server and period selectors open during background refresh. Align
+  server cards and controls on narrow screens.
+- Show the saved subscription URL to users with write access to the Toolkit.
+- Accept TLS subscriptions with no explicit SNI and preserve existing MAIN state
+  and server identities during an upgrade.
+- Add an optional dashboard switch for automatic server selection by latency.
+  Emergency recovery and deferred subscription updates have their own settings.
+- Add an operator command that verifies each profile before applying an approved
+  subscription revision.
+
 ## 0.3.2-r1 — 2026-11-29 (Experimental)
 
 - Report uptime over active MAIN intervals, with UTC daily rollups, explicit

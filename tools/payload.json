@@ -9,7 +9,7 @@
     "source": "htdocs/luci-static/resources/view/podkop-tools/settings.js",
     "target": "www/luci-static/resources/view/podkop-tools/settings.js",
     "mode": 420,
-    "sha256": "57d9c707bda5ac487903de2122cc0f262f0692087f2a2e7473613800a55e26d9"
+    "sha256": "0d207531dfa4724f5430340025aa8768f2c10c9e0c987572c02f096970bac326"
   },
   {
     "source": "root/etc/config/podkop_tools",
@@ -39,7 +39,7 @@
     "source": "root/usr/libexec/podkop-tools/backend.uc",
     "target": "usr/libexec/podkop-tools/backend.uc",
     "mode": 420,
-    "sha256": "2b5c1a00747a11fb500c142f560f7101e649567b475dde8381431da238adb72f"
+    "sha256": "d35e9d91956af31718de7643991be123f6398fbf3d4d058dd813174ab691037b"
   },
   {
     "source": "root/usr/libexec/podkop-tools/boot",
@@ -57,13 +57,13 @@
     "source": "root/usr/libexec/podkop-tools/model.uc",
     "target": "usr/libexec/podkop-tools/model.uc",
     "mode": 420,
-    "sha256": "caac6d6e98301ccef46fa1cfcb9389e16f199c46b455b6d0e706a66d48b5642c"
+    "sha256": "cf0d7d2a74a74794b6991b64dc70f53566a7049181979868cfaf10ecd26552b0"
   },
   {
     "source": "root/usr/libexec/podkop-tools/task",
     "target": "usr/libexec/podkop-tools/task",
     "mode": 493,
-    "sha256": "100c99c74b1291dfc83ab08d17a4238cbb934fdedd72d26ee65f8d793ca8c9fe"
+    "sha256": "7bd92725a65ae50375a82399465b6c9101989ef7c594739e41316d283750b8fc"
   },
   {
     "source": "root/usr/libexec/rpcd/podkop-tools",
@@ -123,7 +123,7 @@
     "source": "root/usr/libexec/podkop-tools/policy.uc",
     "target": "usr/libexec/podkop-tools/policy.uc",
     "mode": 420,
-    "sha256": "ccd93d0e9f19f5b1d1c35d40ed12826519c69f7d37943bbf298ac35778ef79fe"
+    "sha256": "3a731c430cc1e2b3c6fac1a3f0b7d6acda8b489f5f4571783442f291d553c993"
   },
   {
     "source": "root/usr/libexec/podkop-tools/statistics.uc",

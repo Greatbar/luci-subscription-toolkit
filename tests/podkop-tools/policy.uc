@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-import { priority_order, rank_by_latency, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import { priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 let n=0;
 function check(ok,label){if(!ok)die(label);n++;}
 let nodes=[{id:'a'},{id:'b'},{id:'c'},{id:'d'}];
@@ -10,6 +10,13 @@ check(join('', map(rank_by_latency(nodes, measured), node => node.id)) == 'cbda'
 check(join('', map(rank_by_latency(nodes, { a: { delay: 0, speed: '100' }, b: { delay: 0 },
     c: { delay: '42' }, d: { delay: -1 } }), node => node.id)) == 'ab', 'invalid_measurements_and_stable_ties');
 check(!length(rank_by_latency(nodes, {})), 'only_measured_nodes_ranked');
+let partial = { a: { delay: 300 }, b: { delay: 500 } };
+let discovery = latency_target(nodes, 'a', partial, {}, 0, {});
+check(discovery.node.id == 'c' && discovery.cursor == 3, 'partial_measurements_discover_unmeasured_reserve');
+check(latency_target(nodes, 'a', partial, { c: true }, 0, {}).node.id == 'd', 'deferred_reserve_does_not_block_discovery');
+check(latency_target(nodes, 'a', { a: { delay: 300 }, b: { delay: 50 }, c: { delay: 100 } }, { b: true }, 0, {}).node.id == 'c',
+    'deferred_cached_winner_does_not_block_next_winner');
+check(latency_target(nodes, 'a', partial, {}, discovery.cursor, {}).node.id == 'd', 'discovery_advances_round_robin');
 let o=null;
 for(let t in [0,60,120])o=observe(o,'signature',t,false,null,{});
 check(o.confirmed && o.failures==3,'three_failures_over120');

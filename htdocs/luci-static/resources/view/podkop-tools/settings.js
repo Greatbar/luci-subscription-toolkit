@@ -60,9 +60,6 @@ return view.extend({
         numeric('probe_timeout_seconds', 'Таймаут HTTPS-пробы, с', '5', 'range(1,5)');
         numeric('failure_seconds', 'Минимальная длительность отказа, с', '120', 'range(1,86400)');
         numeric('failure_count', 'Последовательных ошибок для отказа', '3', 'range(1,100)');
-        o = s.option(form.Flag, 'best_latency_enabled', 'Автовыбор по задержке',
-            'При заметном улучшении переключается на доступный сервер с меньшей задержкой. Сохранённый замер скорости помогает при равной задержке.');
-        o.default = '0'; o.rmempty = false;
         o = s.option(form.Flag, 'latency_enabled', 'Переключение при устойчивой высокой задержке',
             'По умолчанию выключено. При включении резерв должен пройти HTTPS-пробу и улучшить задержку на оба заданных порога.');
         o.default = '0'; o.rmempty = false;
@@ -73,8 +70,7 @@ return view.extend({
             ['improvement_ms', 'Минимальное улучшение, мс', '50', 'range(0,60000)']
         ]) {
             const field = numeric(key, label, value, range);
-            field.depends('latency_enabled', '1');
-            field.depends('best_latency_enabled', '1');
+            if (!state.policy?.best_latency_enabled) field.depends('latency_enabled', '1');
         }
         numeric('cooldown_seconds', 'Пауза между автоматическими переключениями, с', '600', 'range(0,86400)');
         o = s.option(form.Flag, 'failback_enabled', 'Возвращаться к предпочтительному серверу',

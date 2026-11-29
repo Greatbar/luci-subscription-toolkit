@@ -104,8 +104,11 @@ delay_probe = function(state,node) {
     return result;
 };
 let actual_strict_measure = strict_measure;
-strict_measure = function(node, seconds) {
-    let result = actual_strict_measure(node, seconds);
+strict_measure = function(node, seconds, endpoint) {
+    let trace = '/tmp/fixture-latency-trace';
+    fs.writefile(trace, (fs.readfile(trace) ?? '') + node.name + '\\n');
+    if (node.name == 'Швеция' && fs.stat('/tmp/fixture-unknown-sweden')) return { ok: null, delay: null };
+    let result = actual_strict_measure(node, seconds, endpoint);
     if (result?.ok) result.delay = ({ 'Швеция': fs.stat('/tmp/fixture-slow-sweden') ? 450 : 180,
         'Латвия': 500, 'Германия': 280 })[node.name] ?? result.delay;
     return result;
@@ -113,55 +116,110 @@ strict_measure = function(node, seconds) {
 let command = ARGV[0]''',1)
         assert instrumented!=original
         before=fingerprint();old_pid=pid()
-        uci('podkop_tools.main.best_latency_enabled',1)
-        try:
-            write(backend,instrumented)
-            measured={'Швеция':180,'Латвия':500,'Германия':280}
+        health_endpoint=dex('uci','get','podkop_tools.main.health_url').stdout.strip()
+        tests_path='/tmp/podkop-tools/tests.json'
+        nodes=read('/etc/podkop-tools/state.json')['nodes']
+        sweden=next(n['id'] for n in nodes if n['name']=='Швеция')
+        measured={'Швеция':180,'Латвия':500,'Германия':280}
+        def seed_latency(names, old_endpoint=None):
             cached={node['id']:{'latency':measured[node['name']], 'latency_at':int(time.time()), 'latency_basis':'isolated',
+                                'latency_endpoint':old_endpoint if node['id']==sweden and old_endpoint else health_endpoint,
                                 'latency_profile_signature':json.dumps(node['outbound'],sort_keys=True,separators=(',',':'))}
-                    for node in read('/etc/podkop-tools/state.json')['nodes']}
-            write('/tmp/podkop-tools/tests.json',json.dumps(cached))
-            task('health')
-            record('auto_latency_respects_manual_switch_cooldown',public()['selected_id']==selected and fingerprint()==before and pid()==old_pid)
+                    for node in nodes if node['name'] in names}
+            write(tests_path,json.dumps(cached))
+            return cached
+        def allow_auto_switch():
             meta=read('/etc/podkop-tools/selection.json');meta['last_switch']-=601
             write('/etc/podkop-tools/selection.json',json.dumps(meta))
+        def next_health():
+            health=read('/tmp/podkop-tools/health-v2.json');health['at']-=60;health['mono']-=60
+            write('/tmp/podkop-tools/health-v2.json',json.dumps(health))
+            task('health')
+        def auto_picked_germany():
+            status=public();winner=next(n for n in status['nodes'] if n['selected'])
+            return (winner['name']=='Германия' and status['preferred_id']==winner['id'] and
+                    status['selection_origin']=='best_latency' and status['policy']['best_latency_enabled'] and
+                    fingerprint()==before and pid()==old_pid)
+        task('best-latency-set','1')
+        try:
+            write(backend,instrumented)
+            seed_latency(measured)
+            task('health')
+            record('auto_latency_respects_manual_switch_cooldown',public()['selected_id']==selected and fingerprint()==before and pid()==old_pid)
+            allow_auto_switch()
             write('/tmp/fixture-slow-sweden','1')
-            def next_health():
-                health=read('/tmp/podkop-tools/health-v2.json');health['at']-=60;health['mono']-=60
-                write('/tmp/podkop-tools/health-v2.json',json.dumps(health))
-                task('health')
             next_health()
             record('auto_latency_rejects_cached_winner_if_new_probe_is_slow',public()['selected_id']==selected and fingerprint()==before)
             next_health()
-            status=public();winner=next(n for n in status['nodes'] if n['selected'])
-            record('auto_latency_promotes_verified_winner_without_reload',winner['name']=='Германия' and
-                   status['preferred_id']==winner['id'] and status['selection_origin']=='best_latency' and
-                   status['policy']['best_latency_enabled'] and fingerprint()==before and pid()==old_pid)
+            record('auto_latency_promotes_verified_winner_without_reload',auto_picked_germany())
+
+            task('select',selected);allow_auto_switch()
+            cached=seed_latency(('Латвия','Швеция'))
+            write('/tmp/fixture-unknown-sweden','1')
+            next_health()
+            record('auto_latency_unknown_preserves_last_sample',
+                   read(tests_path)[sweden]==cached[sweden] and public()['selected_id']==selected)
+            next_health()
+            record('auto_latency_discovers_unmeasured_reserve_after_local_unknown',auto_picked_germany())
+
+            task('select',selected);allow_auto_switch()
+            seed_latency(measured,old_endpoint=health_endpoint+'?previous=1')
+            dex('rm','-f','/tmp/podkop-tools/health-v2.json','/tmp/fixture-unknown-sweden','/tmp/fixture-latency-trace')
+            task('health')
+            trace=dex('cat','/tmp/fixture-latency-trace').stdout.splitlines()
+            stale=next(n['test'] for n in public()['nodes'] if n['id']==sweden)
+            record('auto_latency_ignores_measurements_from_previous_endpoint',
+                   auto_picked_germany() and trace==['Германия','Латвия'] and stale['latency_stale'] and 'latency_endpoint' not in stale)
         finally:
             write(backend,original)
-            uci('podkop_tools.main.best_latency_enabled',0)
-            dex('rm','-f','/tmp/fixture-slow-sweden')
+            task('best-latency-set','0')
+            dex('rm','-f','/tmp/fixture-slow-sweden','/tmp/fixture-unknown-sweden','/tmp/fixture-latency-trace')
         selected=reset((14501,14502,14503,14504))
         marker='/etc/podkop-tools/transaction.json'
         write(marker,'{}');before=fingerprint();old_pid=pid();before_status=read('/tmp/podkop-tools/status.json')
-        blocked=task('apply-verified',check=False)
+        blocked=task('apply-verified','a'*64,check=False)
         record('verified_apply_leaves_existing_recovery_alone',not blocked['ok'] and
                blocked['error']=='recovery_required' and read(marker)=={} and fingerprint()==before and pid()==old_pid and
                read('/tmp/podkop-tools/status.json')==before_status)
         dex('rm','-f',marker)
+        change('Швеция',14504);task('fetch')
+        approved=public()['pending_version'];assert approved
+        age_pending(verified_age=13)
+        shared_paths=('/etc/podkop-tools/pending.json','/etc/podkop-tools/change-series.json',
+                      '/etc/podkop-tools/download.json','/tmp/podkop-tools/fetch-path.json')
+        def shared_snapshot():
+            return [dex('cat',path,check=False).stdout for path in shared_paths]
+        def provider_version():
+            # Calculate the exact version of a fixture without publishing it through fetch.
+            prefix=original.split('let command = ARGV',1)[0]
+            dex('mkdir','-p','/tmp/podkop-tools/job')
+            write('/tmp/fixture-verified-source.json',json.dumps(state['profiles']))
+            write('/tmp/fixture-verified-version.uc',prefix+"""
+let accepted = load(BASE + '/state.json');
+let parsed = parse_provider(fs.readfile('/tmp/fixture-verified-source.json'));
+print(snapshot_version(reconcile(accepted.nodes, parsed.nodes, hash)));
+""")
+            try:return dex('ucode','/tmp/fixture-verified-version.uc').stdout.strip()
+            finally:dex('rm','-f','/tmp/podkop-tools/job/hash','/tmp/fixture-verified-source.json','/tmp/fixture-verified-version.uc')
+        assert provider_version()==approved
+        previous=shared_snapshot();assert all(previous)
         change('Швеция',14505);before=fingerprint();old_pid=pid()
-        failed=task('apply-verified',check=False)
+        rotated=task('apply-verified',approved,check=False)
+        record('verified_apply_rejects_rotated_version_without_publishing',not rotated['ok'] and
+               rotated['error']=='pending_changed' and shared_snapshot()==previous and fingerprint()==before and pid()==old_pid)
+        rejected_version=provider_version();assert rejected_version!=approved
+        failed=task('apply-verified',rejected_version,check=False)
         record('verified_apply_preserves_MAIN_when_any_profile_fails',not failed['ok'] and
-               failed['error']=='candidate_endpoint_unreachable' and fingerprint()==before and pid()==old_pid)
+               failed['error']=='candidate_endpoint_unreachable' and shared_snapshot()==previous and fingerprint()==before and pid()==old_pid)
         state['profiles']=[p for p in state['profiles'] if p['remarks']!='Швеция']
-        changed=task('apply-verified',check=False)
+        changed=task('apply-verified',provider_version(),check=False)
         record('verified_apply_preserves_MAIN_when_server_set_changes',not changed['ok'] and
-               changed['error']=='pending_changed' and fingerprint()==before and pid()==old_pid)
+               changed['error']=='pending_changed' and shared_snapshot()==previous and fingerprint()==before and pid()==old_pid)
         state['profiles']=copy.deepcopy(provider);change('Швеция',14504)
         def fail_next_download():
             state['on_sub']=lambda: state.update(mode='unavailable')
         state['on_sub']=fail_next_download
-        assert task('apply-verified')['ok']
+        assert task('apply-verified',approved)['ok']
         assert state.pop('on_sub',None) is not None and state['mode']=='valid'
         record('verified_apply_uses_a_single_fresh_candidate_and_preserves_selection',
                not public()['pending'] and public()['selected_id']==selected and pid()!=old_pid and
