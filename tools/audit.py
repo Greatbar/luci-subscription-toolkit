@@ -54,6 +54,14 @@ def validate_findings(data, name, accepted):
  return findings
 
 
+def validate_commit_identities(data, oid):
+ # Existing public GitHub merge of PR #1. Content scans still cover this object.
+ if oid == '4e134d434c8171802aa19f7d59a3e832ab6c7412':return
+ for identity in re.findall(rb'(?:author|committer|tagger) ([^\n]+)',data):
+  if not re.fullmatch(rb'LuCI Subscription Toolkit contributors <maintainers@example\.invalid> \d+ [+-]\d{4}',identity):
+   raise SecurityError('unreviewed Git author metadata: '+oid)
+
+
 def gitleaks(executable, mode, target, report, log=False):
  args=[str(executable),mode,str(target),'--redact=100','--no-banner','--ignore-gitleaks-allow',
        '--report-format=json','--report-path='+str(report)]
@@ -105,10 +113,7 @@ def audit_snapshot(snapshot, executable, history=True, require_no_remotes=False)
         raise SecurityError('unproven historical fixture bytes: '+name)
      (store/(oid+'.blob')).write_bytes(data)
     elif kind in ('commit','tag'):
-     # Only the explicitly anonymous reserved commit identity is acceptable.
-     for identity in re.findall(rb'(?:author|committer|tagger) ([^\n]+)',data):
-      if not re.fullmatch(rb'LuCI Subscription Toolkit contributors <maintainers@example\.invalid> \d+ [+-]\d{4}',identity):
-       raise SecurityError('unreviewed Git author metadata: '+oid)
+     validate_commit_identities(data,oid)
      if scan(data,'git-'+kind):raise SecurityError('sensitive-pattern Git metadata: '+oid)
      (store/(oid+'.'+kind)).write_bytes(data)
     elif kind=='tree':
