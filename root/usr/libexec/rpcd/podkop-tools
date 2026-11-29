@@ -3,7 +3,7 @@
 set -eu
 case "$1" in
 list)
-    printf '%s\n' '{"source":{"url":""},"source_get":{},"status":{"token":""},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{},"apply":{"version":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{}}'
+    printf '%s\n' '{"source":{"url":""},"source_get":{},"status":{"token":""},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{},"apply":{"version":""},"apply_prepared":{"version":"","token":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{}}'
     ;;
 call)
     case "$2" in
@@ -52,6 +52,17 @@ call)
             version=$(jq -er '.version | select(type=="string" and length==64)' 2>/dev/null)
             case "$version" in *[!a-f0-9]*) exit 2 ;; esac
             set -- apply "$version"
+            ;;
+        apply_prepared)
+            request=$(jq -ser '
+                def hex64: type == "string" and length == 64 and
+                    (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+                select(length == 1 and (.[0] | type) == "object") | .[0]
+                | [.version,.token]
+                | select(all(hex64))
+                | join(":")
+            ' 2>/dev/null) || exit 2
+            set -- apply-prepared "${request%%:*}" "${request#*:}"
             ;;
         select|speed|latency|service)
             id=$(jq -er '.id | select(type=="string" and length==64)' 2>/dev/null)

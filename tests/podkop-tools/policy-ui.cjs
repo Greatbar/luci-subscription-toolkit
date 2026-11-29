@@ -47,7 +47,11 @@ function harness() {
   assert.ok(text(probeView.render(await probeView.load())).includes('Неизвестно'));
   probeHarness.state.control.ok = true;
   const probeTree = probeView.render(await probeView.load());
-  assert.ok(text(probeTree).includes('Ответ сайта Получен'));
+  const reports = walk(probeTree).find(n => n.attrs.class === 'stk-history');
+  assert.deepEqual(reports.children.map(n => text(n.children[0])), ['Аптайм серверов', 'Статистика HTTPS', 'Диагностика']);
+  const diagnostics = reports.children.at(-1);
+  assert.ok(!diagnostics.attrs.open, 'diagnostics starts collapsed');
+  assert.ok(text(diagnostics).includes('Проверка связи по HTTPS Успешно'));
   assert.ok(!text(probeTree).includes('Неудачные пробы'));
   assert.ok(!text(probeTree).includes('По задержке Выключено'));
   assert.equal(h.requests.filter(r => r.method === 'statistics').length, 0);

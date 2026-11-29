@@ -77,10 +77,11 @@ function uptimePanel() {
 }
 
 const actions = {};
-['seed', 'fetch', 'apply', 'select', 'latency', 'service', 'speed'].forEach(function(name) {
+['seed', 'fetch', 'select', 'latency', 'service', 'speed'].forEach(function(name) {
     actions[name] = rpc.declare({ object: 'podkop-tools', method: name,
-        params: name === 'apply' ? ['version'] : ['select', 'latency', 'service', 'speed'].includes(name) ? ['id'] : [], expect: {} });
+        params: ['select', 'latency', 'service', 'speed'].includes(name) ? ['id'] : [], expect: {} });
 });
+actions.apply_prepared = rpc.declare({ object: 'podkop-tools', method: 'apply_prepared', params: ['version', 'token'], expect: {}, nobatch: true, reject: true });
 actions.batch = rpc.declare({ object: 'podkop-tools', method: 'batch', params: ['ids', 'kinds', 'speed_bytes', 'token'], expect: {} });
 actions.cancel = rpc.declare({ object: 'podkop-tools', method: 'cancel', params: ['token'], expect: {} });
 const labels = { latency: 'Задержка', service: 'Telegram Web', speed: 'Скорость' };
@@ -103,8 +104,18 @@ const compatibilityReasons = {
     state_conflict: 'Состояние Toolkit расходится с конфигурацией Podkop', operation_failed: 'Не удалось выполнить операцию'
 };
 function compatibilityReason(reason) { return compatibilityReasons[reason] || 'Обнаружена несовместимость операции'; }
+function applyFailure(code) {
+    return ({ pending_expired: 'Срок подтверждения истёк. Проверьте подписку ещё раз.',
+        pending_changed: 'Подписка изменилась. Подтвердите новую версию.',
+        selected_endpoint_unreachable: 'Выбранный сервер не ответил на проверку. Изменения не применены.',
+        apply_rolled_back: 'Применение не удалось. Восстановлена предыдущая конфигурация.',
+        busy: 'Роутер занят. Повторите применение после завершения задания.',
+        apply_timeout: 'Роутер не завершил применение вовремя. Проверьте состояние серверов.' })[code] ||
+        compatibilityReasons[code] || 'Не удалось применить изменения. Подробности — в разделе «Диагностика».';
+}
 function capabilityBlocked(state, name) { return state.compatibility?.capabilities?.[name]?.available === false; }
-function operationCapability(kind) { return ({seed: 'selector', select: 'switch', latency: 'measurement', service: 'measurement', speed: 'measurement', batch: 'measurement'})[kind] || kind; }
+function jobToken() { return (Date.now().toString(16) + Math.random().toString(16).slice(2)).padStart(64, '0'); }
+function operationCapability(kind) { return ({seed: 'selector', select: 'switch', apply_prepared: 'apply', latency: 'measurement', service: 'measurement', speed: 'measurement', batch: 'measurement'})[kind] || kind; }
 function timestamp(value, compact) {
     return value ? new Date(value * 1000).toLocaleString('ru-RU', compact ?
         { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' } : undefined) : '—';
@@ -312,19 +323,19 @@ return view.extend({
         const applyIssue = s.last_apply_error;
         return this.details('diagnostics', 'Диагностика', [detailFields([
             ['Ошибка загрузки', diagnosticError(s.fetch_error)],
-            ['Ошибка применения', applyIssue !== s.fetch_stage_error ? diagnosticError(applyIssue) : null],
-            ['Ответ сайта', control?.ok === true ? 'Получен' : control?.ok === false ? 'Нет ответа' : control ? 'Неизвестно' : 'Не проверен'],
+            ['Ошибка применения', applyIssue !== s.fetch_stage_error && applyIssue !== 'pending_changed' ? diagnosticError(applyIssue) : null],
+            ['Проверка связи по HTTPS', control?.ok === true ? 'Успешно' : control?.ok === false ? 'Нет ответа' : control ? 'Неизвестно' : 'Не проверено'],
             ['Неудачные пробы', control?.failures > 0 ? control.failures : null],
             ['Восстановление', recovery?.stage ? policyLabel(recovery.stage) : null]
         ])]);
     },
     selectedTests: function() { return Object.keys(labels).filter(kind => this.tests[kind]); },
-    notify: function(message) { ui.addNotification(null, E('p', {}, [message]), 'warning'); },
+    notify: function(message, level = 'warning') { ui.addNotification(null, E('p', {}, [message]), level); },
     setBestLatency: async function(enabled) {
         if (this.running || this.localBusy || this.state.busy || !this.canWrite) return;
         const doc = this.container.ownerDocument, restoreFocus = doc?.activeElement?.id === 'stk-auto-selection';
-        this.policyRevision++;
-        this.policySaving = this.localBusy = true;
+        this.statusRevision++;
+        this.localBusy = true;
         this.redraw();
         try {
             const result = await bestLatencySet(enabled);
@@ -333,7 +344,7 @@ return view.extend({
         } catch (_) {
             this.notify('Не удалось сохранить автовыбор. Повторите попытку.');
         } finally {
-            this.policySaving = this.localBusy = false;
+            this.localBusy = false;
             this.redraw();
             if (restoreFocus && doc.activeElement === doc.body)
                 this.container.querySelector('#stk-auto-selection')?.focus({ preventScroll: true });
@@ -346,24 +357,68 @@ return view.extend({
             E('div', { 'class': 'stk-buttons right' }, [button('Закрыть', ui.hideModal)])
         ]);
     },
+    applyPrepared: async function(version) {
+        const token = jobToken();
+        const queued = await actions.apply_prepared(version, token);
+        if (!queued.ok) return this.notify(applyFailure(queued.error));
+        const deadline = Date.now() + 315000;
+        while (Date.now() < deadline) {
+            if (this.container?.isConnected === false) return;
+            let current;
+            try { current = await status(token); } catch (_) { /* Retry after a transient RPC failure. */ }
+            const receipt = current?.apply_result;
+            if (receipt?.token === token && typeof receipt.ok === 'boolean') {
+                this.redraw(current, true);
+                if (receipt.ok) this.notify('Изменения применены.', 'info');
+                else this.notify(applyFailure(receipt.error));
+                return;
+            }
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+        this.notify('Не удалось подтвердить результат применения. Проверьте состояние серверов.');
+    },
     operation: async function(kind, arg) {
         if (this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, operationCapability(kind))) return;
+        this.statusRevision++;
         this.localBusy = true; this.redraw();
         try {
+            if (kind === 'apply_prepared') return await this.applyPrepared(arg);
             const result = await actions[kind](arg);
-            if (result.ok === false) this.notify(compatibilityReasons[result.error] || result.error || 'Операция отклонена');
+            if (result.ok !== true) {
+                this.notify(compatibilityReasons[result.error] || result.error || 'Операция отклонена');
+                return;
+            }
             // RPC enqueues work; allow the existing worker to acquire its lock before polling.
             await new Promise(resolve => setTimeout(resolve, 1000));
             let s = await this.refresh();
             while (s.busy) { await new Promise(resolve => setTimeout(resolve, 1000)); s = await this.refresh(); }
+            return s;
         } catch (_) { this.notify('Не удалось выполнить операцию'); }
         finally { this.localBusy = false; this.redraw(undefined, true); }
     },
-    confirmApply: function(version) {
+    confirmApply: async function() {
+        if (this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, 'apply')) return;
+        let s = this.state;
+        if (!s.pending_confirmable) {
+            s = await this.operation('fetch');
+            if (!s) return;
+            if (s.fetch_error) return this.notify('Не удалось скачать подписку. Повторите проверку.');
+            if (s.fetch_stage_error) return this.notify('Не удалось подготовить изменения. ' + compatibilityReason(s.fetch_stage_error));
+            if (!s.pending) return this.notify('В подписке нет изменений для применения.', 'info');
+        }
+        const version = s.pending_version;
+        if (s.pending_confirmable !== true || !s.pending || !/^[0-9a-f]{64}$/.test(version || '') ||
+            !Number.isSafeInteger(s.pending_count) || s.pending_count < 1 || !s.pending_verified_at)
+            return this.notify('Нет свежей версии для подтверждения. Проверьте подписку ещё раз.');
         ui.showModal('Применить подписку?', [
+            detailFields([['Серверов', s.pending_count], ['Проверено', timestamp(s.pending_verified_at)]]),
             E('p', {}, 'Podkop может перечитать конфигурацию sing-box. Соединения могут ненадолго прерваться.'),
             E('div', { 'class': 'stk-buttons right' }, [button('Отмена', ui.hideModal),
-                button('Применить', () => { ui.hideModal(); return this.operation('apply', version); })])
+                button('Применить', () => {
+                    if (this.running || this.localBusy || this.state.busy) return this.notify(applyFailure('busy'));
+                    ui.hideModal();
+                    return this.operation('apply_prepared', version);
+                })])
         ]);
     },
     startTests: function(ids, kinds) {
@@ -418,7 +473,7 @@ return view.extend({
             if (this.stopping || this.container && this.container.isConnected === false) {
                 message = 'Проверка остановлена'; return;
             }
-            this.batchToken = (Date.now().toString(16) + Math.random().toString(16).slice(2)).padStart(64, '0');
+            this.batchToken = jobToken();
             const result = await actions.batch(ids, kinds, cap, this.batchToken);
             if (result.ok === false) throw new Error(diagnosticError(result.error) || 'Операция отклонена');
             const deadline = Date.now() + 250000;
@@ -523,12 +578,10 @@ return view.extend({
                 .stk-dashboard .stk-server-actions {
                     margin-top: auto; padding-top: 10px; border-top: 1px solid var(--stk-border);
                 }
-                .stk-dashboard .stk-disclosure-stack { display: grid; gap: 8px; margin-top: 12px; }
-                .stk-dashboard .stk-disclosure-stack > details, .stk-dashboard .stk-notice {
-                    margin: 0; padding: 10px 12px; border: 1px solid var(--stk-border); border-radius: 6px;
+                .stk-dashboard .stk-notice {
+                    margin: 12px 0 0; padding: 10px 12px; border: 1px solid var(--stk-border); border-radius: 6px;
+                    border-inline-start: 3px solid #b8791b;
                 }
-                .stk-dashboard .stk-disclosure-stack > details > summary { font-weight: 600; }
-                .stk-dashboard .stk-notice { margin-top: 12px; border-inline-start: 3px solid #b8791b; }
                 .stk-dashboard .stk-notice p { margin: 4px 0 0; }
                 .stk-dashboard .stk-detail-fields { display: grid; gap: 6px; margin: 8px 0 0; }
                 .stk-dashboard .stk-detail-fields > div {
@@ -582,16 +635,23 @@ return view.extend({
                     ])
                 ]))),
                 E('div', { 'class': 'stk-buttons' }, [button('Проверить подписку', () => this.operation('fetch'), unavailable('fetch'))
-                ].concat(s.pending ? [button('Применить изменения', () => this.confirmApply(s.pending_version), unavailable('apply') || s.pending_stale || !s.pending_version)] : [])),
+                ].concat(s.pending ? [button('Применить изменения', () => this.confirmApply(), unavailable('apply') || (!s.pending_confirmable && unavailable('fetch')))] : [])),
+                ...(s.last_apply_error === 'pending_expired' && !s.pending_confirmable
+                    ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
+                        E('strong', {}, 'Срок подтверждения истёк'),
+                        E('p', {}, s.pending ? 'Нажмите «Применить изменения», чтобы скачать подписку заново и проверить версию.' : 'Нажмите «Проверить подписку», чтобы скачать её заново.')
+                    ])] : []),
+                ...(s.pending && !s.pending_stale && s.pending_version && s.last_apply_error === 'pending_changed'
+                    ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
+                        E('strong', {}, 'Подписка изменилась во время проверки'),
+                        E('p', {}, 'Для применения новой версии требуется подтверждение.')
+                    ])] : []),
                 ...(s.fetch_stage_error ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
                     E('strong', {}, 'Подписка скачана, подготовка не удалась'),
                     E('p', {}, [compatibilityReason(s.fetch_stage_error)]),
                     ...(count(s.downloaded_count) !== null ? [E('p', {}, 'Скачано серверов: ' + s.downloaded_count +
                         (nodes.length ? '. В списке серверов: ' + nodes.length : '') + '.')] : [])
-                ])] : []),
-                E('div', { 'class': 'stk-disclosure-stack' }, [
-                    this.diagnosticsPanel(s)
-                ])
+                ])] : [])
             ]),
             E('section', { 'class': 'stk-section', 'aria-labelledby': 'stk-servers-title' }, [
                 E('div', { 'class': 'stk-server-header' }, [
@@ -633,25 +693,25 @@ return view.extend({
                         button('Прочитать текущий MAIN', () => this.operation('seed'), unavailable('selector'))
                     ]),
                 E('div', { 'class': 'stk-history' }, [
-                    (this.uptimeReportPanel ??= uptimePanel()), this.statisticsPanel(nodes)
+                    (this.uptimeReportPanel ??= uptimePanel()), this.statisticsPanel(nodes), this.diagnosticsPanel(s)
                 ])
             ])
         ]);
     },
     render: function(data) {
         this.canWrite = !L.hasViewPermission || L.hasViewPermission();
-        this.policyRevision = 0;
+        this.statusRevision = 0;
         this.tests = { latency: true, service: true, speed: false }; this.scope = 'all'; this.openDetails = {}; this.failures = {};
         this.statisticsId = data.preferred_id || (data.nodes || []).find(n => n.selected)?.id || (data.nodes || [])[0]?.id || '';
         this.statisticsPeriod = '24h'; this.statisticsData = null; this.statisticsLoading = false; this.statisticsError = false;
         this.container = E('div');
         this.redraw(data);
         poll.add(async () => {
-            if (this.running || this.policySaving) return;
-            const token = this.batchToken, policyRevision = this.policyRevision;
+            if (this.running || this.localBusy) return;
+            const token = this.batchToken, statusRevision = this.statusRevision;
             try {
                 const state = await status(token || '');
-                if (!this.running && this.batchToken === token && this.policyRevision === policyRevision) this.redraw(state, true);
+                if (!this.running && !this.localBusy && this.batchToken === token && this.statusRevision === statusRevision) this.redraw(state, true);
             } catch (_) { /* Keep the last successful state during a transient RPC failure. */ }
         }, 3);
         return this.container;

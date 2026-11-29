@@ -155,8 +155,10 @@ is under Details. Pending candidates are excluded from this panel.
 1. Enter an HTTPS subscription URL in settings. An empty replacement field keeps
    the existing URL. Redirects and URL userinfo are rejected; TLS is verified.
 2. Fetch the subscription. This validates a candidate without applying MAIN.
-3. Review changes and the selected node; confirm the exact candidate version.
-   Apply always fetches and validates the source again.
+3. Confirm the exact candidate shown in LuCI. LuCI refreshes it before asking for
+   confirmation when it is more than five minutes old. The router checks the
+   approved snapshot and chosen profile before applying. The scheduled window
+   and the original `task apply` command download the source again.
 4. Enable automation explicitly. Defaults: fetch every 6 hours, health every
    minute, candidate TTL 12 hours, window deferral 6 hours and maximum change
    series delay 24 hours.

@@ -14,11 +14,12 @@ function button(n,label) { return walk(n).find(n=>n.tag==='button' && text(n)===
 function env(write=true) {
   const requests=[], polls=[], modal={}, options=[];const hooks={};
   let clock=1000000;
-  const state={policy:{best_latency_enabled:false},speed_bytes:4194304,speed_next_at:0,count:2,pending:true,pending_version:'c'.repeat(64),nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
+  const state={policy:{best_latency_enabled:false},speed_bytes:4194304,speed_next_at:0,count:2,pending:true,pending_version:'c'.repeat(64),pending_confirmable:true,pending_verified_at:1000,pending_count:3,nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
      {id:'b'.repeat(64),name:'<img src=x onerror=alert(1)>',test:{speed_next_at:0,error:'speed_failed',at:1,service:{ok:false,error:'service_content_mismatch',at:2}}}]};
   const rpc={declare:spec=>async (...args)=>{const request={method:spec.method,args};if(spec.nobatch)request.nobatch=true;requests.push(request);if(hooks.time)hooks.time(spec.method,clock);if(hooks.request)hooks.request(spec.method,args);
     if(['latency','service','speed'].includes(spec.method)) {state.measurement={sequence:(state.measurement?.sequence||0)+1,id:args[0],kind:spec.method,ok:args[0]!==state.failId||!!state.failKind&&spec.method!==state.failKind,error:'router_busy'};if(spec.method==='speed'){state.speed_next_at=clock/1000+60;state.nodes.find(n=>n.id===args[0]).test.speed_next_at=state.speed_next_at;}}
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
+    if(spec.method==='status'&&hooks.status)return hooks.status(...args);
     if(spec.method==='uptime'&&hooks.uptime)return hooks.uptime(...args);
     if(spec.method==='source_get')return {url:hooks.sourceUrl};
     if(spec.method==='best_latency_set') {
@@ -30,7 +31,7 @@ function env(write=true) {
   const form={NamedSection:0,Flag:1,Value:2,ListValue:3,DynamicList:4,
     Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
   const args={E,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];if(hooks.content)hooks.content(n);}},rpc,poll:{add:f=>polls.push(f)},
-    ui:{showModal:(title,children)=>{modal.tree=E('div',{},children);},hideModal:()=>{modal.tree=null;},addNotification(){ }},
+    ui:{showModal:(title,children)=>{modal.tree=E('div',{},children);},hideModal:()=>{modal.tree=null;},addNotification(_,node){modal.notification=text(node);}},
     setTimeout:(resolve,ms)=>{clock+=ms;resolve();},Date:class extends Date {static now(){return clock;}},L:{hasViewPermission:()=>write},document:{addEventListener(){}},form};
   function load(name){return new Function(...Object.keys(args),fs.readFileSync(path.join(root,name+'.js'),'utf8'))(...Object.values(args));}
   return {requests,polls,modal,options,state,load,hooks};
@@ -82,10 +83,90 @@ function env(write=true) {
   assert.ok(text(tree).includes('4,5 Мбит/с')); assert.ok(text(tree).includes('Швеция'));assert.ok(text(tree).includes('Не удалось измерить скорость'));
   assert.ok(text(tree).includes('<img src=x onerror=alert(1)>'));assert.ok(!JSON.stringify(tree).includes('innerHTML'));
   await button(tree,'Проверить подписку').attrs.click();assert.equal(h.requests.filter(r=>r.method!=='status').at(-1).method,'fetch');
-  await button(tree,'Применить изменения').attrs.click();assert.ok(h.modal.tree);assert.ok(!h.requests.some(r=>r.method==='apply'));
+  const beforeConfirm=h.requests.length;
+  await button(tree,'Применить изменения').attrs.click();assert.ok(h.modal.tree);assert.equal(h.requests.length,beforeConfirm,'fresh candidate needs no further download');
+  assert.ok(!text(h.modal.tree).includes(h.state.pending_version));
+  assert.ok(text(h.modal.tree).includes('Серверов 3')&&text(h.modal.tree).includes(new Date(1000000).toLocaleString('ru-RU')));
   h.state.pending_version='d'.repeat(64);await h.polls[0]();
-  await button(h.modal.tree,'Применить').attrs.click();assert.equal(h.requests.filter(r=>r.method!=='status').at(-1).method,'apply');
-  assert.deepEqual(h.requests.filter(r=>r.method==='apply').at(-1).args,['c'.repeat(64)],'confirmation stays bound to the version shown before a poll');
+  let applyRequestId, receiptPolls=0;
+  h.hooks.request=(kind,args)=>{
+    if(kind==='apply_prepared'){
+      applyRequestId=args[1];assert.match(applyRequestId,/^[0-9a-f]{64}$/);
+      Object.assign(h.state,{state:'applied',last_apply_error:'pending_changed',apply_result:{token:h.state.pending_version,ok:true}});
+    } else if(kind==='status'&&args[0]===applyRequestId&&++receiptPolls===2)
+      h.state.apply_result={token:applyRequestId,ok:false,error:'busy'};
+  };
+  await button(h.modal.tree,'Применить').attrs.click();assert.equal(h.requests.filter(r=>r.method!=='status').at(-1).method,'apply_prepared');
+  assert.deepEqual(h.requests.filter(r=>r.method==='apply_prepared').at(-1).args,['c'.repeat(64),applyRequestId],'confirmation stays bound to the version shown before a poll');
+  assert.equal(receiptPolls,2);assert.match(h.modal.notification,/роутер занят/i,'an early busy receipt wins over global state and another token');
+  const applyNotice=walk(tree).find(n=>n.attrs.class==='stk-notice');
+  assert.ok(text(applyNotice).includes('Подписка изменилась во время проверки'));
+  assert.equal(button(tree,'Применить изменения').disabled,false,'the new revision still needs confirmation');
+  assert.equal(h.requests.filter(r=>r.method==='apply_prepared').length,1,'a new revision never applies on its own');
+  h.state.pending_confirmable=false;h.state.pending_stale=true;
+  h.state.last_apply_error='pending_expired';await h.polls[0]();
+  assert.ok(text(tree).includes('Срок подтверждения истёк'));
+  assert.equal(button(tree,'Применить изменения').disabled,false,'an expired candidate can be refreshed');
+  const refreshed='e'.repeat(64);
+  h.hooks.request=kind=>{if(kind==='fetch')Object.assign(h.state,{pending_stale:false,pending_confirmable:true,pending_version:refreshed,pending_count:4,pending_verified_at:1100});};
+  const beforeRefresh=h.requests.length;
+  await button(tree,'Применить изменения').attrs.click();
+  assert.deepEqual(h.requests.slice(beforeRefresh).filter(r=>r.method!=='status').map(r=>r.method),['fetch']);
+  assert.ok(text(h.modal.tree).includes('Серверов 4')&&text(h.modal.tree).includes(new Date(1100000).toLocaleString('ru-RU')));
+  h.hooks.request=(kind,args)=>{if(kind==='apply_prepared'){
+    assert.notEqual(args[1],applyRequestId);
+    h.state.apply_result={token:args[1],ok:false,error:'selected_endpoint_unreachable'};
+  }};
+  await button(h.modal.tree,'Применить').attrs.click();
+  assert.equal(h.requests.filter(r=>r.method==='apply_prepared').at(-1).args[0],refreshed);
+  assert.match(h.modal.notification,/выбранный сервер не ответил/i);
+  h.hooks.request=(kind,args)=>{if(kind==='apply_prepared')
+    h.state.apply_result={token:args[1],ok:false,error:'apply_timeout'};};
+  await button(tree,'Применить изменения').attrs.click();await button(h.modal.tree,'Применить').attrs.click();
+  assert.match(h.modal.notification,/не завершил применение вовремя/i);
+  h.hooks.request=(kind,args)=>{if(kind==='apply_prepared'){
+    h.state.last_apply_error='apply_rolled_back';
+    h.state.apply_result={token:args[1],ok:true,error:null};
+  }};
+  await button(tree,'Применить изменения').attrs.click();await button(h.modal.tree,'Применить').attrs.click();
+  assert.equal(h.modal.notification,'Изменения применены.','success belongs to the confirmed operation');
+  const race=env(), raceView=race.load('dashboard'), raceTree=raceView.render(await raceView.load());
+  let finishOldStatus, finishApplyStatus;
+  race.hooks.status=token=>new Promise(resolve=>{
+    if(token)finishApplyStatus=()=>resolve({...race.state,pending:false,apply_result:{token,ok:true,error:null}});
+    else if(!finishOldStatus)finishOldStatus=()=>resolve({...race.state});
+    else resolve({...race.state});
+  });
+  const oldStatus=race.polls[0]();
+  await button(raceTree,'Применить изменения').attrs.click();
+  const applying=button(race.modal.tree,'Применить').attrs.click();
+  await Promise.resolve();
+  assert.equal(typeof finishApplyStatus,'function');
+  const statusesWhileApplying=race.requests.length;
+  const competingPoll=race.polls[0]();
+  const extraStatus=race.requests.length!==statusesWhileApplying;
+  await competingPoll;
+  finishApplyStatus();await applying;
+  assert.equal(button(raceTree,'Применить изменения'),undefined);
+  finishOldStatus();await oldStatus;
+  assert.equal(button(raceTree,'Применить изменения'),undefined,'a poll sent before apply must not redraw the old candidate');
+  assert.equal(extraStatus,false,'apply already polls status, so the background poll must stay idle');
+  const lost=env(), lostView=lost.load('dashboard'), lostTree=lostView.render(await lostView.load());
+  lost.state.state='applied';
+  await button(lostTree,'Применить изменения').attrs.click();
+  await button(lost.modal.tree,'Применить').attrs.click();
+  const lostPolls=lost.requests.filter(r=>r.method==='status'&&r.args[0]);
+  assert.ok(lostPolls.length>=300&&lostPolls.length<=320,'wait for a bounded interval beyond the task timeout');
+  assert.match(lost.modal.notification,/не удалось подтвердить результат/i);
+  await button(tree,'Применить изменения').attrs.click();await button(h.modal.tree,'Отмена').attrs.click();assert.equal(h.modal.tree,null);
+  h.state.pending_confirmable=false;
+  h.hooks.request=kind=>{if(kind==='fetch')h.state.fetch_error='subscription_unavailable_or_invalid';};
+  await button(tree,'Применить изменения').attrs.click();assert.equal(h.modal.tree,null);assert.match(h.modal.notification,/скачать|загрузить/i);
+  h.hooks.request=kind=>{if(kind==='fetch')Object.assign(h.state,{fetch_error:null,pending:false});};
+  await button(tree,'Применить изменения').attrs.click();assert.equal(h.modal.tree,null);assert.match(h.modal.notification,/нет изменений/i);
+  h.state.pending=false;await h.polls[0]();
+  assert.ok(!text(tree).includes('Подписка изменилась во время проверки'),'hide the notice after the candidate disappears');
+  delete h.hooks.request;
   // A whole list uses one backend request and keeps independent metrics.
   h.requests.length=0;h.state.failId='a'.repeat(64);
   await button(tree,'Запустить проверку').attrs.click();
@@ -233,9 +314,9 @@ function env(write=true) {
   assert.equal(button(compatibilityTree,'Запустить проверку').disabled,false);
   await button(compatibilityTree,'Проверить подписку').attrs.click();
   assert.ok(compatibility.requests.some(r=>r.method==='fetch'));
-  const applyCount=compatibility.requests.filter(r=>r.method==='apply').length;
-  await compatibilityView.operation('apply','c'.repeat(64));
-  assert.equal(compatibility.requests.filter(r=>r.method==='apply').length,applyCount);
+  const applyCount=compatibility.requests.filter(r=>r.method==='apply_prepared').length;
+  await compatibilityView.operation('apply_prepared','c'.repeat(64));
+  assert.equal(compatibility.requests.filter(r=>r.method==='apply_prepared').length,applyCount);
   await compatibilityView.runTests(compatibility.state.nodes.map(n=>n.id),['latency']);
   assert.ok(compatibility.requests.some(r=>r.method==='batch'));
   compatibility.state.compatibility.capabilities.switch={available:false,reason:'api_unavailable'};
