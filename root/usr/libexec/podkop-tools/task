@@ -18,6 +18,9 @@ case "${1:-}" in
         exec ucode /usr/libexec/podkop-tools/backend.uc statistics "$2" "$3" ;;
     history-save|history-restore) [ "$#" -eq 1 ]; exec ucode /usr/libexec/podkop-tools/backend.uc "$1" ;;
     status) exec ucode /usr/libexec/podkop-tools/backend.uc status "${2:-}" ;;
+    best-latency-set)
+        [ "$#" -eq 2 ]
+        case "$2" in 0|1) ;; *) exit 2;; esac ;;
     cancel)
         [ "$#" -eq 2 ] && [ "${#2}" -eq 64 ]
         case "$2" in *[!a-f0-9]*) exit 2;; esac
@@ -32,7 +35,7 @@ case "${1:-}" in
         case "$token" in *[!a-f0-9]*) exit 2;; esac
         ;;
     source|seed|migrate|fetch|check|health|due|restore|rollback) [ "$#" -eq 1 ] ;;
-    apply|select|speed|latency|service)
+    apply|apply-verified|select|speed|latency|service)
         [ "$#" -eq 2 ]
         [ "${#2}" -eq 64 ]
         case "$2" in *[!a-f0-9]*) exit 2;; esac
@@ -140,7 +143,7 @@ started_at=$(date +%s)
 started_mono=$(monotime)
 # Measurement commands must not recover an interrupted MAIN transaction.
 # Leave recovery to an explicit maintenance operation; never reload for a metric.
-case "$1" in migrate|service|speed|latency|batch)
+case "$1" in migrate|service|speed|latency|batch|apply-verified)
     if [ -f /etc/podkop-tools/transaction.json ]; then
         reject "$1" recovery_required
     fi ;;
@@ -161,9 +164,9 @@ cleanup() {
             fi ;;
         esac
     fi
-    # Downloads and private URL updates never restore an interrupted MAIN.
+    # Downloads and settings writes never restore an interrupted MAIN.
     # Leave the marker and recovery to an explicit maintenance operation.
-    case "$task_kind" in source|fetch|check) ;; *)
+    case "$task_kind" in source|fetch|check|best-latency-set) ;; *)
         if [ -f /etc/podkop-tools/transaction.json ]; then
             timeout -s TERM 150 ucode /usr/libexec/podkop-tools/backend.uc rollback 8>&- >/dev/null 2>&1 || :
         fi ;;

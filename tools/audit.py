@@ -57,6 +57,15 @@ def validate_findings(data, name, accepted):
 def validate_commit_identities(data, oid):
  # Existing public GitHub merge of PR #1. Content scans still cover this object.
  if oid == '4e134d434c8171802aa19f7d59a3e832ab6c7412':return
+ header,_,message=data.partition(b'\n\n')
+ identities=re.findall(rb'^(?:author|committer|tagger) [^\n]+',header,re.M)
+ # Publishing through GitHub inserts these two public identities on merge commits.
+ if (len(re.findall(rb'^parent [0-9a-f]{40}$',header,re.M))==2 and len(identities)==2 and
+     re.fullmatch(rb'author Greatbar <49417698\+Greatbar@users\.noreply\.github\.com> \d+ [+-]\d{4}',identities[0]) and
+     re.fullmatch(rb'committer GitHub <noreply@github\.com> \d+ [+-]\d{4}',identities[1]) and
+     b'\ngpgsig -----BEGIN PGP SIGNATURE-----' in header and
+     re.match(rb'Merge pull request #[0-9]+ from Greatbar/[A-Za-z0-9._/-]+(?:\n|$)',message)):
+  return
  for identity in re.findall(rb'(?:author|committer|tagger) ([^\n]+)',data):
   if not re.fullmatch(rb'LuCI Subscription Toolkit contributors <maintainers@example\.invalid> \d+ [+-]\d{4}',identity):
    raise SecurityError('unreviewed Git author metadata: '+oid)

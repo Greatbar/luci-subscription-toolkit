@@ -19,6 +19,7 @@
       ],
       "ubus": {
         "podkop-tools": [
+          "best_latency_set",
           "seed",
           "fetch",
           "apply",

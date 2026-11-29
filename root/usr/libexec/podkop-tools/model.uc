@@ -44,7 +44,9 @@ function parse_provider(raw) {
             if (index(['none', 'tls', 'reality'], security) < 0) { push(skipped, 'unsupported_security'); continue; }
             if (security != 'none') {
                 let tls = (security == 'reality' ? stream.realitySettings : stream.tlsSettings) ?? {};
-                out.tls = { enabled: true, server_name: tls.serverName ?? '' };
+                out.tls = { enabled: true };
+                // Podkop omits an empty SNI so sing-box can use the server address.
+                if ((tls.serverName ?? '') !== '') out.tls.server_name = tls.serverName;
                 if (tls.fingerprint) out.tls.utls = { enabled: true, fingerprint: tls.fingerprint };
                 if (tls.alpn) out.tls.alpn = tls.alpn;
                 if (tls.allowInsecure) out.tls.insecure = true;
@@ -66,10 +68,18 @@ function parse_provider(raw) {
     return { nodes, skipped };
 }
 
+function normalized_outbound(out) {
+    if (!out?.tls?.enabled || out.tls.server_name !== '') return out;
+    let tls = { ...out.tls };
+    delete tls.server_name;
+    return { ...out, tls };
+}
+
 function reconcile(previous, incoming, hash) {
     let assigned = {}, consumed = {};
     for (let i = 0; i < length(incoming); i++) {
-        let matches = filter(previous, old => !consumed[old.id] && canonical(old.outbound) == canonical(incoming[i].outbound));
+        let signature = canonical(normalized_outbound(incoming[i].outbound));
+        let matches = filter(previous, old => !consumed[old.id] && canonical(normalized_outbound(old.outbound)) == signature);
         if (length(matches) == 1) { assigned[i] = matches[0].id; consumed[matches[0].id] = true; }
     }
     for (let i = 0; i < length(incoming); i++) {
@@ -84,8 +94,8 @@ function reconcile(previous, incoming, hash) {
 
 function plan(previous, incoming, selected, hash, fallback) {
     let nodes = reconcile(previous, incoming, hash), by_id = {}, old = {}, current = {}, old_names = {}, names = {};
-    for (let n in previous) { old[n.id] = n.outbound; old_names[n.id] = n.name; }
-    for (let n in nodes) { by_id[n.id] = n; current[n.id] = n.outbound; names[n.id] = n.name; }
+    for (let n in previous) { old[n.id] = normalized_outbound(n.outbound); old_names[n.id] = n.name; }
+    for (let n in nodes) { by_id[n.id] = n; current[n.id] = normalized_outbound(n.outbound); names[n.id] = n.name; }
     let chosen = selected;
     if (!by_id[chosen]) {
         require_value(by_id[fallback] != null, 'fallback_not_verified');
@@ -101,11 +111,11 @@ function plan(previous, incoming, selected, hash, fallback) {
         runtime_changed: canonical(old) != canonical(current), labels_changed: canonical(old_names) != canonical(names), fallback_used: selected != chosen };
 }
 
-function proxy_uri(node) {
+function render_proxy_uri(node, legacy_sni) {
     let o = node.outbound, query = { encryption: 'none', type: o.transport?.type ?? 'tcp', security: o.tls?.reality ? 'reality' : o.tls?.enabled ? 'tls' : 'none' };
     if (o.flow) query.flow = o.flow;
     if (o.tls?.enabled) {
-        query.sni = o.tls.server_name;
+        if (legacy_sni || (o.tls.server_name ?? '') !== '') query.sni = o.tls.server_name;
         if (o.tls.utls?.enabled) query.fp = o.tls.utls.fingerprint;
         if (o.tls.alpn) query.alpn = join(',', o.tls.alpn);
         if (o.tls.insecure) query.allowInsecure = '1';
@@ -118,6 +128,9 @@ function proxy_uri(node) {
     return 'vless://' + o.uuid + '@' + host + ':' + o.server_port + '?' +
         join('&', map(sort(keys(query)), k => k + '=' + encode(query[k]))) + '#' + encode(node.name);
 }
+function proxy_uri(node) { return render_proxy_uri(node, false); }
+// Reproduce signed snapshots and exact file hashes from releases through 0.3.2.
+function legacy_proxy_uri(node) { return render_proxy_uri(node, true); }
 
 function sample(metrics, result, cap, min_bytes, min_seconds) {
     let bytes = +metrics.size_download, body = +metrics.time_total - +metrics.time_starttransfer;
@@ -153,4 +166,4 @@ function deferred_gate(candidate, series, now, delay, max_wait) {
     return { ready: false, trigger: 'version_hold' };
 }
 
-export { canonical, encode, decode, parse_provider, reconcile, plan, proxy_uri, sample, service_sample, deferred_gate };
+export { canonical, encode, decode, parse_provider, reconcile, plan, proxy_uri, legacy_proxy_uri, normalized_outbound, sample, service_sample, deferred_gate };

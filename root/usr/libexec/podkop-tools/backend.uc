@@ -2,13 +2,14 @@
 import * as fs from 'fs';
 import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
-import { priority_order, observe, reserve_slot, nonemergency_allowed, latency_better, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import { priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
 import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
-import { canonical, parse_provider, reconcile, plan, proxy_uri, encode, decode, sample, service_sample, deferred_gate } from '/usr/libexec/podkop-tools/model.uc';
+import { canonical, parse_provider, reconcile, plan, proxy_uri, legacy_proxy_uri, normalized_outbound, encode, decode, sample, service_sample, deferred_gate } from '/usr/libexec/podkop-tools/model.uc';
 
-const BASE = '/etc/podkop-tools', TMP = '/tmp/podkop-tools', JOB = TMP + '/job';
+const BASE = '/etc/podkop-tools', TMP = '/tmp/podkop-tools', JOB = TMP + '/job', SETTINGS = '/etc/config/podkop_tools';
+const BEST_LATENCY_SETTING = BASE + '/best-latency.json';
 let ctx = cursor(), probe_pid = null, batch_request = null;
 let execution_deadline = null, runtime_cache = null;
 function monotime() { return +split(trim(fs.readfile('/proc/uptime')), ' ')[0]; }
@@ -47,6 +48,13 @@ function atomic_copy(source, target) {
         !fs.chmod(target + '.podkop-tools-new', 0600) || !fs.rename(target + '.podkop-tools-new', target)) die('apply_failed');
 }
 function cfg(key, fallback) { return ctx.get('podkop_tools', 'main', key) ?? fallback; }
+function best_latency_enabled() {
+    let saved = fs.readfile(BEST_LATENCY_SETTING, 8);
+    if (saved != null) return saved == 'true';
+    // The former committed UCI flag is the default until the dashboard first saves a choice.
+    let committed = cursor();
+    return committed.load(SETTINGS) == true && committed.get('podkop_tools', 'main', 'best_latency_enabled') == '1';
+}
 function priorities() { let p=ctx.get('podkop_tools','main','priority_ids') ?? []; return type(p)=='array'?p:[p]; }
 function owns_ag(config) { let marker = config.get('podkop', 'antigravity', 'subscription_node_id'); return type(marker) == 'string' && length(marker) > 0; }
 function number(key, fallback, min, max) {
@@ -148,7 +156,7 @@ function require_operation(name) {
     }
     compatible();
     if (name == 'health') dependency(['/usr/bin/timeout']);
-    if (index(['apply', 'due'], name) >= 0) {
+    if (index(['apply', 'due', 'apply-verified'], name) >= 0) {
         generation_requirements(); dependency(['/etc/init.d/podkop', '/usr/bin/timeout', '/usr/bin/dig']);
     } else if (index(['speed', 'latency', 'service', 'batch', 'recovery'], name) >= 0) measurement_requirements();
 }
@@ -201,6 +209,13 @@ function server_uri(value) {
     }
     return { peer: parts[0], query, name: length(fragment) > 1 ? substr(decoded, index(decoded, '#') + 1) : 'Server' };
 }
+function comparable_server_uri(value) {
+    let parsed = server_uri(value);
+    // A literal hostname "null" is distinct from an omitted or empty TLS SNI.
+    if ((parsed.query.security == 'tls' || parsed.query.security == 'reality') && parsed.query.sni === '')
+        delete parsed.query.sni;
+    return parsed;
+}
 function antigravity_node(config, nodes) {
     if (!owns_ag(config)) return null;
     let id = config.get('podkop', 'antigravity', 'subscription_node_id');
@@ -236,13 +251,13 @@ function verify_antigravity(config, nodes, generated, error) {
     if (config.get('podkop', 'antigravity', 'proxy_config_type') == 'selector') {
         let tags = map(nodes, (n, i) => sprintf('antigravity-%d-out', i + 1));
         let links = config.get('podkop', 'antigravity', 'selector_proxy_links') ?? [];
-        if (canonical(map(links, server_uri)) != canonical(map(map(nodes, proxy_uri), server_uri)) ||
+        if (canonical(map(links, comparable_server_uri)) != canonical(map(map(nodes, proxy_uri), comparable_server_uri)) ||
             length(actual) != length(nodes) + 1) die(error);
         let group = filter(actual, o => o.tag == 'antigravity-out')[0];
         if (group?.type != 'selector' || canonical(group.outbounds) != canonical(tags)) die(error);
         for (let i = 0; i < length(nodes); i++) {
             let expected = json(sprintf('%J', nodes[i].outbound)); expected.tag = tags[i];
-            if (canonical(filter(actual, o => o.tag == tags[i])[0]) != canonical(expected)) die(error);
+            if (canonical(normalized_outbound(filter(actual, o => o.tag == tags[i])[0])) != canonical(normalized_outbound(expected))) die(error);
         }
         return;
     }
@@ -250,7 +265,8 @@ function verify_antigravity(config, nodes, generated, error) {
     let configured;
     try { configured = json(config.get('podkop', 'antigravity', 'outbound_json') ?? ''); } catch (e) { die(error); }
     let expected = json(sprintf('%J', node.outbound)); expected.tag = 'antigravity-out';
-    if (canonical(configured) != canonical(node.outbound) || length(actual) != 1 || canonical(actual[0]) != canonical(expected)) die(error);
+    if (canonical(normalized_outbound(configured)) != canonical(normalized_outbound(node.outbound)) || length(actual) != 1 ||
+        canonical(normalized_outbound(actual[0])) != canonical(normalized_outbound(expected))) die(error);
 }
 function antigravity_selection(nodes) {
     let config = cursor();
@@ -285,11 +301,14 @@ function restore_antigravity(state) {
     else remember_antigravity(antigravity_selection(state.nodes));
 }
 function main_profiles(config) { return sections.main_profiles(config); }
-function managed_configuration(nodes) {
+function vless_signature(config) {
+    return canonical(map(filter(config.outbounds, o => o.type == 'vless'), normalized_outbound));
+}
+function managed_configuration(nodes, serialize, parse) {
     let fresh = cursor('/etc/config', JOB + '/read-delta', '');
     return { connection_type: fresh.get('podkop', 'main', 'connection_type'),
         proxy_config_type: fresh.get('podkop', 'main', 'proxy_config_type'),
-        selector_proxy_links: map(nodes ? map(nodes, proxy_uri) : (fresh.get('podkop', 'main', 'selector_proxy_links') ?? []), server_uri) };
+        selector_proxy_links: map(nodes ? map(nodes, serialize ?? proxy_uri) : (fresh.get('podkop', 'main', 'selector_proxy_links') ?? []), parse ?? server_uri) };
 }
 function state_digest(state) {
     let value = json(sprintf('%J', state)); delete value.state_hash;
@@ -312,13 +331,16 @@ function validate_state(state) {
         ids[n.id] = true;
     }
     if (!ids[state.selected_id]) die('state_conflict');
-    if (state.schema_version == 2 && (state.state_hash != state_digest(state) ||
-        state.managed_hash != hash(canonical(managed_configuration(state.nodes))))) die('state_conflict');
-    else if (state.schema_version != 2 && (state.schema_version != null || state.managed_hash != null || state.state_hash != null)) die('state_conflict');
+    if (state.schema_version == 2) {
+        if (state.state_hash != state_digest(state)) die('state_conflict');
+        if (state.managed_hash != hash(canonical(managed_configuration(state.nodes))) &&
+            state.managed_hash != hash(canonical(managed_configuration(state.nodes, legacy_proxy_uri)))) die('state_conflict');
+    }
+    else if (state.schema_version != null || state.managed_hash != null || state.state_hash != null) die('state_conflict');
 }
 function server_selection(state) {
     validate_state(state);
-    let live = managed_configuration(), expected = managed_configuration(state.nodes);
+    let live = managed_configuration(null, null, comparable_server_uri), expected = managed_configuration(state.nodes);
     if (live.connection_type != 'proxy' || live.proxy_config_type != 'selector' || canonical(live) != canonical(expected)) die('state_conflict');
     let group = api('/proxies/main-out'), r = runtime();
     if (canonical(group.all) != canonical(map(state.nodes, (n, i) => sprintf('main-%d-out', i + 1)))) die('state_conflict');
@@ -329,7 +351,7 @@ function server_selection(state) {
         let o = filter(actual, x => x.tag == group.all[i])[0];
         if (!o) die('state_conflict');
         o = json(sprintf('%J', o)); delete o.tag;
-        if (canonical(o) != canonical(state.nodes[i].outbound)) die('state_conflict');
+        if (canonical(normalized_outbound(o)) != canonical(normalized_outbound(state.nodes[i].outbound))) die('state_conflict');
     }
     let node = state.nodes[index(group.all, group.now)];
     if (!node) die('state_conflict');
@@ -370,9 +392,12 @@ function migrate_state() {
         must(['/bin/mkdir', '-p', JOB + '/migration', JOB + '/migration-delta'], 'staging_failed');
         must(['/bin/cp', BASE + '/rollback/podkop', JOB + '/migration/podkop'], 'staging_failed');
         let staged = cursor(JOB + '/migration', JOB + '/migration-delta', '');
-        staged.set('podkop', 'main', 'selector_proxy_links', map(state.nodes, proxy_uri));
-        staged.set('podkop', 'settings', 'config_path', JOB + '/generated.json'); staged.commit('podkop');
-        staged.set('podkop', 'settings', 'config_path', '/etc/sing-box/config.json'); staged.commit('podkop');
+        for (let serialize in [proxy_uri, legacy_proxy_uri]) {
+            staged.set('podkop', 'main', 'selector_proxy_links', map(state.nodes, serialize));
+            staged.set('podkop', 'settings', 'config_path', JOB + '/generated.json'); staged.commit('podkop');
+            staged.set('podkop', 'settings', 'config_path', '/etc/sing-box/config.json'); staged.commit('podkop');
+            if (filehash(JOB + '/migration/podkop') == state.podkop_hash) break;
+        }
         if (filehash(JOB + '/migration/podkop') != state.podkop_hash) die('state_conflict');
     }
     let selected = server_selection(state);
@@ -397,6 +422,11 @@ function write_main(source, expected) {
         if (filehash('/etc/config/podkop') != filehash(source)) die('uci_changed_after_write');
     } catch (e) { file.close(); die(e.message); }
     file.close();
+}
+function set_best_latency(value) {
+    if (value != '0' && value != '1') die('invalid_settings');
+    let enabled = value == '1';
+    if (fs.readfile(BEST_LATENCY_SETTING, 8) != sprintf('%J', enabled)) save(BEST_LATENCY_SETTING, enabled);
 }
 function probe_port_open(port) {
     let address = sprintf(':%04X', port);
@@ -463,7 +493,13 @@ function health(node) {
 }
 function healthy_fallback(nodes, chosen) {
     let meta=load(BASE+'/selection.json',{});
-    let order=filter(priority_order(nodes,meta.preferred_id,priorities()),n=>n.id!=chosen);
+    let preferred = meta.preferred_id, reserves = priorities();
+    if (best_latency_enabled()) {
+        let ranked = ranked_reserves(nodes, time());
+        reserves = [...map(ranked, n => n.id), preferred, ...reserves];
+        preferred = null;
+    }
+    let order=filter(priority_order(nodes,preferred,reserves),n=>n.id!=chosen);
     let deadline = time() + 90;
     for (let node in order) {
         if (time() >= deadline) break;
@@ -475,12 +511,16 @@ function pending_fresh(pending) {
     let age = number('pending_max_age_hours', 12, 1, 72) * 3600;
     return pending?.verified_at > 0 && pending.verified_at <= time() && time() - pending.verified_at < age;
 }
+function snapshot_version(nodes) {
+    let signature = {};
+    for (let node in nodes) signature[node.id] = { name: node.name, outbound: node.outbound };
+    return hash(canonical(signature));
+}
 function expire_pending() {
     let pending = load(BASE + '/pending.json');
     if (pending?.verified_at) {
         validate_state({ nodes: pending.nodes, selected_id: pending.selected_id });
-        let signature = {}; for (let n in pending.nodes) signature[n.id] = { name: n.name, outbound: n.outbound };
-        if (pending.source_hash != hash(canonical(signature))) die('state_conflict');
+        if (pending.source_hash != snapshot_version(pending.nodes)) die('state_conflict');
     }
     // Retain only history across expiration, never unverified endpoint eligibility.
     if (pending && !fs.stat(BASE + '/change-series.json')) {
@@ -498,11 +538,10 @@ function expire_pending() {
 function candidate_snapshot(state, nodes, selected, verified_at, skipped) {
     let fallback = filter(nodes, n => n.id == cfg('fallback_id', ''))[0]?.id ?? nodes[0]?.id;
     // Candidate planning never switches MAIN or verifies a recovery choice.
-    let candidate = plan(state.nodes, nodes, selected, hash, fallback), signature = {};
+    let candidate = plan(state.nodes, nodes, selected, hash, fallback);
     candidate.antigravity_migration = owns_ag(ctx) && ctx.get('podkop', 'antigravity', 'proxy_config_type') == 'outbound';
     if (candidate.antigravity_migration) candidate.runtime_changed = true;
-    for (let n in nodes) signature[n.id] = { name: n.name, outbound: n.outbound };
-    candidate.source_hash = hash(canonical(signature));
+    candidate.source_hash = snapshot_version(nodes);
     let previous = expire_pending();
     candidate.first_seen = previous?.source_hash == candidate.source_hash ? previous.first_seen : time();
     candidate.version_at = candidate.first_seen;
@@ -576,7 +615,7 @@ function stage(candidate) {
     if (length(actual) != length(candidate.nodes)) die('generated_nodes_mismatch');
     for (let i = 0; i < length(actual); i++) {
         let expected = json(sprintf('%J', candidate.nodes[i].outbound)); expected.tag = sprintf('main-%d-out', i + 1);
-        if (canonical(actual[i]) != canonical(expected)) die('generated_nodes_mismatch');
+        if (canonical(normalized_outbound(actual[i])) != canonical(normalized_outbound(expected))) die('generated_nodes_mismatch');
     }
     staged.set('podkop', 'settings', 'config_path', '/etc/sing-box/config.json'); staged.commit('podkop');
     if (filehash('/etc/config/podkop') != candidate.staged_from) die('uci_changed');
@@ -651,6 +690,13 @@ function select_node(state, id, reason, previous_id) {
         record_uptime(state.nodes[position], switched_at, null);
     status_update({ state: reason, selected_id: id, control: null });
 }
+function transaction_owns_main(tx, old) {
+    let live = hash(canonical(managed_configuration()));
+    if (live == tx.after_managed || live == tx.before_managed || live == tx.rollback_managed) return true;
+    // Through 0.3.2 before_managed signed serialized nodes, even if native UCI omitted empty SNI.
+    return tx.before_managed == hash(canonical(managed_configuration(old.nodes, legacy_proxy_uri))) &&
+        canonical(managed_configuration(null, null, comparable_server_uri)) == canonical(managed_configuration(old.nodes));
+}
 function rollback() {
     require_operation('rollback');
     let backup = BASE + '/rollback', tx = load(BASE + '/transaction.json');
@@ -660,16 +706,14 @@ function rollback() {
     validate_state(old); validate_state(current);
     // A legacy interrupted transaction lacks a trustworthy post-write ownership record.
     if (tx && (tx.schema_version != 2 || !tx.after_managed || !tx.before_state)) die('recovery_conflict');
-    let live = hash(canonical(managed_configuration()));
     if (tx) {
         if (filehash(backup + '/state.json') != tx.backup_state ||
-            (live != tx.after_managed && live != tx.before_managed) ||
+            !transaction_owns_main(tx, old) ||
             (filehash(BASE + '/state.json') != tx.before_state && filehash(BASE + '/state.json') != tx.after_state &&
              filehash(BASE + '/state.json') != tx.rollback_state && filehash(BASE + '/state.json') != tx.rollback_previous_state)) die('recovery_conflict');
         let ag = antigravity_signature(cursor());
         if (ag != (tx.antigravity_before ?? null) && ag != (tx.antigravity_after ?? null) && ag != tx.antigravity_rollback) die('recovery_conflict');
     } else {
-        if (live != current.managed_hash) die('state_conflict');
         actual_selection(current);
     }
     // Only undo managed servers; retain the latest independent UCI settings.
@@ -694,10 +738,14 @@ function rollback() {
     if (length(rollback_profiles) != length(old.nodes)) die('generated_nodes_mismatch');
     for (let i = 0; i < length(old.nodes); i++) {
         let expected_node = { ...old.nodes[i].outbound, tag: sprintf('main-%d-out', i + 1) };
-        if (canonical(rollback_profiles[i]) != canonical(expected_node)) die('generated_nodes_mismatch');
+        if (canonical(normalized_outbound(rollback_profiles[i])) != canonical(normalized_outbound(expected_node))) die('generated_nodes_mismatch');
     }
     staged.set('podkop', 'settings', 'config_path', '/etc/sing-box/config.json'); staged.commit('podkop');
-    if (tx) { tx.antigravity_rollback = antigravity_signature(staged); save(BASE + '/transaction.json', tx); }
+    if (tx) {
+        tx.antigravity_rollback = antigravity_signature(staged);
+        tx.rollback_managed = hash(canonical(managed_configuration(old.nodes)));
+        save(BASE + '/transaction.json', tx);
+    }
     write_main(JOB + '/uci/podkop', expected);
     runtime_cache = null;
     must(['/usr/bin/timeout', '-s', 'TERM', '120', '/etc/init.d/podkop', 'reload'], 'rollback_failed');
@@ -743,7 +791,7 @@ function apply_candidate(candidate, urgent, selection_reason) {
     for (let file in ['podkop', 'dhcp', 'sing-box', 'state.json', 'antigravity-selection.json']) checksums += filehash(BASE + '/rollback/' + file) + '  ' + BASE + '/rollback/' + file + '\n';
     fs.writefile(BASE + '/rollback/SHA256SUMS', checksums); fs.chmod(BASE + '/rollback/SHA256SUMS', 0600);
     // A durable marker makes the next boot/task restore an interrupted apply.
-    let transaction = { schema_version: 2, started: time(), before_state: filehash(BASE + '/state.json'), before_managed: state.managed_hash, after_managed: hash(canonical(managed_configuration(candidate.nodes))), before_main: candidate.staged_from, after_main: filehash(JOB + '/uci/podkop') };
+    let transaction = { schema_version: 2, started: time(), before_state: filehash(BASE + '/state.json'), before_managed: hash(canonical(managed_configuration())), after_managed: hash(canonical(managed_configuration(candidate.nodes))), before_main: candidate.staged_from, after_main: filehash(JOB + '/uci/podkop') };
     transaction.antigravity_before = antigravity_signature(cursor());
     transaction.antigravity_after = antigravity_signature(cursor(JOB + '/uci', JOB + '/delta', ''));
     // Backup state must be the exact pre-write accepted snapshot.
@@ -760,7 +808,7 @@ function apply_candidate(candidate, urgent, selection_reason) {
         for (let i = 0; i < 30; i++) {
             try {
                 let group = api('/proxies/main-out');
-                if (length(group.all) == length(candidate.nodes) && canonical(filter(runtime().outbounds, o => o.type == 'vless')) == canonical(filter(load(JOB + '/generated.json').outbounds, o => o.type == 'vless'))) { success = true; break; }
+                if (length(group.all) == length(candidate.nodes) && vless_signature(runtime()) == vless_signature(load(JOB + '/generated.json'))) { success = true; break; }
             } catch (e) { }
             run(['/bin/sleep', '2']);
         }
@@ -772,7 +820,7 @@ function apply_candidate(candidate, urgent, selection_reason) {
         select_antigravity(state.nodes, candidate.antigravity_selected_id, candidate.antigravity_reason);
         select_node(state, candidate.selected_id, selection_reason ?? (urgent ? 'recovered' : 'applied'), selected);
         let live = runtime(), generated = load(JOB + '/generated.json');
-        if (canonical(filter(live.outbounds, o => o.type == 'vless')) != canonical(filter(generated.outbounds, o => o.type == 'vless'))) die('apply_failed');
+        if (vless_signature(live) != vless_signature(generated)) die('apply_failed');
         actual_selection(state);
         sections.assert_preserved(candidate.independent_snapshot, independent_snapshot(live, cursor()));
         // Actual DNS service check; does not treat site HTTP200 as application success.
@@ -789,15 +837,13 @@ function apply_candidate(candidate, urgent, selection_reason) {
         rollback(); fs.unlink(BASE + '/transaction.json'); die('apply_rolled_back');
     }
 }
-function fetch() {
-    require_operation('fetch');
-    expire_pending();
+function download_subscription(accepted) {
     let url = ctx.get('podkop_tools_subscription', 'main', 'url') ?? '';
     check_url(url);
-    let saved = load(BASE + '/state.json', {});
+    let saved = accepted ?? load(BASE + '/state.json', {});
     // Bootstrap optional fallback profiles from a working MAIN on first use.
     // Failure to inspect MAIN must never prohibit a direct/system download.
-    if (!length(saved.nodes ?? [])) { try { saved = state_seed(); } catch (e) {} }
+    if (!accepted && !length(saved.nodes ?? [])) { try { saved = state_seed(); } catch (e) {} }
     let selected = saved.selected_id;
     let paths = [{ id: 'direct', outbound: { type: 'direct' } }];
     // Saved profiles are optional transport fallbacks, not fetch prerequisites.
@@ -827,15 +873,21 @@ function fetch() {
     }
     fs.unlink(JOB + '/response');
     if (!parsed) die('subscription_unavailable_or_invalid');
-    let verified_at = time(), incoming = parsed.nodes, stage_error = null;
+    return { nodes: parsed.nodes, verified_at: time(), skipped: parsed.skipped, used };
+}
+function fetch() {
+    require_operation('fetch');
+    expire_pending();
+    let downloaded = download_subscription(), verified_at = downloaded.verified_at, used = downloaded.used;
+    let incoming = downloaded.nodes, stage_error = null;
     // A successful download survives an unavailable Selector/native generator.
     // This private snapshot is never an approved pending transaction.
-    save(BASE + '/download.json', { nodes: incoming, verified_at, skipped: parsed.skipped });
+    save(BASE + '/download.json', { nodes: incoming, verified_at, skipped: downloaded.skipped });
     try {
         if (fs.stat(BASE + '/transaction.json')) die('recovery_required');
-        let state = state_seed(); selected = actual_selection(state);
-        incoming = reconcile(state.nodes, parsed.nodes, hash);
-        accept_snapshot(state, incoming, selected, verified_at, parsed.skipped);
+        let state = state_seed(), selected = actual_selection(state);
+        incoming = reconcile(state.nodes, downloaded.nodes, hash);
+        accept_snapshot(state, incoming, selected, verified_at, downloaded.skipped);
     } catch (e) {
         let safe = ['recovery_required', 'unsupported_main', 'unsupported_runtime', 'api_unavailable', 'runtime_unavailable', 'state_conflict',
             'generator_unavailable', 'dependency_missing', 'sing_box_unavailable', 'validation_failed', 'generation_failed',
@@ -846,9 +898,9 @@ function fetch() {
         status_update({ state: 'downloaded', pending: false });
     }
     save(TMP + '/fetch-path.json', used);
-    status_update({ last_success: verified_at, downloaded_count: length(parsed.nodes), skipped: length(parsed.skipped),
+    status_update({ last_success: verified_at, downloaded_count: length(downloaded.nodes), skipped: length(downloaded.skipped),
         fetch_path: used == 'system' ? 'system' : used == 'direct' ? 'direct' : 'saved_server', error: null, fetch_error: null, fetch_stage_error: stage_error });
-    return { nodes: incoming, verified_at, skipped: parsed.skipped };
+    return { nodes: incoming, verified_at, skipped: downloaded.skipped };
 }
 function apply_pending(manual, approved_version) {
     let pending = expire_pending();
@@ -885,11 +937,92 @@ function apply_pending(manual, approved_version) {
     let candidate = plan(state.nodes, pending.nodes, selected, hash, fallback); candidate.before_selected = selected;
     apply_candidate(candidate, false);
 }
+function apply_verified(approved_version) {
+    if (!match(approved_version ?? '', /^[a-f0-9]{64}$/)) die('invalid_settings');
+    let state = load(BASE + '/state.json');
+    if (!state) die('state_conflict');
+    let selected = actual_selection(state);
+    let verification_deadline = monotime() + 110;
+    status_update({ last_apply_attempt: time(), last_apply_error: null, apply_blocked_reason: null });
+    // Keep the freshly fetched snapshot local to this job until it passes all probes.
+    let downloaded = download_subscription(state), nodes = reconcile(state.nodes, downloaded.nodes, hash);
+    if (snapshot_version(nodes) != approved_version) die('pending_changed');
+    let accepted_ids = sort(map(state.nodes, n => n.id));
+    if (canonical(accepted_ids) != canonical(sort(map(nodes, n => n.id)))) die('pending_changed');
+
+    let memory = match(fs.readfile('/proc/meminfo'), /MemAvailable:[[:space:]]+([0-9]+)/);
+    if (!memory || +memory[1] < 32768) die('router_busy');
+    let endpoint = cfg('health_url', 'https://www.gstatic.com/generate_204');
+    let probe_error = null;
+    execution_deadline = verification_deadline;
+    try {
+        start_probe_set(map(nodes, n => n.outbound));
+        for (let i = 0; i < length(nodes); i++) {
+            let response = curl_request(endpoint, 'http://127.0.0.1:' + (16902 + i), '/dev/null', 5, 65536);
+            if (response.code || +response.metrics.http_code != 204) die('candidate_endpoint_unreachable');
+        }
+    } catch (e) { probe_error = e.message; }
+    execution_deadline = null;
+    stop_probe();
+    if (probe_error) die(probe_error);
+    if (!pending_fresh(downloaded)) die('pending_expired');
+
+    let candidate = plan(state.nodes, nodes, selected, hash);
+    let antigravity_migration = owns_ag(ctx) && ctx.get('podkop', 'antigravity', 'proxy_config_type') == 'outbound';
+    if (!candidate.runtime_changed && !candidate.labels_changed && !antigravity_migration) return;
+    candidate.before_selected = selected;
+    status_update({ apply_trigger: 'manual_verified' });
+    apply_candidate(candidate, false);
+}
 function policy_config() {
     return { failure_seconds: number('failure_seconds',120,1,86400), failure_count: number('failure_count',3,1,100),
+        best_latency: best_latency_enabled(),
         latency_threshold_ms: number('latency_threshold_ms',1000,1,60000), latency_duration_seconds: number('latency_duration_seconds',300,1,86400),
         improvement_percent: number('improvement_percent',20,0,100), improvement_ms: number('improvement_ms',50,0,60000),
         cooldown_seconds: number('cooldown_seconds',600,0,86400) };
+}
+function recent_sample(at, now, max_age) {
+    return type(at) == 'int' && at > 0 && at <= now && now - at <= max_age;
+}
+function health_endpoint() { return cfg('health_url', 'https://www.gstatic.com/generate_204'); }
+function latency_tests() {
+    // Optional benchmark data must not block periodic checks or recovery.
+    try { return load(TMP + '/tests.json', {}) ?? {}; } catch (e) { return {}; }
+}
+function same_latency_context(test, profile, endpoint) {
+    return test?.latency_profile_signature == profile && test.latency_endpoint == endpoint;
+}
+function best_latency_metrics(nodes, records, tests, now, basis, endpoint) {
+    let metrics = {};
+    for (let node in nodes) {
+        let profile = canonical(node.outbound), record = records[node.id], test = tests[node.id];
+        let fresh_record = basis == 'clash' && record?.profile_signature == profile && record.endpoint == endpoint &&
+            recent_sample(record.at, now, 900);
+        let fresh_test = test?.latency_basis == basis && same_latency_context(test, profile, endpoint) &&
+            recent_sample(test.latency_at, now, 900);
+        let delay = basis == 'clash' && fresh_record && (!fresh_test || record.at >= test.latency_at)
+            ? (record.ok ? record.delay : null) : (fresh_test && !test.latency_error ? test.latency : null);
+        if (delay == null) continue;
+        let speed = test?.profile_signature == profile && recent_sample(test.at, now, 1800) && !test.error ? test.mbps : null;
+        metrics[node.id] = { delay, speed };
+    }
+    return metrics;
+}
+function write_latency_test(item, node, result, basis, endpoint, at) {
+    if (result.ok) { item.latency = result.delay; delete item.latency_error; }
+    else { delete item.latency; item.latency_error = 'latency_failed'; }
+    item.latency_profile_signature = canonical(node.outbound);
+    item.latency_endpoint = endpoint;
+    item.latency_at = at;
+    item.latency_basis = basis;
+}
+function ranked_reserves(nodes, now) {
+    let records = {};
+    try { records = load(TMP + '/health-v2.json', {})?.records ?? {}; } catch (e) {}
+    let tests = latency_tests(), endpoint = health_endpoint();
+    let isolated = rank_by_latency(nodes, best_latency_metrics(nodes, records, tests, now, 'isolated', endpoint));
+    let clash = rank_by_latency(nodes, best_latency_metrics(nodes, records, tests, now, 'clash', endpoint));
+    return [...isolated, ...clash];
 }
 function delay_probe(state,node) {
     let position=index(map(state.nodes,n=>n.id),node.id);
@@ -897,19 +1030,23 @@ function delay_probe(state,node) {
     let milliseconds=int(budget(number('probe_timeout_seconds',5,1,5),1)*1000);
     if(milliseconds<100) return null;
     try {
-        let result=api('/proxies/main-'+(position+1)+'-out/delay?timeout='+milliseconds+'&url='+encode(cfg('health_url','https://www.gstatic.com/generate_204')),null,null,true);
+        let result=api('/proxies/main-'+(position+1)+'-out/delay?timeout='+milliseconds+'&url='+encode(health_endpoint()),null,null,true);
         if(result.failed) return {ok:false,delay:null};
         if(type(result.delay)!='int' && type(result.delay)!='double')return null;
         return {ok:true,delay:result.delay};
     } catch(e) { return null; }
 }
 function observed(state,node,now,records,config,preferred) {
-    let key=hash(canonical(node.outbound)), sample=delay_probe(state,node);
+    let profile=canonical(node.outbound), key=hash(profile), sample=delay_probe(state,node);
     if(!sample){delete records[node.id];return null;}
     let old=records[node.id], gap=node.id==preferred && state.selected_id!=preferred?330:90;
     if(old && (now<old.at || now-old.at>gap))old=null;
     // Preferred is sampled every five minutes; use an explicit sparse success window.
     let observation=observe(old,key,now,sample.ok,sample.delay,config);
+    if(config.best_latency) {
+        observation.profile_signature=profile;
+        observation.endpoint=health_endpoint();
+    }
     if(node.id==preferred && state.selected_id!=preferred && sample.ok) {
         observation.successes=old?.ok && old.key==key?(old.successes ?? 0)+1:1;
         observation.success_since=old?.ok && old.key==key?old.success_since:now;
@@ -942,16 +1079,65 @@ function activate_verified(state,selected,chosen,reason) {
     }
     fs.unlink(TMP+'/recovery-v2.json');
 }
-function strict_measure(node, seconds) {
+function strict_measure(node, seconds, endpoint) {
     let outer=execution_deadline, result=null;
     execution_deadline=outer==null?monotime()+seconds:min(outer,monotime()+seconds);
     try {
-        let response=get_through(node.outbound,cfg('health_url','https://www.gstatic.com/generate_204'),'/dev/null',seconds,65536);
-        result={ok:response.code==0 && +response.metrics.http_code==204,delay:int(+response.metrics.time_total*1000)};
+        let response=get_through(node.outbound,endpoint ?? health_endpoint(),'/dev/null',seconds,65536);
+        let ok=response.code==0 && +response.metrics.http_code==204;
+        let delay=int(+response.metrics.time_total*1000);
+        // Only the chooser needs to distinguish a missing measurement from
+        // an actual negative result. Keep the existing recovery contract.
+        if (endpoint != null && (response.code >= 124 || index([2,3,4,23,27,43,48], response.code) >= 0 ||
+            (ok && !(+response.metrics.time_total > 0)))) result={ok:null,delay:null};
+        else result={ok,delay};
     } catch(e) { stop_probe();result={ok:null,delay:null}; }
     execution_deadline=outer;return result;
 }
 function strict_probe(node, seconds) { return strict_measure(node,seconds).ok; }
+function compare_best_latency(state, active, health_state, now, config) {
+    let endpoint = health_endpoint(), tests = latency_tests();
+    let metrics = best_latency_metrics(state.nodes, health_state.records, tests, now, 'isolated', endpoint);
+    let unavailable = {}, deferred = {};
+    for (let node in state.nodes) {
+        let profile = canonical(node.outbound), test = tests[node.id], previous = health_state.latency_unavailable?.[node.id];
+        let same_test = test?.latency_basis == 'isolated' && same_latency_context(test, profile, endpoint);
+        if (same_latency_context(previous, profile, endpoint) && recent_sample(previous.latency_at, now, 120) &&
+            (!same_test || test.latency_at <= previous.latency_at)) {
+            unavailable[node.id] = previous;
+            deferred[node.id] = true;
+        }
+        if (same_test && test.latency_error && recent_sample(test.latency_at, now, 120)) deferred[node.id] = true;
+    }
+    // A missing active sample prevents ranking against it. Continue filling
+    // gaps in reserve observations while the active measurement is deferred.
+    if (deferred[active.id]) delete metrics[active.id];
+    let plan = latency_target(state.nodes, active.id, metrics, deferred, health_state.latency_cursor ?? 0, config);
+    let target = plan?.node;
+    if (!target && (metrics[active.id] || deferred[active.id])) return;
+
+    execution_deadline = monotime() + 30;
+    let b = target ? strict_measure(target, 5, endpoint) : null;
+    let a = !deferred[active.id] && (b?.ok || !metrics[active.id]) ? strict_measure(active, 5, endpoint) : null;
+    let measured = false, at = time();
+    for (let pair in [[active, a], [target, b]]) {
+        let node = pair[0], result = pair[1];
+        if (!result) continue;
+        if (result.ok == null) {
+            unavailable[node.id] = { latency_profile_signature: canonical(node.outbound), latency_endpoint: endpoint, latency_at: at };
+        } else {
+            write_latency_test(tests[node.id] ??= {}, node, result, 'isolated', endpoint, at);
+            delete unavailable[node.id];
+            measured = true;
+        }
+    }
+    if (measured) save(TMP + '/tests.json', tests);
+    health_state.latency_unavailable = unavailable;
+    if (plan) health_state.latency_cursor = plan.cursor;
+    save(TMP + '/health-v2.json', health_state);
+    if (a?.ok && b?.ok && b.delay < a.delay && latency_improves(a.delay, b.delay, config))
+        activate_verified(state, active.id, target, 'best_latency');
+}
 function recover_active(state,selected) {
     let position = index(map(state.nodes, n => n.id), selected);
     let node = state.nodes[position], signature = hash(canonical(node.outbound));
@@ -991,10 +1177,13 @@ function recover_active(state,selected) {
     }
     let pending=expire_pending(), incoming=pending_fresh(pending)?pending.nodes:[];
     let candidates=[], seen={};
-    function add(n){if(!n)return;let key=hash(canonical(n.outbound));if(!seen[key]){push(candidates,n);seen[key]=true;}}
+    function add(n){if(!n)return;let key=canonical(n.outbound);if(!seen[key]){push(candidates,n);seen[key]=true;}}
     // Current stable ID with provider-rotated parameters precedes all reserves.
     let changed=filter(incoming,n=>n.id==selected && canonical(n.outbound)!=canonical(node.outbound))[0];
     add(changed);
+    if (best_latency_enabled()) {
+        for (let n in ranked_reserves(state.nodes, now)) if (n.id != selected) add(n);
+    }
     let order=priority_order([...incoming,...state.nodes],meta.preferred_id,priorities());
     for(let n in order)if(n.id!=selected)add(n);
     // Include saved profiles even when provider offers an unreachable new revision.
@@ -1031,14 +1220,15 @@ function recover_active(state,selected) {
 function check_active() {
     expire_pending();
     let state=state_seed(), meta=selection_state(state), selected=meta.selected_id;
-    let config=policy_config(), now=time(), tick_mono=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
+    let config=policy_config(), recovery_enabled=cfg('priority_recovery','1')=='1';
+    let now=time(), tick_mono=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
     state.selected_id=selected;
     let health_state=load(TMP+'/health-v2.json',{boot,records:{},cursor:0});
     let clock_delta=health_state.mono!=null ? (now-health_state.at)-(monotime()-health_state.mono) : 0;
     let clock_changed=clock_delta>5 || clock_delta < -5;
     if(health_state.boot!=boot || clock_changed){health_state={boot,records:{},cursor:0};fs.unlink(TMP+'/recovery-v2.json');}
     let progress=load(TMP+'/recovery-v2.json');
-    if(progress && progress.selected_id==selected && cfg('priority_recovery','1')=='1'){recover_active(state,selected);return;}
+    if(progress && progress.selected_id==selected && recovery_enabled){recover_active(state,selected);return;}
     if(health_state.at!=null && now>=health_state.at && now-health_state.at<45)return;
     let active=filter(state.nodes,n=>n.id==selected)[0];
     let current=observed(state,active,now,health_state.records,config,meta.preferred_id);
@@ -1046,7 +1236,7 @@ function check_active() {
     let pending=expire_pending(), pending_preferred=filter(pending?.nodes ?? [],n=>n.id==meta.preferred_id)[0];
     if(slot && execution_deadline-monotime()>2) {
         let node=filter(state.nodes,n=>n.id==slot.id)[0];
-        if (slot.id==meta.preferred_id && selected!=meta.preferred_id && pending_fresh(pending) && pending_preferred && canonical(pending_preferred.outbound)!=canonical(node.outbound)) {
+        if (!config.best_latency && slot.id==meta.preferred_id && selected!=meta.preferred_id && pending_fresh(pending) && pending_preferred && canonical(pending_preferred.outbound)!=canonical(node.outbound)) {
             // Recovery of a provider-rotated preferred profile is exceptional work,
             // not a third normal probe or a permanent probe process.
             execution_deadline=monotime()+15;
@@ -1065,9 +1255,10 @@ function check_active() {
     record_uptime(active, now, current?.ok ?? null);
     health_state.at=now;health_state.mono=tick_mono;save(TMP+'/health-v2.json',health_state);
     status_update({state:'control_checked',error:null,control:{selected_id:selected,ok:current?.ok,at:now,failures:current?.failures ?? 0,basis:'HTTPS_CONTROL_ENDPOINT',delay:current?.delay}});
-    if(cfg('priority_recovery','1')!='1')return;
-    if(current?.confirmed){recover_active(state,selected);return;}
+    if(!recovery_enabled && !config.best_latency)return;
+    if(current?.confirmed && recovery_enabled){recover_active(state,selected);return;}
     if(!current?.ok || !nonemergency_allowed(meta,now,config))return;
+    if (config.best_latency) { compare_best_latency(state, active, health_state, now, config); return; }
     let target=null, reason=null;
     let preferred=health_state.records[meta.preferred_id];
     if(selected!=meta.preferred_id && cfg('failback_enabled','1')=='1' && preferred?.ok &&
@@ -1081,8 +1272,9 @@ function check_active() {
         execution_deadline=monotime()+30;
         let a=delay_probe(state,active), live=filter(state.nodes,n=>n.id==target.id)[0];
         let changed=canonical(live?.outbound)!=canonical(target.outbound);
-        let b=changed?strict_measure(target,5):delay_probe(state,target);
-        let acceptable=reason=='failback'?(cfg('latency_enabled','0')!='1' || (b.delay!=null && b.delay<=config.latency_threshold_ms*0.8)):latency_better(a?.delay,b?.delay,config);
+        let b=changed ? strict_measure(target,5) : delay_probe(state,target);
+        let acceptable=reason=='failback'?(cfg('latency_enabled','0')!='1' || (b.delay!=null && b.delay<=config.latency_threshold_ms*0.8)):
+            latency_better(a?.delay,b?.delay,config);
         if(a?.ok && b?.ok && acceptable && strict_probe(target,5)) {
             if(actual_selection(state)!=selected)die('selection_changed');
             activate_verified(state,selected,target,reason);
@@ -1158,12 +1350,14 @@ function service(id) {
 function latency(id) {
     let state = state_seed(), position = index(map(state.nodes, n => n.id), id); if (position < 0) die('unknown_node');
     let tests = load(TMP + '/tests.json', {}), item = tests[id] ?? {};
+    let endpoint = health_endpoint(), sample = { ok: false };
     try {
-        let result = api('/proxies/' + sprintf('main-%d-out', position + 1) + '/delay?timeout=5000&url=' + encode(cfg('health_url', 'https://www.gstatic.com/generate_204')));
-        item.latency = result.delay; delete item.latency_error;
-    } catch (e) { delete item.latency; item.latency_error = 'latency_failed'; }
-    item.latency_profile_signature = canonical(state.nodes[position].outbound);
-    item.latency_at = time(); tests[id] = item; save(TMP + '/tests.json', tests);
+        let result = api('/proxies/' + sprintf('main-%d-out', position + 1) + '/delay?timeout=5000&url=' + encode(endpoint));
+        let delay = result.delay;
+        if ((type(delay) == 'int' || type(delay) == 'double') && delay >= 0) sample = { ok: true, delay };
+    } catch (e) {}
+    write_latency_test(item, state.nodes[position], sample, 'clash', endpoint, time());
+    tests[id] = item; save(TMP + '/tests.json', tests);
 }
 function service_contract() {
     let endpoint = cfg('service_url', 'https://web.telegram.org/k/'); check_url(endpoint);
@@ -1238,7 +1432,7 @@ function batch(request) {
     let memory = match(fs.readfile('/proc/meminfo'), /MemAvailable:[[:space:]]+([0-9]+)/);
     if (!memory || +memory[1] < 32768 || +split(fs.readfile('/proc/loadavg'), ' ')[0] > 4) die('router_busy');
     let contract = seen.service ? service_contract() : null;
-    let health_url = cfg('health_url', 'https://www.gstatic.com/generate_204'); check_url(health_url);
+    let health_url = health_endpoint(); check_url(health_url);
     let speed_url = replace(cfg('speed_url', 'https://speed.cloudflare.com/__down?bytes={bytes}'), '{bytes}', '' + cap);
     if (seen.speed) check_url(speed_url);
     let configuration_hash = seen.service ? filehash('/etc/config/podkop') : null;
@@ -1272,10 +1466,8 @@ function batch(request) {
     let consume = (job, metrics, code) => {
         let node = job.node, item = tests[node.id] ?? {}, result;
         if (job.kind == 'latency') {
-            if (code == 0 && +metrics.http_code == 204 && +metrics.time_total > 0) {
-                item.latency = int(+metrics.time_total * 1000); delete item.latency_error;
-            } else { delete item.latency; item.latency_error = 'latency_failed'; }
-            item.latency_profile_signature = canonical(node.outbound); item.latency_at = time();
+            let ok = code == 0 && +metrics.http_code == 204 && +metrics.time_total > 0;
+            write_latency_test(item, node, { ok, delay: ok ? int(+metrics.time_total * 1000) : null }, 'isolated', health_url, time());
         } else if (job.kind == 'service') {
             result = service_sample(metrics, code, fs.readfile(JOB + '/' + job.key + '.body', 524289) ?? '', contract.expected, contract.mime, contract.markers);
             result.at = time(); result.configuration_hash = configuration_hash; result.profile_signature = canonical(node.outbound);
@@ -1327,7 +1519,8 @@ function public_status() {
     status.selection_origin = selection.origin ?? 'unmigrated';
     status.last_switch_reason = selection.reason;
     status.recovery = load(TMP + '/recovery-v2.json', {});
-    status.policy = { latency_enabled: cfg('latency_enabled','0') == '1', cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds',600,60,86400) };
+    status.policy = { latency_enabled: cfg('latency_enabled','0') == '1', best_latency_enabled: best_latency_enabled(),
+        cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds',600,60,86400) };
     status.enabled = cfg('enabled', '0') == '1'; status.selected_id = state.selected_id; status.last_apply = state.last_apply;
     status.pending = pending != null; status.count = length(state.nodes ?? []); status.pending_count = length(pending?.nodes ?? []);
     status.pending_version = pending?.source_hash;
@@ -1352,20 +1545,21 @@ function public_status() {
         } catch (e) { status.antigravity = { mode: ctx.get('podkop', 'antigravity', 'proxy_config_type'), unavailable: true }; }
     }
     if (status.control && status.control.selected_id != status.selected_id) status.control = null;
+    let endpoint = health_endpoint();
     let service_configuration_hash = length(filter(state.nodes ?? [], n => tests[n.id]?.service != null)) ? filehash('/etc/config/podkop') : null;
     status.nodes = map(state.nodes ?? [], n => {
         let test = json(sprintf('%J', tests[n.id] ?? {}));
         let speed_started = test.speed_started_at ?? test.at ?? 0;
         test.speed_next_at = speed_started ? speed_started + 60 : 0;
         let profile = canonical(n.outbound);
-        test.latency_stale = test.latency_profile_signature != profile;
+        test.latency_stale = !same_latency_context(test, profile, endpoint);
         test.speed_stale = test.profile_signature != profile;
         if (test.service) {
             test.service.stale = test.service.profile_signature != profile || test.service.configuration_hash != service_configuration_hash;
             delete test.service.profile_signature;
         }
         // Profile signatures contain private outbound data. Never return them through RPC.
-        delete test.latency_profile_signature; delete test.profile_signature;
+        delete test.latency_profile_signature; delete test.profile_signature; delete test.latency_basis; delete test.latency_endpoint;
         return { id: n.id, name: n.name, selected: n.id == status.selected_id, test };
     });
     status.busy = fs.stat(TMP + '/lock') != null;
@@ -1410,12 +1604,16 @@ try {
         print('{"ok":true}\n'); exit(0);
     }
     if (command == 'status') { print(sprintf('%J\n', public_status())); exit(0); }
+    if (command == 'best-latency-set') {
+        set_best_latency(id);
+        print(sprintf('%J\n', { ok: true, best_latency_enabled: id == '1' })); exit(0);
+    }
     if (command == 'batch') {
         try { batch_request = json(id); } catch (e) { die('invalid_settings'); }
         if (type(batch_request?.token) != 'string' || !match(batch_request.token, /^[a-f0-9]{64}$/)) die('invalid_settings');
     }
     if (index(['check', 'health', 'due'], command) >= 0 && cfg('enabled', '0') != '1') { print('{"ok":true,"disabled":true}\n'); exit(0); }
-    if (command == 'migrate' && fs.stat(BASE + '/transaction.json')) die('recovery_required');
+    if (index(['migrate', 'apply-verified'], command) >= 0 && fs.stat(BASE + '/transaction.json')) die('recovery_required');
     if (fs.stat(BASE + '/transaction.json') && index(['source', 'fetch', 'check'], command) < 0) {
         rollback(); fs.unlink(BASE + '/transaction.json');
         if (command == 'rollback') { print('{"ok":true}\n'); exit(0); }
@@ -1440,6 +1638,7 @@ try {
     else if (command == 'fetch' || command == 'check') fetch();
     else if (command == 'health') check_active();
     else if (command == 'apply') apply_pending(true, id);
+    else if (command == 'apply-verified') apply_verified(id);
     else if (command == 'due') apply_pending(false);
     else if (command == 'select') { let state = state_seed(); select_node(state, id, 'selected', actual_selection(state)); }
     else if (command == 'speed') speed(id);
@@ -1463,13 +1662,13 @@ try {
         'uci_changed', 'uci_changed_after_write', 'uci_busy', 'recovery_conflict', 'recovery_required', 'invalid_url', 'invalid_settings', 'unknown_node', 'validation_failed', 'generation_failed', 'generated_nodes_mismatch', 'routing_changed',
         'subscription_unavailable_or_invalid', 'fallback_not_verified', 'ambiguous_identity', 'unrepresentable_stock_uri', 'antigravity_node_missing',
         'apply_rolled_back', 'rollback_failed', 'rollback_unavailable', 'selection_changed', 'speed_cooldown', 'router_busy', 'probe_start_failed',
-        'pending_changed', 'pending_expired', 'selected_endpoint_unreachable', 'batch_failed', 'speed_cap_changed'];
+        'pending_changed', 'pending_expired', 'selected_endpoint_unreachable', 'candidate_endpoint_unreachable', 'batch_failed', 'speed_cap_changed'];
     if (command == 'health' && !fs.stat(BASE + '/transaction.json')) fs.unlink(TMP + '/health-v2.json');
     let code = index(known, e.message) >= 0 ? e.message : 'operation_failed';
     status_update({ state: 'error', error: code });
     if (batch_request?.token && match(batch_request.token, /^[a-f0-9]{64}$/)) batch_receipt({ token: batch_request.token, state: 'failed', done: 0, total: length(batch_request.ids ?? []), error: code });
     if (command == 'fetch' || command == 'check') status_update({ fetch_error: code });
-    if (command == 'due' || command == 'apply') status_update({ apply_blocked_reason: code, last_apply_error: code });
+    if (index(['due', 'apply', 'apply-verified'], command) >= 0) status_update({ apply_blocked_reason: code, last_apply_error: code });
     measurement_finished(command, id, code);
     task_log(code);
     print(sprintf('%J\n', { ok: false, error: code })); exit(1);

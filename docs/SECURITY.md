@@ -18,6 +18,8 @@ supports verification before an authorized commit. The receipt identifies that
 candidate tree; it does not assert that the current HEAD contains uncommitted
 changes. After an authorized commit, rerun the gate and verify the same tree ID.
 All existing Git objects, including unreachable objects and metadata, are scanned.
+The identity check recognizes the repository owner's published GitHub noreply
+identity and GitHub's service identity on merge commits from this repository.
 Install the pre-push guard in each clone with `git config core.hooksPath .githooks`.
 It invokes the same command with --require-head and rejects uncommitted candidates.
 Build and audit executables must match the hash-pinned public tool archives.

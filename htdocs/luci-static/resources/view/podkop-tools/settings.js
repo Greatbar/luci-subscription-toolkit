@@ -65,8 +65,13 @@ return view.extend({
         o.default = '0'; o.rmempty = false;
         numeric('latency_threshold_ms', 'Порог задержки, мс', '1000', 'range(1,60000)').depends('latency_enabled', '1');
         numeric('latency_duration_seconds', 'Выдержка высокой задержки, с', '300', 'range(1,86400)').depends('latency_enabled', '1');
-        numeric('improvement_percent', 'Минимальное улучшение, %', '20', 'range(0,100)').depends('latency_enabled', '1');
-        numeric('improvement_ms', 'Минимальное улучшение, мс', '50', 'range(0,60000)').depends('latency_enabled', '1');
+        for (const [key, label, value, range] of [
+            ['improvement_percent', 'Минимальное улучшение, %', '20', 'range(0,100)'],
+            ['improvement_ms', 'Минимальное улучшение, мс', '50', 'range(0,60000)']
+        ]) {
+            const field = numeric(key, label, value, range);
+            if (!state.policy?.best_latency_enabled) field.depends('latency_enabled', '1');
+        }
         numeric('cooldown_seconds', 'Пауза между автоматическими переключениями, с', '600', 'range(0,86400)');
         o = s.option(form.Flag, 'failback_enabled', 'Возвращаться к предпочтительному серверу',
             'Возврат после устойчивых успешных HTTPS-проб предпочтительного сервера.'); o.default = '1'; o.rmempty = false;

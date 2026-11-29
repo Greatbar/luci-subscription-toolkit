@@ -27,4 +27,51 @@ ag_fields.subscription_node_id=ag_node.id;ag_fields.proxy_config_type='outbound'
 verify_antigravity(ag_config,[ag_node],{outbounds:[{...ag_node.outbound,tag:'antigravity-out'},{type:'direct',tag:'antigravity-99-out'}]},'state_conflict');ag_passed++;
 ag_fields.subscription_node_id='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 ag_rejected(()=>verify_antigravity(ag_config,[ag_node],{outbounds:[{...ag_node.outbound,tag:'antigravity-out'}]},'state_conflict'),'invalid explicit binding');
+// The previous serializer emitted sni= for an empty field and sni=null for an
+// absent field. Reconstruct its signed input independently of the current writer.
+let original_hash = hash;
+hash = text => text;
+let saved_managed = managed_configuration, saved_api = api, saved_runtime = runtime, saved_ag = verify_antigravity;
+let fixture_link, fixture_out;
+managed_configuration = function(nodes, serialize, parse) {
+    return { connection_type: 'proxy', proxy_config_type: 'selector',
+        selector_proxy_links: map(nodes ? map(nodes, serialize ?? proxy_uri) : [fixture_link], parse ?? server_uri) };
+};
+api = () => ({ all: ['main-1-out'], now: 'main-1-out' });
+runtime = () => ({ outbounds: [{ type: 'selector', tag: 'main-out', outbounds: ['main-1-out'] }, fixture_out] });
+verify_antigravity = () => {};
+for (let missing in [false, true]) {
+    let node = ag_copy(ag_node);
+    node.outbound.tls = missing ? { enabled: true } : { enabled: true, server_name: '' };
+    let old = { schema_version: 2, nodes: [node], selected_id: node.id };
+    let managed = managed_configuration(old.nodes);
+    managed.selector_proxy_links[0].query.sni = missing ? 'null' : '';
+    old.managed_hash = hash(canonical(managed));
+    old.state_hash = state_digest(old);
+    let before = canonical(old);
+    fixture_link = proxy_uri(node);
+    fixture_out = { ...node.outbound, tls: { enabled: true }, tag: 'main-1-out' };
+    ag_assert(actual_selection(old) == node.id, 'accepted old signature with native omitted SNI');
+    let interrupted = { before_managed: old.managed_hash, after_managed: 'different' };
+    ag_assert(transaction_owns_main(interrupted, old), 'interrupted 0.3.2 apply before write');
+    fixture_link = replace(fixture_link, 'security=tls', 'security=tls&sni=');
+    ag_assert(actual_selection(old) == node.id, 'empty native SNI is equivalent');
+    ag_assert(canonical(old) == before, 'legacy SNI signature validated without resealing');
+    fixture_link = replace(fixture_link, 'sni=', 'sni=null');
+    ag_rejected(() => actual_selection(old), 'literal null hostname is distinct');
+    fixture_link = proxy_uri(node);
+    fixture_out.tls.server_name = 'changed-sni';
+    ag_rejected(() => actual_selection(old), 'different runtime TLS hostname is distinct');
+    fixture_link = replace(fixture_link, 'security=tls', 'security=tls&sni=changed-sni');
+    ag_assert(!transaction_owns_main(interrupted, old), 'foreign MAIN cannot satisfy old transaction');
+    fixture_link = proxy_uri(node);
+    ag_assert(transaction_owns_main({ rollback_managed: hash(canonical(managed_configuration())) }, old),
+        'normalized MAIN written during an interrupted rollback');
+    old.nodes[0].outbound.server_port++;
+    ag_rejected(() => validate_state(old), 'changed old signed outbound');
+    old.state_hash = state_digest(old);
+    ag_rejected(() => validate_state(old), 'legacy digest must match exact configuration');
+}
+managed_configuration = saved_managed; api = saved_api; runtime = saved_runtime; verify_antigravity = saved_ag;
+hash = original_hash;
 print(sprintf('%J\n',{ag_passed}));

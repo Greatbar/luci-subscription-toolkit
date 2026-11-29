@@ -13,6 +13,22 @@ export function priority_order(nodes, preferred, priorities) {
     for(let node in nodes)if(!seen[node.id]){push(result,node);seen[node.id]=true;}
     return result;
 };
+function nonnegative_measurement(value) {
+    return (type(value) == 'int' || type(value) == 'double') && value >= 0 && value - value == 0;
+}
+export function rank_by_latency(nodes, metrics) {
+    let ranked = [];
+    for (let i = 0; i < length(nodes); i++) {
+        let node = nodes[i], sample = metrics[node.id];
+        if (!nonnegative_measurement(sample?.delay)) continue;
+        push(ranked, { node, delay: sample.delay, speed: nonnegative_measurement(sample.speed) ? sample.speed : 0, position: i });
+    }
+    return map(sort(ranked, (a, b) => {
+        if (a.delay != b.delay) return a.delay < b.delay ? -1 : 1;
+        if (a.speed != b.speed) return a.speed > b.speed ? -1 : 1;
+        return a.position - b.position;
+    }), item => item.node);
+};
 export function observe(previous, key, now, ok, delay, config) {
     let timeout=config.failure_seconds ?? 120, count=config.failure_count ?? 3;
     let contiguous=previous?.key==key && now>=previous.at && now-previous.at<=90;
@@ -42,12 +58,38 @@ export function nonemergency_allowed(state,now,config) {
     if(now-(state.last_switch ?? 0)<(config.cooldown_seconds ?? 600))return false;
     return length(filter(state.transitions ?? [],t=>t<=now && now-t<1800))<3;
 };
-export function latency_better(active,candidate,config) {
-    return active!=null && candidate!=null && candidate<=(config.latency_threshold_ms ?? 1000)*0.8 && active-candidate>=max(config.improvement_ms ?? 50,active*(config.improvement_percent ?? 20)/100);
+export function latency_improves(active, candidate, config) {
+    return active != null && candidate != null &&
+        active - candidate >= max(config.improvement_ms ?? 50, active * (config.improvement_percent ?? 20) / 100);
+};
+export function latency_target(nodes, active, metrics, deferred, cursor, config) {
+    let candidates = filter(nodes, n => n.id != active && !deferred[n.id]);
+    let best = rank_by_latency(candidates, metrics)[0], current = metrics[active]?.delay;
+    if (best && nonnegative_measurement(current) && metrics[best.id].delay < current &&
+        latency_improves(current, metrics[best.id].delay, config)) return { node: best, cursor };
+
+    for (let offset = 0; offset < length(nodes); offset++) {
+        let position = (cursor + offset) % length(nodes), node = nodes[position];
+        if (node.id != active && !deferred[node.id] && !metrics[node.id])
+            return { node, cursor: (position + 1) % length(nodes) };
+    }
+    return null;
+};
+export function latency_better(active, candidate, config) {
+    return latency_improves(active, candidate, config) && candidate <= (config.latency_threshold_ms ?? 1000) * 0.8;
 };
 export function selection_event(state,actual,now,boot) {
     let s={...(state ?? {})};
-    if(s.intent && actual==s.intent.to){s.selected_id=actual;s.reason=s.intent.reason;delete s.intent;return s;}
+    if (s.intent && actual == s.intent.to) {
+        s.selected_id = actual;
+        s.reason = s.intent.reason;
+        if (s.reason == 'best_latency') {
+            s.preferred_id = actual;
+            s.origin = s.reason;
+        }
+        delete s.intent;
+        return s;
+    }
     if(s.intent && actual==s.intent.from){delete s.intent;return s;}
     if(!s.preferred_id || s.selected_id!=actual){s.preferred_id=actual;s.selected_id=actual;s.origin=boot?'boot_adopted_unknown':'external';s.reason=s.origin;s.last_switch=now;s.transitions=[];delete s.intent;}
     return s;
