@@ -3,7 +3,7 @@
     "source": "htdocs/luci-static/resources/view/podkop-tools/dashboard.js",
     "target": "www/luci-static/resources/view/podkop-tools/dashboard.js",
     "mode": 420,
-    "sha256": "37028a7ad105b4320292c66e645635af0051e33d5415ac846a3c923325bcf4f9"
+    "sha256": "788cfb18e1c69006e3ca90dc3c5cd4938f04639a7711211a8aab0e9a58483eeb"
   },
   {
     "source": "htdocs/luci-static/resources/view/podkop-tools/settings.js",
