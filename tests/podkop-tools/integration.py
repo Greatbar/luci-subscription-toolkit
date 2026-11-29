@@ -92,6 +92,31 @@ def recovery_scenarios(state,start_exit,endpoint):
         write('/etc/podkop-tools/pending.json',json.dumps(p));return p
 
     if '--rotation' in sys.argv:
+        selected=reset((14501,14502,14503,14504))
+        marker='/etc/podkop-tools/transaction.json'
+        write(marker,'{}');before=fingerprint();old_pid=pid();before_status=read('/tmp/podkop-tools/status.json')
+        blocked=task('apply-verified',check=False)
+        record('verified_apply_leaves_existing_recovery_alone',not blocked['ok'] and
+               blocked['error']=='recovery_required' and read(marker)=={} and fingerprint()==before and pid()==old_pid and
+               read('/tmp/podkop-tools/status.json')==before_status)
+        dex('rm','-f',marker)
+        change('Швеция',14505);before=fingerprint();old_pid=pid()
+        failed=task('apply-verified',check=False)
+        record('verified_apply_preserves_MAIN_when_any_profile_fails',not failed['ok'] and
+               failed['error']=='candidate_endpoint_unreachable' and fingerprint()==before and pid()==old_pid)
+        state['profiles']=[p for p in state['profiles'] if p['remarks']!='Швеция']
+        changed=task('apply-verified',check=False)
+        record('verified_apply_preserves_MAIN_when_server_set_changes',not changed['ok'] and
+               changed['error']=='pending_changed' and fingerprint()==before and pid()==old_pid)
+        state['profiles']=copy.deepcopy(provider);change('Швеция',14504)
+        def fail_next_download():
+            state['on_sub']=lambda: state.update(mode='unavailable')
+        state['on_sub']=fail_next_download
+        assert task('apply-verified')['ok']
+        assert state.pop('on_sub',None) is not None and state['mode']=='valid'
+        record('verified_apply_uses_a_single_fresh_candidate_and_preserves_selection',
+               not public()['pending'] and public()['selected_id']==selected and pid()!=old_pid and
+               next(n['outbound']['server_port'] for n in read('/etc/podkop-tools/state.json')['nodes'] if n['name']=='Швеция')==14504)
         # Keep series age independent from every newly downloaded revision.
         selected=reset((14501,14502,14503,14504,14505));change('Латвия',14504);task('fetch')
         series_start=int(time.time())-12*3600

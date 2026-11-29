@@ -31,7 +31,7 @@ case "${1:-}" in
         token=$(printf '%s' "$2" | jq -er '.token | select(type == "string" and length == 64)')
         case "$token" in *[!a-f0-9]*) exit 2;; esac
         ;;
-    source|seed|migrate|fetch|check|health|due|restore|rollback) [ "$#" -eq 1 ] ;;
+    source|seed|migrate|fetch|check|health|due|restore|rollback|apply-verified) [ "$#" -eq 1 ] ;;
     apply|select|speed|latency|service)
         [ "$#" -eq 2 ]
         [ "${#2}" -eq 64 ]
@@ -140,7 +140,7 @@ started_at=$(date +%s)
 started_mono=$(monotime)
 # Measurement commands must not recover an interrupted MAIN transaction.
 # Leave recovery to an explicit maintenance operation; never reload for a metric.
-case "$1" in migrate|service|speed|latency|batch)
+case "$1" in migrate|service|speed|latency|batch|apply-verified)
     if [ -f /etc/podkop-tools/transaction.json ]; then
         reject "$1" recovery_required
     fi ;;

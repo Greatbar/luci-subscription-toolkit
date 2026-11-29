@@ -148,7 +148,7 @@ function require_operation(name) {
     }
     compatible();
     if (name == 'health') dependency(['/usr/bin/timeout']);
-    if (index(['apply', 'due'], name) >= 0) {
+    if (index(['apply', 'due', 'apply-verified'], name) >= 0) {
         generation_requirements(); dependency(['/etc/init.d/podkop', '/usr/bin/timeout', '/usr/bin/dig']);
     } else if (index(['speed', 'latency', 'service', 'batch', 'recovery'], name) >= 0) measurement_requirements();
 }
@@ -885,6 +885,41 @@ function apply_pending(manual, approved_version) {
     let candidate = plan(state.nodes, pending.nodes, selected, hash, fallback); candidate.before_selected = selected;
     apply_candidate(candidate, false);
 }
+function apply_verified() {
+    let state = state_seed(), selected = actual_selection(state);
+    let verification_deadline = monotime() + 110;
+    status_update({ last_apply_attempt: time(), last_apply_error: null, apply_blocked_reason: null });
+    // The operator approves the verified server set. Fetch, probe and apply under one job lock.
+    let downloaded = fetch();
+    let fetch_status = load(TMP + '/status.json', {});
+    if (fetch_status.fetch_stage_error) die(fetch_status.fetch_stage_error);
+    let pending = expire_pending(), nodes = pending?.nodes ?? state.nodes;
+    if (pending ? pending.verified_at != downloaded.verified_at || !pending_fresh(pending) : fetch_status.state != 'unchanged') die('pending_expired');
+    let accepted_ids = sort(map(state.nodes, n => n.id));
+    if (canonical(accepted_ids) != canonical(sort(map(nodes, n => n.id)))) die('pending_changed');
+
+    let memory = match(fs.readfile('/proc/meminfo'), /MemAvailable:[[:space:]]+([0-9]+)/);
+    if (!memory || +memory[1] < 32768) die('router_busy');
+    let endpoint = cfg('health_url', 'https://www.gstatic.com/generate_204');
+    let probe_error = null;
+    execution_deadline = verification_deadline;
+    try {
+        start_probe_set(map(nodes, n => n.outbound));
+        for (let i = 0; i < length(nodes); i++) {
+            let response = curl_request(endpoint, 'http://127.0.0.1:' + (16902 + i), '/dev/null', 5, 65536);
+            if (response.code || +response.metrics.http_code != 204) die('candidate_endpoint_unreachable');
+        }
+    } catch (e) { probe_error = e.message; }
+    execution_deadline = null;
+    stop_probe();
+    if (probe_error) die(probe_error);
+    if (!pending) return;
+
+    let candidate = plan(state.nodes, nodes, selected, hash);
+    candidate.before_selected = selected;
+    status_update({ apply_trigger: 'manual_verified' });
+    apply_candidate(candidate, false);
+}
 function policy_config() {
     return { failure_seconds: number('failure_seconds',120,1,86400), failure_count: number('failure_count',3,1,100),
         latency_threshold_ms: number('latency_threshold_ms',1000,1,60000), latency_duration_seconds: number('latency_duration_seconds',300,1,86400),
@@ -1415,7 +1450,7 @@ try {
         if (type(batch_request?.token) != 'string' || !match(batch_request.token, /^[a-f0-9]{64}$/)) die('invalid_settings');
     }
     if (index(['check', 'health', 'due'], command) >= 0 && cfg('enabled', '0') != '1') { print('{"ok":true,"disabled":true}\n'); exit(0); }
-    if (command == 'migrate' && fs.stat(BASE + '/transaction.json')) die('recovery_required');
+    if (index(['migrate', 'apply-verified'], command) >= 0 && fs.stat(BASE + '/transaction.json')) die('recovery_required');
     if (fs.stat(BASE + '/transaction.json') && index(['source', 'fetch', 'check'], command) < 0) {
         rollback(); fs.unlink(BASE + '/transaction.json');
         if (command == 'rollback') { print('{"ok":true}\n'); exit(0); }
@@ -1440,6 +1475,7 @@ try {
     else if (command == 'fetch' || command == 'check') fetch();
     else if (command == 'health') check_active();
     else if (command == 'apply') apply_pending(true, id);
+    else if (command == 'apply-verified') apply_verified();
     else if (command == 'due') apply_pending(false);
     else if (command == 'select') { let state = state_seed(); select_node(state, id, 'selected', actual_selection(state)); }
     else if (command == 'speed') speed(id);
@@ -1463,13 +1499,13 @@ try {
         'uci_changed', 'uci_changed_after_write', 'uci_busy', 'recovery_conflict', 'recovery_required', 'invalid_url', 'invalid_settings', 'unknown_node', 'validation_failed', 'generation_failed', 'generated_nodes_mismatch', 'routing_changed',
         'subscription_unavailable_or_invalid', 'fallback_not_verified', 'ambiguous_identity', 'unrepresentable_stock_uri', 'antigravity_node_missing',
         'apply_rolled_back', 'rollback_failed', 'rollback_unavailable', 'selection_changed', 'speed_cooldown', 'router_busy', 'probe_start_failed',
-        'pending_changed', 'pending_expired', 'selected_endpoint_unreachable', 'batch_failed', 'speed_cap_changed'];
+        'pending_changed', 'pending_expired', 'selected_endpoint_unreachable', 'candidate_endpoint_unreachable', 'batch_failed', 'speed_cap_changed'];
     if (command == 'health' && !fs.stat(BASE + '/transaction.json')) fs.unlink(TMP + '/health-v2.json');
     let code = index(known, e.message) >= 0 ? e.message : 'operation_failed';
     status_update({ state: 'error', error: code });
     if (batch_request?.token && match(batch_request.token, /^[a-f0-9]{64}$/)) batch_receipt({ token: batch_request.token, state: 'failed', done: 0, total: length(batch_request.ids ?? []), error: code });
     if (command == 'fetch' || command == 'check') status_update({ fetch_error: code });
-    if (command == 'due' || command == 'apply') status_update({ apply_blocked_reason: code, last_apply_error: code });
+    if (index(['due', 'apply', 'apply-verified'], command) >= 0) status_update({ apply_blocked_reason: code, last_apply_error: code });
     measurement_finished(command, id, code);
     task_log(code);
     print(sprintf('%J\n', { ok: false, error: code })); exit(1);

@@ -39,7 +39,7 @@
     "source": "root/usr/libexec/podkop-tools/backend.uc",
     "target": "usr/libexec/podkop-tools/backend.uc",
     "mode": 420,
-    "sha256": "3467502de16b90514ca7b03401c0a2493cd6bf037cf9bd5e8f9664935bbc562f"
+    "sha256": "c427cd2242f14ba8947197e9d3c9ebfbc171e9e6e55a246a5a2be68da8142f6f"
   },
   {
     "source": "root/usr/libexec/podkop-tools/boot",
@@ -63,7 +63,7 @@
     "source": "root/usr/libexec/podkop-tools/task",
     "target": "usr/libexec/podkop-tools/task",
     "mode": 493,
-    "sha256": "429882824b02e1497e79bfc848f8cb5f47bfaaa25d3dde88c322edb82c3760d8"
+    "sha256": "77815c37a2a595462b9779850bdf9e3988965597a4a09e4ce21ba90fd2214c62"
   },
   {
     "source": "root/usr/libexec/rpcd/podkop-tools",
