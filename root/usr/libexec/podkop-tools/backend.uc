@@ -4,7 +4,7 @@ import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
 import { priority_order, observe, reserve_slot, nonemergency_allowed, latency_better, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
-import { uptime_event, uptime_report } from "/usr/libexec/podkop-tools/uptime.uc";
+import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
 import { canonical, parse_provider, reconcile, plan, proxy_uri, encode, decode, sample, service_sample, deferred_gate } from '/usr/libexec/podkop-tools/model.uc';
 
@@ -595,6 +595,9 @@ function accept_snapshot(state, nodes, selected, verified_at, skipped) {
     save(BASE + '/pending.json', candidate);
     status_update({ state: 'pending', pending: true, pending_since: candidate.first_seen });
 }
+function record_uptime(node, at, ok) {
+    try { uptime_event(node, at, ok, number('health_minutes', 1, 1, 5) * 60); } catch (e) { }
+}
 function selection_state(state, boot) {
     let actual = actual_selection(state), old = load(BASE + '/selection.json', {});
     // Health may run before the finite boot job; never replace an old-boot
@@ -611,6 +614,8 @@ function selection_state(state, boot) {
         }
     }
     if (canonical(current) != canonical(old)) save(BASE + '/selection.json', current);
+    if (boot || old.selected_id != actual)
+        record_uptime(filter(state.nodes, node => node.id == actual)[0], time(), null);
     // Adopt only a validated runtime choice. Keep the signed snapshot in sync
     // before health revalidates it; legacy migration remains a separate task.
     if (state.schema_version == 2 && state.selected_id != actual) {
@@ -623,7 +628,7 @@ function record_history(id, ok, delay, reason) {
     if (fs.stat(BASE + '/history.json.gz') && !fs.stat(TMP + '/history-ready')) return;
     try { history_record(id, time(), ok, delay, reason); } catch (e) { }
 }
-function select_node(state, id, reason) {
+function select_node(state, id, reason, previous_id) {
     require_operation('switch');
     let position = index(map(state.nodes, n => n.id), id);
     if (position < 0) die('unknown_node');
@@ -633,6 +638,7 @@ function select_node(state, id, reason) {
     meta.intent = { from, to: id, reason, profile: hash(canonical(state.nodes[position].outbound)), at: time() }; save(BASE + '/selection.json', meta);
     api('/proxies/main-out', 'PUT', { name: sprintf('main-%d-out', position + 1) });
     if (api('/proxies/main-out').now != sprintf('main-%d-out', position + 1)) die('selection_failed');
+    let switched_at = time();
     state.selected_id = id; save_state(BASE + '/state.json', state);
     meta = selection_event(meta, id, time()); meta.last_switch = time();
     meta.transitions = filter(meta.transitions ?? [], t => time() >= t && time()-t < 1800);
@@ -641,7 +647,8 @@ function select_node(state, id, reason) {
     fs.unlink(TMP + '/health.json');
     fs.unlink(TMP + '/health-v2.json');
     fs.unlink(TMP + '/recovery-v2.json');
-    if(reason=="selected")try { uptime_event(state.nodes[position],time(),null,number("health_minutes",5,1,5)*60); } catch(e) {}
+    if ((previous_id ?? from) != id || reason == 'profile_update' || reason == 'rolled_back')
+        record_uptime(state.nodes[position], switched_at, null);
     status_update({ state: reason, selected_id: id, control: null });
 }
 function rollback() {
@@ -763,7 +770,7 @@ function apply_candidate(candidate, urgent, selection_reason) {
         transaction.after_state = hash(sprintf('%J', state)); save(BASE + '/transaction.json', transaction);
         save(BASE + '/state.json', state);
         select_antigravity(state.nodes, candidate.antigravity_selected_id, candidate.antigravity_reason);
-        select_node(state, candidate.selected_id, selection_reason ?? (urgent ? 'recovered' : 'applied'));
+        select_node(state, candidate.selected_id, selection_reason ?? (urgent ? 'recovered' : 'applied'), selected);
         let live = runtime(), generated = load(JOB + '/generated.json');
         if (canonical(filter(live.outbounds, o => o.type == 'vless')) != canonical(filter(generated.outbounds, o => o.type == 'vless'))) die('apply_failed');
         actual_selection(state);
@@ -771,9 +778,11 @@ function apply_candidate(candidate, urgent, selection_reason) {
         // Actual DNS service check; does not treat site HTTP200 as application success.
         if (run(['/usr/bin/dig', '+short', '+time=3', '+tries=1', '@127.0.0.42', 'openwrt.org', 'A']).out == '') die('dns_failed');
         if (!health(chosen)) die('selected_endpoint_unreachable');
+        let verified_at = time();
         if (filehash(BASE + '/state.json') != transaction.after_state || actual_selection(state) != candidate.selected_id) die('state_conflict');
         fs.unlink(BASE + '/pending.json'); fs.unlink(BASE + '/transaction.json');
         if (!urgent) fs.unlink(BASE + '/change-series.json');
+        record_uptime(chosen, verified_at, true);
         status_update({ state: urgent ? 'recovered' : 'applied', last_apply: time(), pending: false });
     } catch (e) {
         if (index(['uci_changed', 'uci_busy'], e.message) >= 0 && filehash('/etc/config/podkop') != transaction.after_main) { fs.unlink(BASE + '/transaction.json'); die(e.message); }
@@ -916,7 +925,10 @@ function activate_verified(state,selected,chosen,reason) {
     // The short search deadline must never kill a started durable transaction.
     execution_deadline=null;
     let applied=filter(state.nodes,n=>n.id==chosen.id && canonical(n.outbound)==canonical(chosen.outbound))[0];
-    if(applied)select_node(state,chosen.id,reason);
+    if (applied) {
+        select_node(state, chosen.id, reason, selected);
+        record_uptime(chosen, time(), true);
+    }
     else {
         let nodes=map(state.nodes,n=>n.id==chosen.id?chosen:n);
         if(!length(filter(nodes,n=>n.id==chosen.id)))push(nodes,chosen);
@@ -928,7 +940,6 @@ function activate_verified(state,selected,chosen,reason) {
         status_update({state:'recovery_apply',recovery_stage:'apply'});
         apply_candidate(candidate,true,chosen.id==selected?'profile_update':reason);
     }
-    try { uptime_event(chosen,time(),true,number("health_minutes",5,1,5)*60); } catch(e) {}
     fs.unlink(TMP+'/recovery-v2.json');
 }
 function strict_measure(node, seconds) {
@@ -942,21 +953,35 @@ function strict_measure(node, seconds) {
 }
 function strict_probe(node, seconds) { return strict_measure(node,seconds).ok; }
 function recover_active(state,selected) {
-    let node=filter(state.nodes,n=>n.id==selected)[0], signature=hash(canonical(node.outbound));
+    let position = index(map(state.nodes, n => n.id), selected);
+    let node = state.nodes[position], signature = hash(canonical(node.outbound));
     let progress=load(TMP+'/recovery-v2.json',{}), now=time();
     if(progress.selected_id!=selected || progress.signature!=signature)progress={selected_id:selected,signature,stage:'confirm',cursor:0,seen:{},fetch_at:0};
     let instant=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
     if(progress.boot==boot && progress.attempt_mono!=null && instant>=progress.attempt_mono && instant-progress.attempt_mono<60){status_update({state:'recovery_wait'});return;}
     progress.boot=boot;progress.attempt_mono=instant;save(TMP+'/recovery-v2.json',progress);
     execution_deadline=instant+45;
+    let failed_at = null;
     if(progress.stage=='confirm') {
-        let confirmation=strict_probe(node,5);
-        if(confirmation==null){status_update({state:'control_unknown'});return;}
-        if(confirmation){fs.unlink(TMP+'/recovery-v2.json');status_update({state:'control_recovered'});return;}
+        let confirmation=strict_probe(node,5), checked_at = time();
+        if (confirmation != false) {
+            // The recovery decision is final. Check only the selector for journal attribution.
+            let outer = execution_deadline;
+            execution_deadline = min(outer, monotime() + 1);
+            try {
+                let tag = sprintf('main-%d-out', position + 1);
+                if (api('/proxies/main-out').now == tag) record_uptime(node, checked_at, confirmation);
+            } catch (e) { }
+            execution_deadline = outer;
+            if(confirmation==null){status_update({state:'control_unknown'});return;}
+            fs.unlink(TMP+'/recovery-v2.json');status_update({state:'control_recovered'});return;
+        }
+        failed_at = checked_at;
         progress.stage='fetch';record_history(selected,null,null,'outage');
         save(TMP+'/recovery-v2.json',progress);
     }
     let meta=selection_state(state);
+    if (failed_at != null && meta.selected_id == selected) record_uptime(node, failed_at, false);
     if(progress.stage=='fetch') {
         let outer=execution_deadline;
         execution_deadline=min(outer-2,monotime()+15);
@@ -1017,7 +1042,6 @@ function check_active() {
     if(health_state.at!=null && now>=health_state.at && now-health_state.at<45)return;
     let active=filter(state.nodes,n=>n.id==selected)[0];
     let current=observed(state,active,now,health_state.records,config,meta.preferred_id);
-    try { uptime_event(active,now,current?.ok ?? null,number("health_minutes",5,1,5)*60); } catch(e) {}
     let slot=reserve_slot(state.nodes,selected,meta.preferred_id,health_state,now), reserve=null;
     let pending=expire_pending(), pending_preferred=filter(pending?.nodes ?? [],n=>n.id==meta.preferred_id)[0];
     if(slot && execution_deadline-monotime()>2) {
@@ -1038,6 +1062,7 @@ function check_active() {
         if(reserve){health_state.cursor=slot.cursor;health_state.preferred_at=slot.preferred_at;}
     }
     if(actual_selection(state)!=selected)die('selection_changed');
+    record_uptime(active, now, current?.ok ?? null);
     health_state.at=now;health_state.mono=tick_mono;save(TMP+'/health-v2.json',health_state);
     status_update({state:'control_checked',error:null,control:{selected_id:selected,ok:current?.ok,at:now,failures:current?.failures ?? 0,basis:'HTTPS_CONTROL_ENDPOINT',delay:current?.delay}});
     if(cfg('priority_recovery','1')!='1')return;
@@ -1367,9 +1392,23 @@ let command = ARGV[0], id = ARGV[1];
 let source_payload = command == 'source' ? fs.stdin.read(8193) : null;
 try {
     if (command == 'history-restore') { history_restore(); fs.writefile(TMP + '/history-ready','1'); print('{"ok":true}\n'); exit(0); }
-    if (command == "uptime") { print(sprintf("%J\n", uptime_report(ARGV[1],ARGV[2],time()))); exit(0); }
+    if (command == 'uptime') {
+        let report;
+        try { report = uptime_report(ARGV[1], ARGV[2], time()); }
+        catch (e) { report = { ok: false, error: 'history_unavailable' }; }
+        print(sprintf('%J\n', report)); exit(0);
+    }
     if (command == 'statistics') { try { history_restore(); fs.writefile(TMP + '/history-ready','1'); } catch(e) {} print(sprintf('%J\n', history_query(id, ARGV[2]))); exit(0); }
-    if (command == 'history-save') { if (cfg('enabled','0') == '1') history_snapshot(time()); print('{"ok":true}\n'); exit(0); }
+    if (command == 'history-save') {
+        if (cfg('enabled','0') == '1') {
+            let now = time();
+            history_snapshot(now);
+            if (!uptime_snapshot(now)) {
+                print('{"ok":false,"error":"history_unavailable"}\n'); exit(1);
+            }
+        }
+        print('{"ok":true}\n'); exit(0);
+    }
     if (command == 'status') { print(sprintf('%J\n', public_status())); exit(0); }
     if (command == 'batch') {
         try { batch_request = json(id); } catch (e) { die('invalid_settings'); }
@@ -1402,7 +1441,7 @@ try {
     else if (command == 'health') check_active();
     else if (command == 'apply') apply_pending(true, id);
     else if (command == 'due') apply_pending(false);
-    else if (command == 'select') { let state = state_seed(); actual_selection(state); select_node(state, id, 'selected'); }
+    else if (command == 'select') { let state = state_seed(); select_node(state, id, 'selected', actual_selection(state)); }
     else if (command == 'speed') speed(id);
     else if (command == 'latency') latency(id);
     else if (command == 'service') service(id);

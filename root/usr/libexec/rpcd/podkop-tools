@@ -12,10 +12,14 @@ call)
             case "$token" in '' ) ;; *[!a-f0-9]* ) exit 2 ;; *) [ "${#token}" -eq 64 ] ;; esac
             exec /usr/libexec/podkop-tools/task status "$token" ;;
         uptime)
-            request=$(jq -ce 'select([.start,.end] | all(. == null or (type == "string" and length<=10)))')
-            start=$(printf "%s" "$request" | jq -r '.start // ""')
-            end=$(printf "%s" "$request" | jq -r '.end // ""')
-            exec ucode /usr/libexec/podkop-tools/backend.uc uptime "$start" "$end" ;;
+            dates=$(jq -ser '
+                def valid_date: . == null or (type == "string" and length <= 10 and (explode | all(. >= 48 and . <= 57)));
+                select(length == 1 and (.[0] | type) == "object")
+                | .[0] | [.start, .end]
+                | select(all(valid_date))
+                | map(. // "") | join(":")
+            ' 2>/dev/null) || { printf '%s\n' '{"ok":false,"error":"invalid_range"}'; exit; }
+            exec ucode /usr/libexec/podkop-tools/backend.uc uptime "${dates%%:*}" "${dates#*:}" ;;
         statistics)
             request=$(jq -ce '{id,period} | select((.id|type)=="string" and (.id|length)==64 and (.period=="24h" or .period=="7d" or .period=="30d"))')
             id=$(printf '%s' "$request" | jq -r '.id')

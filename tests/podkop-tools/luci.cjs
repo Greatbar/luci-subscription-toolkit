@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '../../htdocs/luci-static/resources/view/podkop-tools');
 function E(tag, attrs={}, children=[]) {
-  return {tag,attrs,children:Array.isArray(children)?children:[children],disabled:!!attrs.disabled};
+  return {tag,attrs,textNodes:Array.isArray(children),children:Array.isArray(children)?children:[children],disabled:!!attrs.disabled};
 }
 function walk(n) { return !n || typeof n !== 'object' ? [] : [n,...n.children.flatMap(walk)]; }
 function text(n) { return n == null ? '' : typeof n !== 'object' ? String(n) : n.children.map(text).join(' '); }
@@ -16,13 +16,14 @@ function env(write=true) {
   let clock=1000000;
   const state={speed_bytes:4194304,speed_next_at:0,count:2,pending:true,pending_version:'c'.repeat(64),nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
      {id:'b'.repeat(64),name:'<img src=x onerror=alert(1)>',test:{speed_next_at:0,error:'speed_failed',at:1,service:{ok:false,error:'service_content_mismatch',at:2}}}]};
-  const rpc={declare:spec=>async (...args)=>{requests.push({method:spec.method,args});if(hooks.time)hooks.time(spec.method,clock);if(hooks.request)hooks.request(spec.method,args);
+  const rpc={declare:spec=>async (...args)=>{const request={method:spec.method,args};if(spec.nobatch)request.nobatch=true;requests.push(request);if(hooks.time)hooks.time(spec.method,clock);if(hooks.request)hooks.request(spec.method,args);
     if(['latency','service','speed'].includes(spec.method)) {state.measurement={sequence:(state.measurement?.sequence||0)+1,id:args[0],kind:spec.method,ok:args[0]!==state.failId||!!state.failKind&&spec.method!==state.failKind,error:'router_busy'};if(spec.method==='speed'){state.speed_next_at=clock/1000+60;state.nodes.find(n=>n.id===args[0]).test.speed_next_at=state.speed_next_at;}}
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
+    if(spec.method==='uptime'&&hooks.uptime)return hooks.uptime(...args);
     return spec.method==='status'?state:{ok:true,queued:true};}};
   const form={NamedSection:0,Flag:1,Value:2,ListValue:3,DynamicList:4,
     Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
-  const args={E,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=[c];}},rpc,poll:{add:f=>polls.push(f)},
+  const args={E,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];}},rpc,poll:{add:f=>polls.push(f)},
     ui:{showModal:(title,children)=>{modal.tree=E('div',{},children);},hideModal:()=>{modal.tree=null;},addNotification(){ }},
     setTimeout:(resolve,ms)=>{clock+=ms;resolve();},Date:class extends Date {static now(){return clock;}},L:{hasViewPermission:()=>write},document:{addEventListener(){}},form};
   function load(name){return new Function(...Object.keys(args),fs.readFileSync(path.join(root,name+'.js'),'utf8'))(...Object.values(args));}
@@ -88,18 +89,21 @@ function env(write=true) {
   assert.ok(text(qt).includes('380 мс'));
   assert.equal(walk(qt).find(n=>n.tag==='progress').attrs.value,3);
   assert.equal(quick.modal.tree,undefined);
-  // Consent bounds the entire speed batch; no browser queue/cooldown sleeps.
+  // A click starts one speed batch with the refreshed traffic cap.
   v.tests={speed:true};h.requests.length=0;
-  await button(tree,'Запустить проверку').attrs.click();assert.ok(text(h.modal.tree).includes('8 МиБ'));
-  await button(h.modal.tree,'Запустить').attrs.click();
+  h.hooks.request=kind=>{if(kind==='status')h.state.speed_bytes=5000000;};
+  await button(tree,'Запустить проверку').attrs.click();
+  assert.equal(h.modal.tree,null);
   assert.equal(h.requests.filter(r=>r.method==='batch').length,1);
-  assert.equal(h.requests.find(r=>r.method==='batch').args[2],4194304);
-  h.state.speed_bytes=5000000;await button(tree,'Запустить проверку').attrs.click();
-  assert.ok(text(h.modal.tree).includes('До 9,6 МиБ'));await button(h.modal.tree,'Отмена').attrs.click();
-  // Changed traffic cap after consent never starts a batch.
-  h.requests.length=0;await button(tree,'Запустить проверку').attrs.click();h.state.speed_bytes=16777216;
-  await button(h.modal.tree,'Запустить').attrs.click();assert.ok(!h.requests.some(r=>r.method==='batch'));
-  assert.ok(text(tree).includes('Лимит трафика изменился'));
+  assert.equal(h.requests.find(r=>r.method==='batch').args[2],5000000);
+  // Missing cap still blocks speed at dispatch.
+  h.requests.length=0;
+  h.hooks.request=kind=>{if(kind==='status')h.state.speed_bytes=null;};
+  await button(tree,'Запустить проверку').attrs.click();
+  assert.ok(!h.requests.some(r=>r.method==='batch'));
+  assert.ok(text(tree).includes('Лимит трафика неизвестен'));
+  delete h.hooks.request;
+  h.state.speed_bytes=4194304;
   // Short complete samples remain numeric and are labelled.
   h.state.nodes[0].test.short_sample=true;await h.polls[0]();
   assert.ok(text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('короткая выборка'));
@@ -107,6 +111,49 @@ function env(write=true) {
   await h.polls[0]();assert.ok(!text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('Устарела'));
   h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм'].includes(text(n))).every(n=>n.disabled));
   const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм'].includes(text(n))).every(n=>n.disabled));
+  const reports=[];
+  ro.hooks.uptime=(start,end)=>new Promise((resolve,reject)=>reports.push({start,end,resolve,reject}));
+  const reportPanel=walk(rt).find(n=>n.tag==='details'&&text(n.children[0])==='Аптайм серверов');
+  const dates=walk(reportPanel).filter(n=>n.attrs.type==='date');
+  const showReport=button(reportPanel,'Показать аптайм');
+  dates[0].value='2026-10-01';dates[1].value='2026-10-02';
+  const initialReport=showReport.attrs.click();
+  showReport.attrs.click();
+  assert.equal(reports.length,1,'duplicate clicks must reuse the active uptime request');
+  dates[0].value='2026-10-02';
+  showReport.attrs.click();
+  dates[1].value='2026-10-03';
+  showReport.attrs.click();
+  showReport.attrs.click();
+  assert.equal(reports.length,1,'only one uptime request may be active');
+  reports[0].reject(new Error('timeout'));
+  await new Promise(setImmediate);
+  assert.equal(reports.length,2,'only the latest requested range is sent');
+  assert.equal(+reports[1].start,new Date(2026,9,2).getTime()/1000);
+  assert.equal(+reports[1].end,new Date(2026,9,4).getTime()/1000);
+  assert.ok(text(reportPanel).includes('Загрузка…'),'the obsolete failure must not replace loading');
+  assert.ok(ro.requests.filter(r=>r.method==='uptime').every(r=>r.nobatch===true),'uptime must not delay batched status calls');
+  const literalName='<b>Метка</b>';
+  reports[1].resolve({ok:true,start:+reports[1].start,end:+reports[1].end,untracked:743,truncated:true,
+    rows:[{name:literalName,used:120,up:95,down:10,unknown:15,uptime:90.48}]});
+  await initialReport;
+  const cell=walk(reportPanel).find(n=>n.tag==='td'&&text(n)===literalName);
+  assert.ok(cell?.textNodes,'LuCI must receive untrusted names as text nodes');
+  assert.ok(text(reportPanel).includes('Время без подтверждённого узла'));
+  assert.ok(text(reportPanel).includes('История за этот период неполная'));
+  const busyReport=showReport.attrs.click();
+  dates[1].value='2026-10-04';
+  showReport.attrs.click();
+  dates[1].value='2026-10-03';
+  showReport.attrs.click();
+  reports[2].resolve({ok:false,error:'history_busy'});
+  await busyReport;
+  assert.equal(reports.length,3,'choosing the in-flight range clears the queued range');
+  assert.ok(text(reportPanel).includes('Отчёт уже рассчитывается'));
+  const retryReport=showReport.attrs.click();
+  reports[3].resolve({ok:false,error:'invalid_range'});
+  await retryReport;
+  assert.ok(text(reportPanel).includes('Проверьте даты отчёта'));
   const empty=env(),ev=empty.load('dashboard');empty.state.nodes=[];
   assert.ok(button(ev.render(await ev.load()),quickLabel).disabled);
   // Busy failure belongs to this token, and old receipts cannot finish a new job.
@@ -171,13 +218,14 @@ function env(write=true) {
     compatibility.state.fetch_stage_error=reason;
     await compatibility.polls[0]();
     const notice=walk(compatibilityTree).find(n=>n.attrs.class==='stk-notice');
-    assert.ok(text(notice).includes('Скачано серверов: 3'));
+    assert.ok(text(notice).includes('Скачано серверов: 3. В списке серверов: 2.'));
     assert.ok(text(notice).includes(label));
     assert.equal(button(compatibilityTree,'Проверить подписку').disabled,false);
   }
   compatibility.state.pending=false;
   await compatibility.polls[0]();
-  assert.ok(text(compatibilityTree).includes('Нет готового обновления'));
+  assert.ok(!text(compatibilityTree).includes('Нет готового обновления'));
+  assert.ok(!text(compatibilityTree).includes('Кандидат Нет'));
   assert.ok(text(compatibilityTree).includes('Путь загрузки Системное подключение'));
   compatibility.state.fetch_path='direct';
   await compatibility.polls[0]();
@@ -192,5 +240,5 @@ function env(write=true) {
   const settings=h.load('settings');settings.render(await settings.load());
   const url=h.options.find(o=>o.name==='subscription_url');assert.equal(url.password,true);assert.equal(url.cfgvalue(),'');await url.write('main','https://provider.invalid/sub?token=TEST');assert.deepEqual(h.requests.at(-1),{method:'source',args:['https://provider.invalid/sub?token=TEST']});assert.equal(url.validate('', 'https://provider.invalid/sub?token=PRIVATE'),true);assert.notEqual(url.validate('','http://provider.invalid/sub'),true);
   assert.ok(!text(tree).includes('subscription_url'));assert.ok(h.options.some(o=>o.name==='apply_policy'&&o.values.some(v=>v[0]==='manual')));
-  console.log('PASS LuCI: batch request, independent results, token receipts, cancel, cap consent, short sample, permissions, stale metrics');
+  console.log('PASS LuCI: batch request, independent results, token receipts, cancel, refreshed speed cap, short sample, permissions, stale metrics, uptime queue');
 })().catch(e=>{console.error(e);process.exitCode=1;});

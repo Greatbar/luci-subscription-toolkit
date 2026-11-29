@@ -8,43 +8,66 @@
 'require ui';
 
 const status = rpc.declare({ object: 'podkop-tools', method: 'status', params: ['token'], expect: {} });
-const uptime = rpc.declare({ object: 'podkop-tools', method: 'uptime', params: ['start', 'end'], expect: {} });
+const uptime = rpc.declare({ object: 'podkop-tools', method: 'uptime', params: ['start', 'end'], expect: {}, nobatch: true });
 function uptimePanel() {
     const from = E('input', { type: 'date', 'aria-label': 'Начало периода' });
     const to = E('input', { type: 'date', 'aria-label': 'Конец периода' });
     const output = E('div', { role: 'status' });
+    const unavailable = 'Не удалось получить историю аптайма.';
+    let active, queued;
     function epoch(input, nextDay) {
-        return input.value ? String((() => {
-            const [year, month, day] = input.value.split('-').map(Number);
-            return new Date(year, month - 1, day + Number(nextDay)).getTime() / 1000;
-        })()) : '';
+        if (!input.value) return '';
+        const [year, month, day] = input.value.split('-').map(Number);
+        return String(new Date(year, month - 1, day + Number(nextDay)).getTime() / 1000);
     }
     function duration(seconds) {
         return seconds ? Math.floor(seconds / 3600) + ' ч ' + Math.floor(seconds % 3600 / 60) + ' мин ' + seconds % 60 + ' с' : '0 с';
     }
+    function showReport(report) {
+        if (!report.ok) {
+            let message = unavailable;
+            if (report.error === 'invalid_range') message = 'Проверьте даты отчёта. Можно выбрать период в пределах последних 180 дней.';
+            else if (report.error === 'history_busy') message = 'Отчёт уже рассчитывается. Повторите запрос чуть позже.';
+            dom.content(output, message);
+            return;
+        }
+        const titles = ['Сервер', 'Использовался', 'Доступен', 'Недоступен', 'Нет данных', 'Аптайм'];
+        const format = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
+        const content = [
+            E('p', {}, format.format(report.start * 1000) + ' — ' + format.format(report.end * 1000)),
+            E('table', { class: 'table' }, [
+                E('tr', { class: 'tr table-titles' }, titles.map(title => E('th', { class: 'th' }, title))),
+                ...report.rows.sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.used - a.used).map(row =>
+                    E('tr', { class: 'tr' }, [row.name + (row.preferred ? ' (приоритетный)' : ''),
+                        duration(row.used), duration(row.up), duration(row.down), duration(row.unknown),
+                        row.uptime == null ? '—' : row.uptime.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + '%']
+                        .map(value => E('td', { class: 'td' }, [value]))))
+            ]),
+            E('p', {}, ['Время без подтверждённого узла: ', duration(report.untracked)]),
+            E('p', {}, 'Аптайм оценивается по контрольным HTTPS-проверкам. Время без результата проверки исключается из процента.')
+        ];
+        if (report.truncated) content.push(E('p', {}, 'История за этот период неполная.'));
+        dom.content(output, content);
+    }
     async function load() {
+        const now = new Date();
+        const monthStart = String(new Date(now.getFullYear(), now.getMonth(), 1).getTime() / 1000);
+        const range = { start: epoch(from, false) || monthStart, end: epoch(to, true) };
+        if (active) {
+            queued = range.start === active.start && range.end === active.end ? null : range;
+            return;
+        }
+        active = range;
         dom.content(output, 'Загрузка…');
-        try {
-            const now = new Date();
-            const monthStart = String(new Date(now.getFullYear(), now.getMonth(), 1).getTime() / 1000);
-            const report = await uptime(epoch(from, false) || monthStart, epoch(to, true));
-            if (!report.ok) throw new Error('range');
-            const titles = ['Сервер', 'Использовался', 'Доступен', 'Недоступен', 'Нет данных', 'Аптайм'];
-            const format = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
-            dom.content(output, [
-                E('p', {}, format.format(report.start * 1000) + ' — ' + format.format(report.end * 1000)),
-                E('table', { class: 'table' }, [
-                    E('tr', { class: 'tr table-titles' }, titles.map(title => E('th', { class: 'th' }, title))),
-                    ...report.rows.sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.used - a.used).map(row =>
-                        E('tr', { class: 'tr' }, [row.name + (row.preferred ? ' (приоритетный)' : ''),
-                            duration(row.used), duration(row.up), duration(row.down), duration(row.unknown),
-                            row.uptime == null ? '—' : row.uptime.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + '%']
-                            .map(value => E('td', { class: 'td' }, value))))
-                ]),
-                E('p', {}, 'Аптайм оценивается по контрольным HTTPS-проверкам за время работы узла. Пропуски исключаются из процента.')
-            ]);
-        } catch (_) {
-            dom.content(output, 'Не удалось получить отчёт. Проверьте даты: доступны последние 180 дней.');
+        while (active) {
+            try {
+                const report = await uptime(active.start, active.end);
+                if (!queued) showReport(report);
+            } catch (_) {
+                if (!queued) dom.content(output, unavailable);
+            }
+            active = queued;
+            queued = null;
         }
     }
     return E('details', { class: 'stk-section', toggle: event => { if (event.target.open && !output.hasChildNodes()) load(); } }, [
@@ -118,6 +141,7 @@ const measurementErrors = {
     latency_failed: 'Замер не удался',
     speed_failed: 'Не удалось измерить скорость',
     speed_cooldown: 'Между замерами нужна пауза в минуту',
+    speed_cap_changed: 'Лимит трафика изменился. Запустите проверку снова.',
     router_busy: 'Роутер выполняет другое задание',
     probe_start_failed: 'Не удалось запустить проверку',
     unexpected_http_status: 'Неожиданный код HTTP',
@@ -255,19 +279,17 @@ return view.extend({
                 body = [
                     E('p', {}, 'Успешных проб: ' + number(totals.successes) + ' из ' + number(totals.attempts) +
                         (totals.attempts ? ' (' + number(totals.successes / totals.attempts * 100) + ' %)' : '') +
-                        '. Ошибок: ' + number(totals.failures) + '. Переключений: ' + number(totals.switches) + '.'),
+                        '. Подтверждённых отказов: ' + number(totals.failures) + '. Переключений: ' + number(totals.switches) + '.'),
                     E('p', {}, 'Часов с пробами: ' + sampled.length + ' из ' + periods[period] + '.' +
-                        (sampled.length ? ' Первый час с пробами: ' + timestamp(sampled[0].hour) + '. Последний: ' + timestamp(sampled[sampled.length - 1].hour) + '.' : '') +
-                        (data && metric(data.coverage_start) !== null ? ' История с: ' + timestamp(data.coverage_start) + '.' : '') +
-                        (data && data.truncated ? ' История неполная.' : '')),
-                    E('p', {}, 'Часы без проб не входят в расчёт доступности и отмечены серым.'),
+                        (data?.sampling_lost ? ' Часть проб потеряна.' : data?.truncated ? ' История неполная.' : '')),
+                    ...(sampled.length < periods[period] ? [E('p', {}, 'Часы без проб исключены из расчёта доступности.')] : []),
                     historyChart('Доступность по HTTPS-пробам, %', rows, [{ label: 'Успешные пробы, %', color: '#198754', value: row => row.attempts ? row.successes / row.attempts * 100 : null }], start, end, 100),
                     historyChart('Задержка успешных HTTPS-проб, мс', rows, [
                         { label: 'Средняя', color: '#287ac1', value: row => delay(row, 'avg') },
                         { label: 'Минимум', color: '#198754', value: row => delay(row, 'min') },
                         { label: 'Максимум', color: '#b56a00', value: row => delay(row, 'max') }], start, end),
-                    historyChart('Ошибки проб и переключения', rows, [
-                        { label: 'Ошибки', color: '#c43b3b', value: row => row.attempts || row.switches || row.failures ? row.failures : null },
+                    historyChart('Отказы и переключения', rows, [
+                        { label: 'Подтверждённые отказы', color: '#c43b3b', value: row => row.attempts || row.switches || row.failures ? row.failures : null },
                         { label: 'Переключения', color: '#8051b0', value: row => row.attempts || row.switches || row.failures ? row.switches : null }], start, end)
                 ];
             }
@@ -281,23 +303,26 @@ return view.extend({
     routingPanel: function(s, seedDisabled) {
         const control = s.control, recovery = s.recovery, policy = s.policy;
         const applyIssue = s.last_apply_error || s.apply_blocked_reason;
+        const selectionOrigin = s.selection_origin ? policyLabel(s.selection_origin) : null;
+        const switchReason = s.last_switch_reason ? policyLabel(s.last_switch_reason) : null;
+        const cooldown = policy?.cooldown_until;
         const path = { system: 'Системное подключение', direct: 'Изолированное прямое подключение',
             saved_server: 'Сохранённый сервер подписки' }[s.fetch_path];
         return this.details('page', 'Подписка и маршрутизация', [
             E('div', { 'class': 'stk-grid stk-diagnostic-grid' }, [
                 diagnosticCard('Подписка', [
                     ['Путь загрузки', path],
+                    ['Последняя загрузка', s.fetch_stage_error && !s.pending && s.last_success ? timestamp(s.last_success) : null],
                     ['Последнее применение', s.last_apply ? timestamp(s.last_apply) : null],
                     ['Попытка применения', s.last_apply_attempt ? timestamp(s.last_apply_attempt) : null],
                     ['Причина', applyIssue !== s.fetch_stage_error ? diagnosticError(applyIssue) : null],
-                    ['Ошибка загрузки', diagnosticError(s.fetch_error)],
-                    ['Кандидат', s.pending_stale ? 'Устарел' : s.pending ? 'Ожидает применения' : 'Нет']
+                    ['Ошибка загрузки', diagnosticError(s.fetch_error)]
                 ]),
                 diagnosticCard('Маршрутизация', [
-                    ['Источник выбора', policyLabel(s.selection_origin)],
-                    ['Причина переключения', policyLabel(s.last_switch_reason)],
+                    [selectionOrigin && selectionOrigin === switchReason ? 'Выбор сервера' : 'Источник выбора', selectionOrigin],
+                    ['Причина переключения', switchReason !== selectionOrigin ? switchReason : null],
                     ['По задержке', policy?.latency_enabled ? 'Включено' : 'Выключено'],
-                    ['Пауза до', policy?.latency_enabled && policy.cooldown_until ? timestamp(policy.cooldown_until) : null],
+                    ['Пауза до', policy?.latency_enabled && cooldown > Date.now() / 1000 ? timestamp(cooldown) : null],
                     ['Восстановление', recovery?.stage ? policyLabel(recovery.stage) : null],
                     ['Позиция', recovery?.cursor]
                 ]),
@@ -313,17 +338,16 @@ return view.extend({
                     ['Ошибка', diagnosticError(s.error)],
                     ['Код ошибки применения', applyIssue && applyIssue === s.fetch_stage_error ? applyIssue : null],
                     ['Задание', s.busy ? 'Выполняется' : null],
-                    ['Пауза до', !policy?.latency_enabled && policy?.cooldown_until ? timestamp(policy.cooldown_until) : null],
+                    ['Пауза до', cooldown && (!policy.latency_enabled || cooldown <= Date.now() / 1000) ? timestamp(cooldown) : null],
                     ['Версия кандидата', s.pending_version],
                     ['Кандидат получен', s.pending_version_at ? timestamp(s.pending_version_at) : null],
                     ['Кандидат проверен', s.pending_verified_at ? timestamp(s.pending_verified_at) : null],
                     ['Начало ожидания', s.pending_series_started_at ? timestamp(s.pending_series_started_at) : null],
                     ['Ожидание до', s.pending_deadline_at ? timestamp(s.pending_deadline_at) : null]
                 ]),
-                E('p', { 'class': 'stk-note' }, 'Замеры хранятся в оперативной памяти и используют принятые профили.')
-            ]),
-            E('div', { 'class': 'stk-buttons stk-diagnostic-action' }, [
-                button('Прочитать текущий MAIN', () => this.operation('seed'), seedDisabled)
+                ...((s.nodes || []).length ? [E('div', { 'class': 'stk-buttons stk-diagnostic-action' }, [
+                    button('Прочитать текущий MAIN', () => this.operation('seed'), seedDisabled)
+                ])] : [])
             ])
         ]);
     },
@@ -374,20 +398,6 @@ return view.extend({
     },
     startTests: function(ids, kinds) {
         if (!ids.length || !kinds.length || this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, 'measurement')) return;
-        const cap = this.state.speed_bytes;
-        if (kinds.includes('speed')) {
-            if (!Number.isFinite(cap)) { this.notify('Лимит трафика неизвестен. Обновите список.'); return; }
-            this.localBusy = true; this.redraw();
-            const cancel = () => { ui.hideModal(); this.localBusy = false; this.redraw(); };
-            ui.showModal('Запустить проверку скорости?', [
-                E('p', {}, 'До ' + number(Math.ceil(ids.length * cap / 1048576 * 10) / 10) + ' МиБ на проверку скорости (' +
-                    ids.length + ' × ' + number(Math.ceil(cap / 1048576 * 10) / 10) + ' МиБ). Скорость проверяется по одному серверу.'),
-                E('div', { 'class': 'stk-buttons right' }, [button('Отмена', cancel), button('Запустить', () => {
-                    cancel(); return this.runTests(ids, kinds, cap);
-                })])
-            ]);
-            return;
-        }
         return this.runTests(ids, kinds);
     },
     stopTests: function() { this.stopping = true; this.redraw(); },
@@ -405,7 +415,7 @@ return view.extend({
         if (test.latency != null) return latencyBadge(test.latency);
         return test.latency_error ? 'Замер не удался' : '—';
     },
-    serverDetails: function(id, test, serviceName) {
+    serverDetails: function(id, test, serviceName, individualTests) {
         const service = test.service;
         const failures = Object.entries(this.failures[id] || {});
         const hasLatency = test.latency_at || test.latency_error;
@@ -433,12 +443,12 @@ return view.extend({
                 [kind === 'service' ? serviceName : labels[kind], diagnosticError(code)]))] : [])
         ];
         return this.details(id, 'Подробности', [
-            groups.length ? E('div', { 'class': 'stk-server-diagnostics' }, groups) :
-                E('p', { 'class': 'stk-note' }, 'Нет подробностей о замерах.'),
+            E('div', { 'class': 'stk-buttons stk-individual-tests' }, individualTests),
+            ...(groups.length ? [E('div', { 'class': 'stk-server-diagnostics' }, groups)] : []),
             detailFields([['ID сервера', E('code', {}, [id])]])
         ]);
     },
-    runTests: async function(ids, kinds, cap) {
+    runTests: async function(ids, kinds) {
         if (this.running || this.localBusy || !this.canWrite || capabilityBlocked(this.state, 'measurement')) return;
         this.running = true; this.stopping = false;
         this.batchToken = null;
@@ -450,13 +460,14 @@ return view.extend({
             const s = await this.refresh();
             if (capabilityBlocked(s, 'measurement')) throw new Error(compatibilityReason(s.compatibility.capabilities.measurement.reason));
             if (s.busy) throw new Error('Роутер выполняет другое задание');
-            if (kinds.includes('speed') && s.speed_bytes !== cap) throw new Error('Лимит трафика изменился. Подтвердите запуск заново.');
+            const speed = kinds.includes('speed'), cap = speed ? count(s.speed_bytes) : 0;
+            if (speed && !cap) throw new Error('Лимит трафика неизвестен. Обновите список.');
             if (this.stopping || this.container && this.container.isConnected === false) {
                 message = 'Проверка остановлена'; return;
             }
             this.batchToken = (Date.now().toString(16) + Math.random().toString(16).slice(2)).padStart(64, '0');
-            const result = await actions.batch(ids, kinds, cap || 0, this.batchToken);
-            if (result.ok === false) throw new Error(result.error || 'Операция отклонена');
+            const result = await actions.batch(ids, kinds, cap, this.batchToken);
+            if (result.ok === false) throw new Error(diagnosticError(result.error) || 'Операция отклонена');
             const deadline = Date.now() + 250000;
             while (Date.now() < deadline) {
                 const current = await status(this.batchToken), receipt = current.batch;
@@ -476,7 +487,7 @@ return view.extend({
                                 else if (receipt.state === 'finished') delete this.failures[id][kind];
                             }
                         }
-                        message = receipt.state === 'cancelled' ? 'Проверка остановлена' : receipt.state === 'failed' ? 'Проверка не завершена. ' + (receipt.error || 'Ошибка задания') : 'Проверка завершена';
+                        message = receipt.state === 'cancelled' ? 'Проверка остановлена' : receipt.state === 'failed' ? 'Проверка не завершена. ' + (diagnosticError(receipt.error) || 'Ошибка задания') : 'Проверка завершена';
                         return;
                     }
                 }
@@ -494,9 +505,8 @@ return view.extend({
         const cards = nodes.map(n => {
             const t = n.test || {}, service = t.service;
             const times = [!t.latency_stale && t.latency_at, service && !service.stale && service.at, !t.speed_stale && t.at].filter(Boolean);
-            const details = this.serverDetails(n.id, t, serviceName);
-            const more = this.details('more-' + n.id, 'Отдельные проверки', [E('div', { 'class': 'stk-buttons stk-individual-tests' },
-                Object.keys(labels).map(kind => button(kind === 'service' ? serviceName : labels[kind], () => this.startTests([n.id], [kind]), unavailable('measurement'))))]);
+            const individualTests = Object.keys(labels).map(kind => button(kind === 'service' ? serviceName : labels[kind],
+                () => this.startTests([n.id], [kind]), unavailable('measurement')));
             const roles = [n.selected && 'Активный', n.id === s.preferred_id && 'Предпочтительный'].filter(Boolean);
             return E('article', { 'class': 'stk-card stk-server' + (n.selected ? ' stk-server-active' : '') }, [
                 E('h4', {}, [n.name]),
@@ -512,7 +522,7 @@ return view.extend({
                     button('Выбрать', () => this.operation('select', n.id), unavailable('switch') || n.selected && n.id === s.preferred_id),
                     button('Проверить', () => this.startTests([n.id], this.selectedTests()), unavailable('measurement') || !this.selectedTests().length)
                 ]),
-                E('div', { 'class': 'stk-server-links' }, [details, more])
+                this.serverDetails(n.id, t, serviceName, individualTests)
             ]);
         });
         return E('div', { 'class': 'stk-dashboard' }, [
@@ -534,7 +544,7 @@ return view.extend({
                 }
                 .stk-dashboard .stk-summary dd { margin: 4px 0 0; }
                 .stk-dashboard .stk-servers { margin-top: 12px; }
-                .stk-dashboard .stk-servers:has(.stk-server-links details[open]) { align-items: start; }
+                .stk-dashboard .stk-servers:has(.stk-server details[open]) { align-items: start; }
                 .stk-dashboard .stk-card {
                     min-width: 0; padding: 12px; border: 1px solid var(--stk-border); border-radius: 6px;
                     background: color-mix(in srgb, currentColor 3%, transparent); overflow-wrap: anywhere;
@@ -555,8 +565,6 @@ return view.extend({
                 .stk-dashboard .stk-server-actions {
                     margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--stk-border);
                 }
-                .stk-dashboard .stk-server-links { display: flex; flex-wrap: wrap; column-gap: 14px; }
-                .stk-dashboard .stk-server-links details[open] { flex-basis: 100%; min-width: 0; }
                 .stk-dashboard .stk-disclosure-stack { display: grid; gap: 8px; margin-top: 12px; }
                 .stk-dashboard .stk-disclosure-stack > details, .stk-dashboard .stk-notice {
                     margin: 0; padding: 10px 12px; border: 1px solid var(--stk-border); border-radius: 6px;
@@ -596,9 +604,14 @@ return view.extend({
             E('h2', {}, 'Серверы и подписка'),
             E('section', { 'class': 'stk-section' }, [
                 E('dl', { 'class': 'stk-summary stk-grid', 'aria-label': 'Сводка' }, [
-                    ['Активный сервер', active ? active.name : '—'],
-                    ['Предпочтительный сервер', preferred ? preferred.name : s.preferred_id || '—'],
-                    ['Подписка', s.pending ? 'Ожидает применения' : s.fetch_stage_error ? 'Нет готового обновления' : 'Нет изменений', timestamp(s.last_success)],
+                    ...(active && active.id === s.preferred_id
+                        ? [['Активный и предпочтительный сервер', active.name]]
+                        : [['Активный сервер', active?.name || '—'],
+                            ['Предпочтительный сервер', preferred?.name || s.preferred_id || '—']]),
+                    ...(s.pending || !s.fetch_stage_error
+                        ? [['Подписка', s.pending_stale ? 'Кандидат устарел' : s.pending ? 'Ожидает применения' : 'Нет изменений',
+                            timestamp(s.last_success)]]
+                        : []),
                     ['Автоматизация', s.enabled ? 'Включена' : 'Выключена'],
                     ...(s.antigravity ? [['Antigravity', nodes.find(n => n.id === s.antigravity.selected_id)?.name || '—',
                         policyLabel(s.antigravity.reason)]] : [])
@@ -615,7 +628,8 @@ return view.extend({
                 ...(s.fetch_stage_error ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
                     E('strong', {}, 'Подписка скачана, подготовка не удалась'),
                     E('p', {}, [compatibilityReason(s.fetch_stage_error)]),
-                    ...(count(s.downloaded_count) !== null ? [E('p', {}, 'Скачано серверов: ' + s.downloaded_count)] : [])
+                    ...(count(s.downloaded_count) !== null ? [E('p', {}, 'Скачано серверов: ' + s.downloaded_count +
+                        (nodes.length ? '. В списке серверов: ' + nodes.length : '') + '.')] : [])
                 ])] : []),
                 E('div', { 'class': 'stk-disclosure-stack' }, [
                     this.routingPanel(s, unavailable('selector')),
@@ -651,7 +665,10 @@ return view.extend({
                 (this.uptimeReportPanel ??= uptimePanel()),
                 this.statisticsPanel(nodes),
                 cards.length ? E('div', { 'class': 'stk-grid stk-servers' }, cards) :
-                    E('p', {}, 'Серверов пока нет. В разделе «Подписка и маршрутизация» нажмите «Прочитать текущий MAIN».')
+                    E('div', {}, [
+                        E('p', {}, 'Серверов пока нет.'),
+                        button('Прочитать текущий MAIN', () => this.operation('seed'), unavailable('selector'))
+                    ])
             ])
         ]);
     },

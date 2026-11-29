@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.2-r1 — 2026-11-29 (Experimental)
+
+- Report uptime over active MAIN intervals, with UTC daily rollups, explicit
+  gaps and a bounded compressed history.
+- Simplify subscription and server diagnostics. Separate confirmed outages
+  from failed HTTPS samples.
+- Start speed checks with the latest per-server traffic limit and without a
+  second prompt. Keep the backend limit and per-server cooldown.
+
 ## 0.3.1-r1 — 2026-11-20 (Experimental)
 
 - Replace the server table with responsive cards for latency, service status,

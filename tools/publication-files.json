@@ -59,6 +59,7 @@
   "tests/podkop-tools/scheduler.py",
   "tests/podkop-tools/service.uc",
   "tests/podkop-tools/statistics.uc",
+  "tests/podkop-tools/uptime.uc",
   "tests/podkop-tools/v020.py",
   "tests/reproducibility.py",
   "tests/run.py",
