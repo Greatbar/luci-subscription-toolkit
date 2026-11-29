@@ -8,7 +8,8 @@
       "ubus": {
         "podkop-tools": [
           "status",
-          "statistics"
+          "statistics",
+          "uptime"
         ]
       }
     },

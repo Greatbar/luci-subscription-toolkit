@@ -28,6 +28,16 @@ function harness() {
   assert.ok(text(tree).includes('Предпочтительный сервер Предпочтение'));
   assert.ok(text(tree).includes('Нет ответа активного сервера'));
   assert.ok(text(tree).includes('Проверка резервов'));
+  h.state.preferred_id = h.b;
+  h.state.selection_origin = 'manual'; h.state.last_switch_reason = 'selected';
+  v.redraw(h.state);
+  const summary = walk(tree).find(n => n.attrs['aria-label'] === 'Сводка');
+  assert.ok(text(summary).includes('Активный и предпочтительный сервер <script>bad</script>'));
+  assert.ok(!text(summary).includes('Предпочтительный сервер Предпочтение'));
+  assert.ok(text(tree).includes('Выбор сервера Выбор пользователя'));
+  assert.ok(!text(tree).includes('Причина переключения Выбор пользователя'));
+  h.state.preferred_id = h.a;
+  v.redraw(h.state);
   h.state.antigravity = { mode: 'selector', selected_id: h.b, reason: 'node_removed' };
   v.redraw(h.state);
   assert.ok(text(tree).replace(/\s+/g, ' ').includes('Antigravity <script>bad</script>'));
@@ -44,7 +54,9 @@ function harness() {
   assert.deepEqual(h.requests.at(-1), { method: 'statistics', args: [h.a, '24h'] });
   assert.ok(text(tree).includes('75 %'));
   assert.ok(text(tree).includes('Успешных проб: 3 из 4'));
-  assert.ok(text(tree).includes('Часы без проб не входят в расчёт доступности'));
+  assert.ok(text(tree).includes('Подтверждённых отказов: 1'));
+  assert.ok(text(tree).includes('Часы без проб исключены из расчёта доступности'));
+  assert.ok(!text(tree).includes('История с:'));
   assert.equal(walk(tree).filter(n => n.tag === 'svg').length, 3);
   assert.ok(walk(tree).filter(n => n.tag === 'svg').every(n => n.ns === 'http://www.w3.org/2000/svg'));
   // The two populated hours have a gap; no graph line bridges it.

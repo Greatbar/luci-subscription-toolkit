@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.3.1-r1 (Experimental)
+# LuCI Subscription Toolkit — v0.3.2-r1 (Experimental)
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -94,8 +94,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.1-r1.apk`,
-`luci-subscription-toolkit-0.3.1-r1-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.2-r1.apk`,
+`luci-subscription-toolkit-0.3.2-r1-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -112,7 +112,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.1-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.2-r1.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does
@@ -120,15 +120,32 @@ not fetch a subscription, reload MAIN or enable periodic checks. Open
 **Services → Subscription Toolkit: подписка и скорость**. The existing UI remains
 in Russian; the English documentation does not imply an English UI translation.
 
+## Active-node uptime
+
+Open **Аптайм серверов** on the Servers page. The report defaults to the
+current calendar month in the browser's time zone and supports a date range
+within the last 180 days. A reserve appears only for intervals when it was
+selected for MAIN. The current preferred node is always shown.
+
+Availability is estimated from control probes while a node is selected.
+The percentage excludes time with no probe result. The report separately
+shows time when observations could not establish which node was in use.
+This includes gaps before collection began and long gaps between observations.
+
+New observations are buffered in RAM. With monitoring enabled, the existing
+six-hour maintenance job saves compressed history and totals for completed
+UTC days on the router, capped at 2 MiB in total. Older data can expire before 180 days when space is needed, and a
+reboot can discard observations made since the last snapshot.
+
 ## Configure a subscription
 
 The Servers page refreshes public status without importing or applying changes.
 The check panel and the Check button on each server card run the selected
-diagnostics. Individual checks opens a single test. The latency shortcut tests
+diagnostics. Open Details on a server card to run a single test. The latency shortcut tests
 all accepted servers and displays results as they arrive. The general batch can
 also target just the active server. Stop cancels further dispatch and waits for
-active probes to clean up. Speed checks require consent to the total traffic cap. Different
-servers run without a fixed pause; repeated speed probes of the same stable ID
+active probes to clean up. A speed check starts with the current per-server traffic cap.
+Different servers run without a fixed pause; repeated speed probes of the same stable ID
 within 60 seconds are skipped with an explicit cooldown result. A busy backend
 rejects the batch rather than silently losing it. Latency, speed and Telegram Web
 availability remain independent; stale measurements are marked. Technical data

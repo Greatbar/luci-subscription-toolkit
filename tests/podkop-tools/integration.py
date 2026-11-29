@@ -364,6 +364,39 @@ def main():
         uci('podkop_tools.main.bootstrap_dns',gateway);uci('podkop_tools.main.bootstrap_port',dns_port)
         task('seed');initial_pid=pid();initial_hash=fingerprint()
         record('native_stock_MAIN_seeded',public()['count']==len(pairs))
+        if '--uptime' in sys.argv:
+            def uptime(start=None, end=None):
+                args = {key: str(value) for key, value in (('start', start), ('end', end)) if value is not None}
+                return json.loads(dex('ubus', 'call', 'podkop-tools', 'uptime', json.dumps(args)).stdout)
+
+            selected = public()['selected_id']
+            selected_name = next(node['name'] for node in public()['nodes'] if node['id'] == selected)
+            seeded = uptime()
+            record('uptime_prefers_seeded_selection_without_observations',
+                   seeded['ok'] and any(row['id'] == selected and row['preferred'] for row in seeded['rows']))
+            uci('podkop_tools.main.enabled', 0)
+            state['profiles'] = [profile for profile in state['profiles'] if profile['remarks'] != selected_name]
+            task('fetch')
+            before_apply = int(dex('date', '+%s').stdout)
+            task('apply')
+            fallback = public()['selected_id']
+            assert fallback != selected
+            dex('sleep', '1')
+            task('rollback')
+            dex('sleep', '1')
+            end = int(dex('date', '+%s').stdout)
+            report = uptime(before_apply, end)
+            rows = {row['id']: row for row in report['rows']}
+            record('uptime_tracks_apply_and_rollback_without_cron',
+                   report['ok'] and public()['selected_id'] == selected and
+                   rows[fallback]['up'] > 0 and rows[selected]['unknown'] > 0)
+            uci('podkop_tools.main.enabled', 1)
+            task('history-save')
+            record('uptime_snapshot_saved_by_maintenance',
+                   dex('test', '-d', '/etc/podkop-tools/uptime').returncode == 0 and
+                   uptime(before_apply, end) == report)
+            record('uptime_rejects_invalid_rpc_date', uptime('invalid')['error'] == 'invalid_range')
+            return
         if '--antigravity' in sys.argv:
             import antigravity
             antigravity.l = sys.modules[__name__]
