@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.3.3-r1 (Experimental)
+# LuCI Subscription Toolkit — v0.3.3-r5 (Experimental)
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -95,8 +95,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.3-r1.apk`,
-`luci-subscription-toolkit-0.3.3-r1-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.3-r5.apk`,
+`luci-subscription-toolkit-0.3.3-r5-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -113,7 +113,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.3-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.3-r5.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does

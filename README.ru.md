@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.3.3-r1 (Experimental)
+# LuCI Subscription Toolkit — v0.3.3-r5 (Experimental)
 
 Независимое расширение LuCI для управления подпиской и измерений через VLESS.
 Проверяет возможности установленного Podkop и sing-box; неизвестная версия сама
@@ -106,8 +106,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-В `dist/` создаются `luci-app-subscription-toolkit-0.3.3-r1.apk`,
-`luci-subscription-toolkit-0.3.3-r1-source.tar.gz` и `SHA256SUMS`.
+В `dist/` создаются `luci-app-subscription-toolkit-0.3.3-r5.apk`,
+`luci-subscription-toolkit-0.3.3-r5-source.tar.gz` и `SHA256SUMS`.
 Сборщик нормализует timestamp/права и проверяет root-владельцев. APK не подписан.
 Сборка через OpenWrt SDK также доступна: скопируйте этот каталог в
 `package/luci-app-subscription-toolkit` и выполните
@@ -124,7 +124,7 @@ python3 tests/reproducibility.py
 Передайте **собранный вами и проверенный** APK на роутер, затем на роутере:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.3-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.3-r5.apk
 ```
 
 `--allow-untrusted` нужен для этого неподписанного локального APK. Установка не

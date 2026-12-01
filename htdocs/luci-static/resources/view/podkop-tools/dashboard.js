@@ -88,6 +88,7 @@ const labels = { latency: 'Задержка', service: 'Telegram Web', speed: '�
 function policyLabel(value) {
     return ({manual:'Выбор пользователя', selected:'Выбор пользователя', external:'Выбор в Podkop', migrated:'Принят при обновлении',
         active_unavailable:'Нет ответа активного сервера', boot_adopted_unknown:'Принят при загрузке', outage:'Восстановление после отказа', failback:'Возврат на основной',
+        restored_eligible:'Восстановлен разрешённый сервер',
         profile_update:'Обновление адреса сервера', latency:'Высокая задержка', best_latency:'Автовыбор по задержке', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
         confirm:'Подтверждение отказа', fetch:'Обновление подписки', same:'Проверка нового адреса', reserves:'Проверка резервов',
         node_removed:'Сервер удалён из подписки'})[value] || '—';
@@ -101,7 +102,11 @@ const compatibilityReasons = {
     rollback_unavailable: 'Нет сохранённой копии для отката', recovery_required: 'Сначала требуется восстановить прерванную транзакцию',
     validation_failed: 'sing-box отклонил подготовленную конфигурацию', generation_failed: 'Не удалось подготовить конфигурацию Podkop',
     generated_nodes_mismatch: 'Генератор изменил список серверов', routing_changed: 'Подготовленная конфигурация меняет защищённые маршруты',
-    state_conflict: 'Состояние Toolkit расходится с конфигурацией Podkop', operation_failed: 'Не удалось выполнить операцию'
+    state_conflict: 'Состояние Toolkit расходится с конфигурацией Podkop',
+    no_automatic_server: 'Нет сервера, разрешённого для автоматического выбора',
+    automatic_target_excluded: 'Выбранный сервер исключён из автоматической замены. Выберите разрешённый сервер и повторите применение.',
+    fallback_not_verified: 'Не найден доступный сервер, разрешённый для автоматической замены',
+    operation_failed: 'Не удалось выполнить операцию'
 };
 function compatibilityReason(reason) { return compatibilityReasons[reason] || 'Обнаружена несовместимость операции'; }
 function applyFailure(code) {

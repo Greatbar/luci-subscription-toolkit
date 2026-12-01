@@ -22,6 +22,9 @@ import urllib.parse
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+from security import release_version
+
 PROFILES = {
     'current': ('0.7.22', '1.14.2', 'sing-box-1.14.2-linux-amd64-musl'),
     'legacy': ('0.7.14', '1.12.17', 'sing-box-1.12.17-linux-amd64'),
@@ -122,7 +125,8 @@ def install(c, lab):
     assert len(dependencies) == 1, 'builder dependency contract changed'
     assert not any(x.startswith(('podkop=', 'podkop>', 'podkop<', 'sing-box=', 'sing-box>', 'sing-box<'))
                    for x in dependencies[0].split()), 'unnecessary pinned dependency'
-    artifact = package('luci-app-subscription-toolkit', '0.3.3-r1', payload, dependencies[0])
+    version = release_version((ROOT / 'Makefile').read_bytes())
+    artifact = package('luci-app-subscription-toolkit', version, payload, dependencies[0])
     info = command(str(apk), 'adbdump', str(artifact)).stdout
     assert 'depends:' in info
     # No-network install succeeded with the selected old dependencies retained.

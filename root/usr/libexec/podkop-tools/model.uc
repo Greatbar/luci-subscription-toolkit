@@ -14,6 +14,26 @@ function require_value(ok, code) { if (!ok) die(code); }
 function encode(v) { return urlencode('' + v, 1); }
 function decode(v) { return urldecode(v, 0); }
 
+function websocket_transport(settings) {
+    let ws = settings ?? {};
+    if (type(ws) != 'object' || ws.heartbeatPeriod || ws.acceptProxyProtocol ||
+        length(filter(keys(ws), key => index(['path', 'host', 'headers', 'heartbeatPeriod', 'acceptProxyProtocol'], key) < 0))) return null;
+    let headers = ws.headers ?? {};
+    if (type(headers) != 'object') return null;
+    let names = keys(headers);
+    if (length(names) > 1 || (length(names) == 1 && lc(names[0]) != 'host')) return null;
+    let header = length(names) ? headers[names[0]] : '';
+    if (type(header) != 'string' || type(ws.host ?? '') != 'string' || type(ws.path ?? '') != 'string') return null;
+    let host = ws.host || header, path = ws.path || '/';
+    // Podkop decodes the whole link before splitting its query. These values
+    // cannot carry delimiters or a path with Xray's early-data query.
+    if (!match(path, /^\//) || match(path, /[&=?#%+[:space:][:cntrl:]]/) ||
+        (host && !match(host, /^[][a-zA-Z0-9.:_-]+$/))) return null;
+    let transport = { type: 'ws', path };
+    if (host) transport.headers = { Host: host };
+    return transport;
+}
+
 function parse_provider(raw) {
     require_value(length(raw) <= 2097152, 'body_too_large');
     let configs;
@@ -27,8 +47,10 @@ function parse_provider(raw) {
             if (index(['freedom', 'blackhole', 'dns'], ob.protocol) >= 0) continue;
             if (ob.protocol != 'vless') { push(skipped, 'unsupported_protocol'); continue; }
             let stream = ob.streamSettings ?? {}, network = stream.network ?? 'tcp';
-            if (index(['tcp', 'grpc'], network) < 0) { push(skipped, 'unsupported_transport'); continue; }
+            if (index(['tcp', 'grpc', 'ws'], network) < 0) { push(skipped, 'unsupported_transport'); continue; }
+            let ws = network == 'ws' ? websocket_transport(stream.wsSettings) : null;
             if (stream.sockopt?.dialerProxy || stream.grpcSettings?.multiMode ||
+                (network == 'ws' && !ws) ||
                 (network == 'tcp' && (stream.tcpSettings?.header?.type ?? 'none') != 'none')) {
                 push(skipped, 'unsupported_transport_options'); continue;
             }
@@ -38,6 +60,7 @@ function parse_provider(raw) {
                 type(peer.port) == 'int' && peer.port > 0 && peer.port < 65536 &&
                 type(user.id) == 'string' && match(user.id, /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/), 'invalid_peer');
             if ((user.encryption ?? 'none') != 'none') { push(skipped, 'unsupported_vless_encryption'); continue; }
+            if (ws && user.flow) { push(skipped, 'unsupported_transport_options'); continue; }
             let out = { type: 'vless', server: peer.address, server_port: peer.port, uuid: lc(user.id) };
             if (user.flow) out.flow = user.flow;
             let security = stream.security ?? 'none';
@@ -56,6 +79,7 @@ function parse_provider(raw) {
                 }
             }
             if (network == 'grpc') out.transport = { type: 'grpc', service_name: stream.grpcSettings?.serviceName ?? '' };
+            if (ws) out.transport = ws;
             let name = profile.remarks ?? ob.tag;
             require_value(type(name) == 'string' && length(trim(name)) > 0 && length(name) <= 256 && !match(name, /[[:cntrl:]]/), 'invalid_display_name');
             let signature = canonical(out);
@@ -122,6 +146,10 @@ function render_proxy_uri(node, legacy_sni) {
         if (o.tls.reality) { query.pbk = o.tls.reality.public_key; query.sid = o.tls.reality.short_id; }
     }
     if (o.transport?.type == 'grpc') query.serviceName = o.transport.service_name;
+    if (o.transport?.type == 'ws') {
+        query.path = o.transport.path;
+        if (o.transport.headers?.Host) query.host = o.transport.headers.Host;
+    }
     // Stock 0.7.22 decodes the whole URI before parsing query parameters.
     for (let k, v in query) require_value(!match('' + v, /[&?#%+[:space:][:cntrl:]]/), 'unrepresentable_stock_uri');
     let host = index(o.server, ':') >= 0 ? '[' + o.server + ']' : o.server;

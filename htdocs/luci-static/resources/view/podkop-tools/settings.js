@@ -52,6 +52,13 @@ return view.extend({
             'Выберите резервные серверы по порядку предпочтения. Серверы вне списка проверяются последними. Основной выбирается на странице серверов.');
         (state.nodes || []).forEach(n => o.value(n.id, n.name));
         o.validate = (section, value) => !value || /^[a-f0-9]{64}$/.test(value) ? true : 'Выберите сервер из списка';
+        o = s.option(form.DynamicList, 'automatic_excluded_ids', 'Исключить из автоматического выбора',
+            'Эти серверы можно выбирать вручную в Toolkit и замерять. Автоматика пропускает их при переключении основной секции.');
+        (state.nodes || []).forEach((n, i) => o.value(n.id, `№${i + 1} ${n.name}`));
+        o.validate = (section, value) => !value || /^[a-f0-9]{64}$/.test(value) ? true : 'Выберите сервер из списка';
+        o = s.option(form.Flag, 'exclude_ru_automatic', 'Пропускать RU-серверы при автовыборе',
+            'Действует для серверов с меткой [RU] или флагом 🇷🇺 в подписке. Ручной выбор в Toolkit остаётся доступен.');
+        o.default = '0'; o.rmempty = false;
         const numeric = (key, label, value, range, description) => {
             const field = s.option(form.Value, key, label, description);
             field.datatype = range; field.default = value; field.rmempty = false;

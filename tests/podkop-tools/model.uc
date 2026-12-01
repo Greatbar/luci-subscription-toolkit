@@ -52,6 +52,37 @@ profile.outbounds[0].streamSettings.tlsSettings.serverName = 'localhost';
 let explicit_sni = parse_provider(sprintf('%J', [profile])).nodes[0];
 assert(explicit_sni.outbound.tls.server_name == 'localhost' && index(proxy_uri(explicit_sni), 'sni=localhost') >= 0,
     'explicit_sni_is_preserved');
+let ws = json(sprintf('%J', profile));
+let stream = ws.outbounds[0].streamSettings = { network: 'ws', security: 'tls',
+    tlsSettings: { serverName: 'a.example' },
+    wsSettings: { path: '/edge/vless', headers: { Host: 'b.example' } } };
+let ws_parsed = parse_provider(sprintf('%J', [ws, ws]));
+assert(length(ws_parsed.nodes) == 1 && ws_parsed.skipped[0] == 'duplicate_connection', 'ws_deduplication');
+let ws_node = ws_parsed.nodes[0];
+assert(canonical(ws_node.outbound.transport) ==
+    canonical({ type: 'ws', path: '/edge/vless', headers: { Host: 'b.example' } }), 'ws_transport');
+let ws_uri = decode(proxy_uri(ws_node));
+assert(index(ws_uri, 'path=/edge/vless&') >= 0 && index(ws_uri, 'host=b.example&') >= 0 &&
+    index(ws_uri, 'sni=a.example&') >= 0 && index(ws_uri, 'type=ws#') >= 0, 'ws_selector_uri');
+stream.wsSettings = { host: 'b.example', headers: { host: 'c.example' } };
+let ws_default = parse_provider(sprintf('%J', [ws])).nodes[0];
+assert(ws_default.outbound.transport.path == '/' && ws_default.outbound.transport.headers.Host == 'b.example',
+    'ws_default_path_and_host_precedence');
+for (let unsupported in [{ path: '/edge?ed=2048' }, { path: '/edge=1' }, { path: '/edge%20two' },
+    { headers: { 'User-Agent': 'custom' } }, { heartbeatPeriod: 5 }, { path: false }]) {
+    stream.wsSettings = unsupported;
+    let mixed = parse_provider(sprintf('%J', [profile, ws]));
+    assert(length(mixed.nodes) == 1 && mixed.skipped[0] == 'unsupported_transport_options', 'unsupported_ws_keeps_other_nodes');
+}
+stream.security = 'reality';
+let unsupported_reality = parse_provider(sprintf('%J', [profile, ws]));
+assert(length(unsupported_reality.nodes) == 1 && unsupported_reality.skipped[0] == 'unsupported_transport_options',
+    'unsupported_ws_is_skipped_before_tls_validation');
+stream.security = 'tls';
+stream.wsSettings = { path: '/edge' };
+ws.outbounds[0].settings.vnext[0].users[0].encryption = 'mlkem768x25519plus';
+let encrypted = parse_provider(sprintf('%J', [profile, ws]));
+assert(length(encrypted.nodes) == 1 && encrypted.skipped[0] == 'unsupported_vless_encryption', 'ws_encryption_is_still_required');
 let metrics = { http_code: 200, size_download: 1048576, time_starttransfer: 1, time_total: 3 };
 assert(sample(metrics, 28, 4194304, 262144, 0.5).mbps > 4, 'time_bound_partial_valid');
 metrics.size_download = 100;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-import { priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import { automatic_candidates, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 let n=0;
 function check(ok,label){if(!ok)die(label);n++;}
 let nodes=[{id:'a'},{id:'b'},{id:'c'},{id:'d'}];
@@ -7,6 +7,30 @@ check(join('',map(priority_order(nodes,'b',['d','c']),x=>x.id))=='bdca','preferr
 let measured = { a: { delay: 57, speed: 100 }, b: { delay: 42.1, speed: 10 },
     c: { delay: 42.1, speed: 10.5 }, d: { delay: 42.2, speed: 200 } };
 check(join('', map(rank_by_latency(nodes, measured), node => node.id)) == 'cbda', 'fractional_latency_and_speed_order');
+let eligible = automatic_candidates(nodes, { ids: ['c', 'missing'] });
+check(join('', map(priority_order(eligible, 'c', ['c', 'd']), node => node.id)) == 'dab',
+    'excluded_preferred_or_prioritized_server_never_becomes_a_reserve');
+check(latency_target(eligible, 'a', measured, {}, 0, { improvement_ms: 0 }).node.id == 'b',
+    'excluded_fastest_server_cannot_win');
+check(!length(automatic_candidates(nodes, { ids: ['a', 'b', 'c', 'd'] })), 'all_servers_may_be_excluded');
+check(join('', map(automatic_candidates(nodes, {}), node => node.id)) == 'abcd', 'empty_exclusions_preserve_server_order');
+let countries = [
+    {id:'renewed-ru',name:'[ru] Москва'}, {id:'other-ru',name:'🇷🇺 Казань'},
+    {id:'eu',name:'EU'}, {id:'ca',name:'[CA] Канада'}
+];
+let guard = {ids:['previous-ru'], ru:true};
+check(join(',',map(automatic_candidates(countries,guard),node=>node.id))=='eu,ca',
+    'country_exclusion_survives_provider_rotation');
+check(allowed_runtime_selection(countries,'renewed-ru',{selected_id:'ca',preferred_id:'eu'},guard)=='ca',
+    'cold_selector_default_restores_last_allowed_server');
+check(allowed_runtime_selection(countries,'renewed-ru',{selected_id:'renewed-ru',preferred_id:'ca',origin:'boot_adopted_unknown'},guard)=='ca',
+    'excluded_server_previously_adopted_at_boot_is_replaced');
+check(allowed_runtime_selection(countries,'renewed-ru',{selected_id:'renewed-ru',preferred_id:'renewed-ru',origin:'manual'},guard)=='renewed-ru',
+    'recorded_manual_excluded_selection_is_preserved');
+check(allowed_runtime_selection(countries,'renewed-ru',{intent:{to:'renewed-ru',reason:'selected'}},guard)=='renewed-ru',
+    'inflight_manual_excluded_selection_is_preserved');
+check(allowed_runtime_selection(slice(countries,0,2),'renewed-ru',{},guard)==null,
+    'no_allowed_startup_target_is_not_adopted');
 check(join('', map(rank_by_latency(nodes, { a: { delay: 0, speed: '100' }, b: { delay: 0 },
     c: { delay: '42' }, d: { delay: -1 } }), node => node.id)) == 'ab', 'invalid_measurements_and_stable_ties');
 check(!length(rank_by_latency(nodes, {})), 'only_measured_nodes_ranked');

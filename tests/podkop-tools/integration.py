@@ -170,9 +170,42 @@ let command = ARGV[0]''',1)
             stale=next(n['test'] for n in public()['nodes'] if n['id']==sweden)
             record('auto_latency_ignores_measurements_from_previous_endpoint',
                    auto_picked_germany() and trace==['Германия','Латвия'] and stale['latency_stale'] and 'latency_endpoint' not in stale)
+
+            task('select',selected);allow_auto_switch()
+            dex('rm','-f','/tmp/podkop-tools/health-v2.json','/tmp/fixture-slow-sweden','/tmp/fixture-latency-trace')
+            meta=read('/etc/podkop-tools/selection.json')
+            meta['transitions']=[]
+            write('/etc/podkop-tools/selection.json',json.dumps(meta))
+            seed_latency(measured)
+            dex('uci','add_list','podkop_tools.main.automatic_excluded_ids='+sweden)
+            dex('uci','commit','podkop_tools')
+            task('health')
+            trace=dex('cat','/tmp/fixture-latency-trace').stdout.splitlines()
+            record('excluded_fastest_profile_is_not_selected_or_probed',auto_picked_germany() and 'Швеция' not in trace)
+            task('select',sweden)
+            record('excluded_profile_remains_available_to_manual_selection',
+                   public()['selected_id']==sweden and public()['preferred_id']==sweden and fingerprint()==before and pid()==old_pid)
+            task('restore')
+            record('boot_preserves_an_explicitly_selected_excluded_profile',public()['selected_id']==sweden)
+            task('select',selected)
+            prefix=original.split('let command = ARGV',1)[0]
+            cold_default='/tmp/fixture-cold-default.uc'
+            write(cold_default,prefix+"\napi('/proxies/main-out','PUT',{name:'main-1-out'});\n")
+            try:
+                dex('mkdir','-p','/tmp/podkop-tools/job')
+                dex('ucode',cold_default)
+                assert public()['selected_id']==sweden
+                task('restore')
+                status=public()
+                record('boot_does_not_promote_the_native_excluded_default',
+                       status['selected_id']==selected and status['preferred_id']==selected and fingerprint()==before and pid()==old_pid)
+            finally:
+                dex('rm','-f',cold_default)
         finally:
             write(backend,original)
             task('best-latency-set','0')
+            dex('uci','-q','delete','podkop_tools.main.automatic_excluded_ids',check=False)
+            dex('uci','commit','podkop_tools')
             dex('rm','-f','/tmp/fixture-slow-sweden','/tmp/fixture-unknown-sweden','/tmp/fixture-latency-trace')
         selected=reset((14501,14502,14503,14504))
         marker='/etc/podkop-tools/transaction.json'

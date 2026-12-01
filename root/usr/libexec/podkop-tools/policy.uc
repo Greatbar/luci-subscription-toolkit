@@ -4,6 +4,14 @@ export function remaining(deadline, now, cap, reserve) {
     let left = deadline - now - (reserve ?? 0);
     return left > 0 ? min(left, cap) : 0;
 };
+export function automatic_allowed(node, exclusions) {
+    if (!node || index(exclusions.ids ?? [], node.id) >= 0) return false;
+    let name = node.name ?? '';
+    return !exclusions.ru || (!match(name, /\[[Rr][Uu]\]/) && index(name, '🇷🇺') < 0);
+};
+export function automatic_candidates(nodes, exclusions) {
+    return filter(nodes, node => automatic_allowed(node, exclusions));
+};
 export function priority_order(nodes, preferred, priorities) {
     let result=[], seen={};
     for(let id in [preferred, ...(priorities ?? [])]) {
@@ -12,6 +20,15 @@ export function priority_order(nodes, preferred, priorities) {
     }
     for(let node in nodes)if(!seen[node.id]){push(result,node);seen[node.id]=true;}
     return result;
+};
+export function allowed_runtime_selection(nodes, actual, journal, exclusions) {
+    let current = filter(nodes, node => node.id == actual)[0];
+    if (automatic_allowed(current, exclusions)) return actual;
+    if (actual == journal.intent?.to && journal.intent?.reason == 'selected') return actual;
+    if (actual == journal.selected_id && actual == journal.preferred_id && journal.origin == 'manual') return actual;
+
+    let eligible = automatic_candidates(nodes, exclusions);
+    return priority_order(eligible, journal.selected_id, [journal.preferred_id])[0]?.id ?? null;
 };
 function nonnegative_measurement(value) {
     return (type(value) == 'int' || type(value) == 'double') && value >= 0 && value - value == 0;

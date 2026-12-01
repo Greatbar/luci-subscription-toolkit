@@ -4,14 +4,12 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import tempfile
 
 EPOCH = 1700000000
-APK_NAME = 'luci-app-subscription-toolkit-0.3.3-r1.apk'
-SOURCE_NAME = 'luci-subscription-toolkit-0.3.3-r1-source.tar.gz'
-RELEASE_FILES = {APK_NAME, SOURCE_NAME, 'SHA256SUMS'}
 # Exact repository-relative directories, never matching a name at another depth.
 LOCAL_DIRECTORIES = {'.git', '.build', 'dist', 'node_modules', 'test-results', 'playwright-report'}
 # Managed workspace read-only mount placeholders; only empty directories qualify.
@@ -20,6 +18,16 @@ EMPTY_LOCAL_DIRECTORIES = {'.agents', '.codex', '.aws'}
 
 class SecurityError(RuntimeError):
     pass
+
+
+def release_version(makefile):
+    """Read the OpenWrt package version without evaluating the Makefile."""
+    version = re.findall(rb'^PKG_VERSION:=(.*)$', makefile, re.MULTILINE)
+    release = re.findall(rb'^PKG_RELEASE:=(.*)$', makefile, re.MULTILINE)
+    if (len(version) != 1 or not re.fullmatch(rb'[0-9]+(?:\.[0-9]+)+', version[0])
+            or len(release) != 1 or not re.fullmatch(rb'[0-9]+', release[0])):
+        raise SecurityError('invalid package version in Makefile')
+    return version[0].decode('ascii') + '-r' + release[0].decode('ascii')
 
 
 def safe_path(name):
@@ -120,7 +128,6 @@ class Snapshot:
         if not isinstance(self.names, list) or len(set(self.names)) != len(self.names):
             raise SecurityError('invalid publication manifest')
         inspect_tree(self.root, self.names)
-        check_release_directory(self.root / 'dist')
         if not stat.S_ISDIR((self.root / '.git').lstat().st_mode):
             raise SecurityError('controlled Git checkout required')
         for directory, dirs, files in os.walk(self.root / '.git', followlinks=False):
@@ -135,6 +142,11 @@ class Snapshot:
         if not tracked <= set(self.names):
             raise SecurityError('Git tracks files outside the publication manifest')
         self.files = {name: read_regular(self.root, name) for name in self.names}
+        self.version = release_version(self.files['Makefile'][0])
+        self.apk_name = f'luci-app-subscription-toolkit-{self.version}.apk'
+        self.source_name = f'luci-subscription-toolkit-{self.version}-source.tar.gz'
+        self.release_files = frozenset((self.apk_name, self.source_name, 'SHA256SUMS'))
+        check_release_directory(self.root / 'dist', self.release_files)
         inspect_tree(self.root, self.names)
         from audit import key, validate_findings
         accepted = {key(f) for f in json.loads(self.files['tools/audit-allowlist.json'][0])}
@@ -219,7 +231,7 @@ def stage_payload(snapshot, destination):
     os.utime(destination, (EPOCH, EPOCH))
 
 
-def check_release_directory(directory, complete=False):
+def check_release_directory(directory, release_files, complete=False):
     directory = pathlib.Path(directory)
     if not directory.exists() and not directory.is_symlink():
         if complete:
@@ -229,10 +241,10 @@ def check_release_directory(directory, complete=False):
         raise SecurityError('release directory must not be a link')
     names = set()
     for entry in directory.iterdir():
-        if not stat.S_ISREG(entry.lstat().st_mode) or entry.lstat().st_nlink != 1 or entry.name not in RELEASE_FILES:
+        if not stat.S_ISREG(entry.lstat().st_mode) or entry.lstat().st_nlink != 1 or entry.name not in release_files:
             raise SecurityError('unexpected release object: ' + entry.name)
         names.add(entry.name)
-    if complete and names != RELEASE_FILES:
+    if complete and names != release_files:
         raise SecurityError('release file set mismatch')
 
 
