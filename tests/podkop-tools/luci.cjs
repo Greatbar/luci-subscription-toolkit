@@ -21,15 +21,15 @@ function env(write=true) {
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
     if(spec.method==='status'&&hooks.status)return hooks.status(...args);
     if(spec.method==='uptime'&&hooks.uptime)return hooks.uptime(...args);
-    if(spec.method==='source_get')return {url:hooks.sourceUrl};
+    if(spec.method==='source_get')return hooks.sourceResult ?? {url:hooks.sourceUrl};
     if(spec.method==='best_latency_set') {
       if(hooks.saveError) return {ok:false,error:'state_write_failed'};
       state.policy.best_latency_enabled=args[0];
       return {ok:true,best_latency_enabled:args[0]};
     }
     return spec.method==='status'?state:{ok:true,queued:true};}};
-  const form={NamedSection:0,Flag:1,Value:2,ListValue:3,DynamicList:4,
-    Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
+  const form={NamedSection:0,Flag:1,Value:2,ListValue:3,DynamicList:4,TextValue:5,
+    Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},load(){return hooks.uci?.[name];},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
   const args={E,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];if(hooks.content)hooks.content(n);}},rpc,poll:{add:f=>polls.push(f)},
     ui:{showModal:(title,children)=>{modal.tree=E('div',{},children);},hideModal:()=>{modal.tree=null;},addNotification(_,node){modal.notification=text(node);}},
     setTimeout:(resolve,ms)=>{clock+=ms;resolve();},Date:class extends Date {static now(){return clock;}},L:{hasViewPermission:()=>write},document:{addEventListener(){}},form};
@@ -73,6 +73,12 @@ function env(write=true) {
   assert.match(text(automatic.modal.tree),/внешний IP.*стран/);
   const h=env(), v=h.load('dashboard'), tree=v.render(await v.load());
   assert.ok(text(tree).includes('Серверы и подписка'));
+  const restored=env(), restoredView=restored.load('dashboard');
+  restored.state.preferred_id=restored.state.nodes[0].id;
+  restored.state.selection_origin='manual';
+  restored.state.last_switch_reason='restored_manual';
+  assert.ok(text(restoredView.render(await restoredView.load())).includes('Восстановлен ручной выбор'),
+    'restoring the preferred manual server names the reason in the combined summary');
   assert.ok(walk(tree).some(n=>n.attrs?.role==='group'&&n.attrs['aria-label']==='Параметры проверки'));
   assert.ok(!text(tree).includes('ID сервера'));
   const cards=walk(tree).filter(n=>n.tag==='article');
@@ -177,13 +183,13 @@ function env(write=true) {
   assert.ok(text(tree).includes('Роутер выполняет другое задание'));assert.ok(text(tree).includes('4,5 Мбит/с'));
   assert.ok(!h.requests.some(r=>['select','apply','fetch','seed','latency','service'].includes(r.method)));
   h.state.failId=null;
-  // The shortcut ignores the selected scope and metrics, and renders partial receipts.
+  // The shared controls can run a latency-only batch and render partial receipts.
   const quick=env(), qv=quick.load('dashboard'), qt=qv.render(await qv.load());
-  const quickLabel='Проверить задержку всех серверов';
+  const quickLabel='Запустить проверку';
   const [first,second]=quick.state.nodes;
   const third={id:'e'.repeat(64),name:'Япония',test:{latency:300}};
   quick.state.nodes.push(third);
-  qv.scope='active';qv.tests={speed:true};
+  qv.scope='all';qv.tests={latency:true};
   let quickReads=0, partial;
   quick.hooks.request=(kind,args)=>{
     if(kind!=='status'||!args[0])return;
@@ -206,11 +212,11 @@ function env(write=true) {
   assert.ok(text(partialCards[1]).includes('Замер не удался'));
   assert.ok(text(partialCards[2]).includes('Проверяется…'));
   assert.ok(!text(partialCards[2]).includes('300 мс'));
-  assert.ok(button(partial,quickLabel).disabled);
+  assert.equal(button(partial,quickLabel),undefined);assert.ok(button(partial,'Остановить'));
   assert.equal(walk(partial).find(n=>n.tag==='progress').attrs.value,2);
   assert.ok(text(qt).includes('Замер не удался'));
   assert.ok(text(qt).includes('380 мс'));
-  assert.equal(walk(qt).find(n=>n.tag==='progress').attrs.value,3);
+  assert.ok(!walk(qt).some(n=>n.tag==='progress'));
   assert.equal(quick.modal.tree,undefined);
   // A click starts one speed batch with the refreshed traffic cap.
   v.tests={speed:true};h.requests.length=0;
@@ -352,14 +358,114 @@ function env(write=true) {
   assert.ok(!text(compatibilityTree).includes('Кандидат Нет'));
   assert.ok(!text(compatibilityTree).includes('Путь загрузки'));
   assert.ok(!JSON.stringify(compatibilityTree).includes('innerHTML'));
+  const groups=env();
+  groups.state.nodes[0].source_group=1;
+  groups.state.nodes[1].source_group=2;
+  const groupedView=groups.load('dashboard');
+  const groupedTree=groupedView.render(await groupedView.load());
+  const sections=walk(groupedTree).filter(node=>node.tag==='section'&&node.attrs.class==='stk-source');
+  assert.equal(sections.length,2,'two imported subscriptions have their own sections');
+  assert.ok(text(sections[0]).includes('Подписка 1')&&text(sections[0]).includes(groups.state.nodes[0].name));
+  assert.ok(text(sections[1]).includes('Подписка 2')&&text(sections[1]).includes(groups.state.nodes[1].name));
+  const groupRequests=[];
+  groupedView.runTests=(ids,kinds)=>groupRequests.push({ids:[...ids],kinds:[...kinds]});
+  const groupScope=walk(groupedTree).find(node=>node.attrs.id==='stk-test-scope');
+  assert.ok(groupScope,'a single measurement panel can select the subscription');
+  assert.deepEqual(groupScope.children.map(o=>text(o)),['Все серверы','Только активный','Подписка 1','Подписка 2']);
+  assert.ok(!button(groupedTree,'Проверить задержку всех серверов'));
+  assert.ok(!walk(groupedTree).some(node=>node.attrs.class?.includes('stk-source-actions')));
+  const launchGroup=button(groupedTree,'Запустить проверку');
+  groupScope.attrs.change({target:{value:'source-1'}});
+  groupedView.tests={latency:true};
+  launchGroup.attrs.click();
+  groupScope.attrs.change({target:{value:'source-2'}});
+  groupedView.tests={latency:true,speed:true};
+  launchGroup.attrs.click();
+  assert.deepEqual(groupRequests,[
+    {ids:[groups.state.nodes[0].id],kinds:['latency']},
+    {ids:[groups.state.nodes[1].id],kinds:['latency','speed']}
+  ]);
+  const sorter=env();
+  sorter.state.nodes=[
+    {id:'a'.repeat(64),name:'Лучший сервер',source_group:2,test:{latency:50,mbps:120}},
+    {id:'b'.repeat(64),name:'Лучший сервер',source_group:1,selected:true,test:{latency:400,mbps:80}},
+    {id:'c'.repeat(64),name:'Лучший сервер',source_group:1,test:{latency:200,mbps:20}},
+    {id:'d'.repeat(64),name:'Устаревший',source_group:1,test:{latency:10,latency_stale:true,mbps:100,speed_stale:true}}
+  ];
+  const sorterView=sorter.load('dashboard'), sorterTree=sorterView.render(await sorterView.load());
+  const cardNames=()=>walk(sorterTree).filter(node=>node.tag==='article'&&node.attrs.class?.includes('stk-server'))
+    .map(node=>text(node.children[0]));
+  const chooseSort=value=>{
+    const select=walk(sorterTree).find(n=>n.attrs.id==='stk-server-sort');
+    assert.ok(select,'the server dashboard offers a sort selector');
+    select.attrs.change({target:{value}});
+  };
+  chooseSort('latency');
+  assert.deepEqual(cardNames(),['№3 Лучший сервер','№2 Лучший сервер','Устаревший','№1 Лучший сервер'],
+    'duplicate server labels retain their MAIN numbers when sorted within groups');
+  chooseSort('speed');
+  assert.deepEqual(cardNames(),['№2 Лучший сервер','№3 Лучший сервер','Устаревший','№1 Лучший сервер']);
+  assert.deepEqual(sorter.state.nodes.map(node=>node.id),['a','b','c','d'].map(char=>char.repeat(64)),
+    'display sort never changes original order');
+  chooseSort('subscription');
+  const defaultSort=walk(sorterTree).find(node=>node.tag==='option'&&node.attrs.value==='subscription');
+  assert.equal(text(defaultSort),'Текущий порядок');
+  const sorterSettings=sorter.load('settings');
+  sorterSettings.render(await sorterSettings.load());
+  const exclusionLabels=new Map(sorter.options.find(o=>o.name==='automatic_excluded_ids').values);
+  assert.deepEqual(cardNames().filter(label=>label.includes('Лучший сервер')),
+    [1,2,0].map(index=>exclusionLabels.get(sorter.state.nodes[index].id)),
+    'dashboard and exclusions use the same visible labels for identical names');
+  const unknown=structuredClone(groups.state.nodes[0]);unknown.source_group=null;unknown.name='Старый профиль';
+  groups.state.nodes.push(unknown);await groups.polls[0]();
+  assert.ok(text(groupedTree).includes('Без указания подписки'));
+  groups.state.nodes=groups.state.nodes.filter(n=>n.source_group!==2);
+  groups.state.nodes.find(n=>n.source_group===1).source_group=2;
+  await groups.polls[0]();
+  launchGroup.attrs.click(); // Simulate a click before a deferred redraw updates the old DOM.
+  assert.equal(groupRequests.length,2,'old controls cannot dispatch a different subscription');
+  assert.equal(button(groupedTree,'Запустить проверку').disabled,true,'a reused source number never silently measures another subscription');
+
+  const mirror=env();
+  const [a,b]=mirror.state.nodes;
+  const shared={id:'d'.repeat(64),name:'Зеркало',source_group:1};
+  a.source_group=1;b.source_group=2;
+  mirror.state.nodes.push(shared);
+  const mirrorView=mirror.load('dashboard'), mirrorTree=mirrorView.render(await mirrorView.load());
+  const mirrorScope=walk(mirrorTree).find(node=>node.attrs.id==='stk-test-scope');
+  mirrorScope.attrs.change({target:{value:'source-1'}});
+  mirror.state.nodes=[b,shared];b.source_group=1;
+  await mirror.polls[0]();
+  assert.ok(button(mirrorTree,'Запустить проверку').disabled,'a shared mirror never validates a recycled source number');
   const readOnlySettings=ro.load('settings');readOnlySettings.render(await readOnlySettings.load());
   assert.ok(!ro.requests.some(request=>request.method==='source_get'));
   h.hooks.sourceUrl='https://provider.invalid/sub?token=PRIVATE';
   const settings=h.load('settings');settings.render(await settings.load());
-  const url=h.options.find(o=>o.name==='subscription_url');assert.ok(!url.password);assert.equal(url.cfgvalue(),h.hooks.sourceUrl);
+  const url=h.options.find(o=>o.name==='subscription_url');
+  assert.equal(url.type,5,'subscription settings accept multiple lines');
+  assert.equal(url.cfgvalue(),h.hooks.sourceUrl);
   assert.ok(h.requests.some(request=>request.method==='source_get'&&request.nobatch));
-  const requestCount=h.requests.length;await url.write('main',h.hooks.sourceUrl);assert.equal(h.requests.length,requestCount);
-  await url.write('main','https://provider.invalid/sub?token=TEST');assert.deepEqual(h.requests.at(-1),{method:'source',args:['https://provider.invalid/sub?token=TEST']});assert.equal(url.validate('', 'https://provider.invalid/sub?token=PRIVATE'),true);assert.notEqual(url.validate('','http://provider.invalid/sub'),true);
+  const sources=[h.hooks.sourceUrl,...['/second','/third'].map(path=>new URL(path,h.hooks.sourceUrl).href)];
+  const requestCount=h.requests.length;await url.write('main',sources[0]);assert.equal(h.requests.length,requestCount);
+  await url.write('main',sources.join('\r\n'));
+  assert.deepEqual(JSON.parse(JSON.stringify(h.requests.at(-1))),{method:'source',args:[sources]});
+  assert.equal(url.cfgvalue(),sources.join('\n'));
+  assert.equal(url.validate('',sources.join('\n')),true);
+  assert.notEqual(url.validate('',sources.concat(sources[0]).join('\n')),true);
+  assert.notEqual(url.validate('',sources.concat('http://provider.invalid/sub').join('\n')),true);
+  await url.write('main',sources[0]);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.requests.at(-1))),{method:'source',args:[[sources[0]]]});
+  const reloaded=env();reloaded.hooks.sourceResult={url:sources[0],urls:sources};
+  const reloadedSettings=reloaded.load('settings');reloadedSettings.render(await reloadedSettings.load());
+  assert.equal(reloaded.options.find(o=>o.name==='subscription_url').cfgvalue(),sources.join('\n'));
+  const staleId='e'.repeat(64), known=h.state.nodes[0].id;
+  h.hooks.uci={priority_ids:[staleId,known],automatic_excluded_ids:staleId};
+  for(const key of ['priority_ids','automatic_excluded_ids']){
+    const option=h.options.find(o=>o.name===key);
+    assert.deepEqual(await option.load('main'),h.hooks.uci[key]);
+    assert.deepEqual(option.values.filter(([id])=>id===staleId),[[staleId,'Нет в текущем списке №1']]);
+    assert.ok(option.values.some(([id,label])=>id===known&&label.includes(h.state.nodes[0].name)));
+  }
   assert.ok(!text(tree).includes('subscription_url'));assert.ok(h.options.some(o=>o.name==='apply_policy'&&o.values.some(v=>v[0]==='manual')));
   console.log('PASS LuCI: batch request, independent results, token receipts, cancel, refreshed speed cap, short sample, permissions, stale metrics, uptime queue');
 })().catch(e=>{console.error(e);process.exitCode=1;});

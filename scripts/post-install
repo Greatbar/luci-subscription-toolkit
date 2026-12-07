@@ -15,4 +15,6 @@ fi
 # Enable only the finite boot hook; enabled=0 prevents fetch and restoration.
 # No startup, network fetch, native reload, package updates or world pins.
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache
+# Current LuCI dispatchers cache the menu under a hashed filename.
+rm -f /tmp/luci-indexcache.*.json
 if [ -S /var/run/ubus/ubus.sock ]; then /etc/init.d/rpcd restart; fi

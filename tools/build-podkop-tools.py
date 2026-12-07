@@ -10,7 +10,7 @@ import pathlib
 import subprocess
 import tempfile
 import os
-from security import APK_NAME, EPOCH, SecurityError, Snapshot, stage_payload
+from security import EPOCH, SecurityError, Snapshot, check_release_directory, stage_payload
 
 
 def apk_executable(path):
@@ -21,30 +21,32 @@ def apk_executable(path):
 
 def build(snapshot, apk, output):
     output = pathlib.Path(output)
-    from security import check_release_directory
-    check_release_directory(output)
+    check_release_directory(output, snapshot.release_files)
     output.mkdir(parents=True, exist_ok=True)
+    artifact = output / snapshot.apk_name
     with tempfile.TemporaryDirectory(prefix='toolkit-build-') as tmp:
         payload = pathlib.Path(tmp) / 'payload'
         stage_payload(snapshot, payload)
         args = [apk_executable(apk), 'mkpkg', '--info', 'name:luci-app-subscription-toolkit',
-                '--info', 'version:0.3.3-r1', '--info', 'arch:noarch', '--info', 'license:GPL-2.0-only',
+                '--info', f'version:{snapshot.version}', '--info', 'arch:noarch', '--info', 'license:GPL-2.0-only',
                 '--info', 'description:Priority failover and bounded history for stock Podkop',
                 '--info', 'depends:!luci-app-podkop-tools podkop sing-box luci-base rpcd ucode ucode-mod-fs ucode-mod-uci liblucihttp-ucode curl jq bind-dig coreutils-timeout coreutils-nohup',
-                '--files', str(payload), '--output', str(output / APK_NAME)]
-        for name in ('post-install', 'pre-deinstall'):
-            args += ['--script', name + ':' + str(payload / 'usr/share/podkop-tools' / name)]
+                '--files', str(payload), '--output', str(artifact)]
+        scripts = {'post-install': 'post-install', 'post-upgrade': 'post-install', 'pre-deinstall': 'pre-deinstall'}
+        for hook, script in scripts.items():
+            args += ['--script', hook + ':' + str(payload / 'usr/share/podkop-tools' / script)]
         subprocess.run(['fakeroot', '/bin/sh', '-c',
                         'set -e; chown -R 0:0 "$1"; shift; exec "$@"', 'toolkit-build', str(payload), *args],
                        check=True, env={**os.environ, 'SOURCE_DATE_EPOCH': str(EPOCH), 'LC_ALL': 'C', 'TZ': 'UTC'})
         snapshot.verify_unchanged()
-        artifact = output / APK_NAME
         metadata = subprocess.run([apk_executable(apk), 'adbdump', str(artifact)], check=True,
                                   capture_output=True, text=True).stdout
+        if f'  version: {snapshot.version}' not in metadata.splitlines():
+            raise SecurityError('APK version mismatch')
         if any(l.strip().startswith(('user:', 'group:')) and l.split(':', 1)[1].strip() != 'root'
                for l in metadata.splitlines()):
             raise SecurityError('non-root APK owner')
-        (output / 'SHA256SUMS').write_text(hashlib.sha256(artifact.read_bytes()).hexdigest() + '  ' + APK_NAME + '\n')
+        (output / 'SHA256SUMS').write_text(hashlib.sha256(artifact.read_bytes()).hexdigest() + '  ' + artifact.name + '\n')
         return artifact
 
 
@@ -63,11 +65,7 @@ def main():
         else:
             if not a.apk:
                 raise SecurityError('--apk is required')
-            output = pathlib.Path(a.output).absolute()
-            from security import check_release_directory
-            if output == root / 'dist':
-                check_release_directory(output)
-            print(build(snapshot, a.apk, output))
+            print(build(snapshot, a.apk, pathlib.Path(a.output).absolute()))
     finally:
         snapshot.close()
 

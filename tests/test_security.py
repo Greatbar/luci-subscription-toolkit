@@ -77,7 +77,7 @@ class TreeSecurityTests(unittest.TestCase):
         release.mkdir()
         (release / 'private-report').write_text('SYNTHETIC_CANARY')
         with self.assertRaises(self.security.SecurityError):
-            self.security.check_release_directory(release)
+            self.security.check_release_directory(release, {'candidate.apk'})
 
 
 class PublicationAttackTests(unittest.TestCase):

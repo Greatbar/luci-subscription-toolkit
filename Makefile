@@ -2,8 +2,9 @@
 # Copyright (C) 2026 LuCI Subscription Toolkit contributors
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-subscription-toolkit
+# Release tooling also reads these literal assignments.
 PKG_VERSION:=0.3.3
-PKG_RELEASE:=1
+PKG_RELEASE:=17
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKGARCH:=all

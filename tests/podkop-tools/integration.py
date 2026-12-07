@@ -6,7 +6,7 @@
 No router access. Fixtures use generated credentials, an ephemeral CA and a
 controlled HTTPS endpoint. No production subscription is contacted.
 """
-import argparse, concurrent.futures, copy, hashlib, http.server, json, os, pathlib, socket, ssl
+import argparse, base64, concurrent.futures, copy, hashlib, http.server, json, os, pathlib, socket, ssl
 import struct, subprocess, sys, tarfile, threading, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -51,6 +51,137 @@ def record(name,condition):
     assert condition,name
     results.append(name);print('PASS',name,flush=True)
 def public():return task('status')
+
+def sources(state, endpoint, start_exit):
+    def save_sources(payload):
+        response=subprocess.run(['docker','exec','-i',MAIN,'/usr/libexec/rpcd/podkop-tools','call','source'],
+                                input=json.dumps(payload),capture_output=True,text=True)
+        assert TOKEN not in response.stdout+response.stderr
+        return json.loads(response.stdout)
+
+    def stored():
+        return json.loads(dex('/usr/libexec/rpcd/podkop-tools','call','source_get').stdout)
+
+    def read(path):
+        return json.loads(dex('cat',path).stdout)
+
+    primary=endpoint+'/sub?token='+TOKEN
+    secondary=endpoint+'/sub-extra?token='+TOKEN
+    third=endpoint+'/sub-third?token='+TOKEN
+    before=fingerprint();old_pid=pid();selected=public()['selected_id']
+    record('legacy_url_read_without_migration',stored()=={'url':primary,'urls':[primary]})
+    task('fetch')
+    good=copy.deepcopy(state['profiles'])
+    alternate=copy.deepcopy(good)
+    old_name=next(n['name'] for n in public()['nodes'] if n['id']==selected)
+    different=next(profile for profile in alternate if profile['remarks']==old_name)
+    different['outbounds'][0]['settings']['vnext'][0]['port']=14504
+    state['extra_sources']={'/sub-third':alternate}
+    assert save_sources({'urls':[third]})['ok']
+    task('fetch')
+    replacement=read('/etc/podkop-tools/pending.json')
+    record('changing_single_source_does_not_transfer_an_active_id_by_name',
+           replacement['fallback_used'] and all(n['id']!=selected for n in replacement['nodes']) and
+           public()['selected_id']==selected and fingerprint()==before and pid()==old_pid)
+    old_pending=dict(replacement)
+    old_pending.pop('identity_version')
+    write('/etc/podkop-tools/pending.json',json.dumps(old_pending))
+    legacy_status=public()
+    rejected=task('apply-prepared',old_pending['source_hash'],check=False)
+    record('legacy_pending_snapshot_requires_refetch_without_switching',
+           legacy_status['pending_stale'] and not legacy_status['pending_confirmable'] and
+           rejected=={'ok':False,'error':'pending_expired'} and fingerprint()==before and pid()==old_pid)
+    task('fetch')
+    record('refetch_prepares_candidate_with_current_identity',
+           public()['pending_confirmable'] and public()['selected_id']==selected)
+    assert save_sources({'urls':[primary]})['ok']
+    task('fetch')
+    state['extra_sources']={'/sub-third':copy.deepcopy(good)}
+    assert save_sources({'urls':[primary,third]})['ok']
+    selected_name=next(n['name'] for n in public()['nodes'] if n['id']==selected)
+    active=next(p for p in state['profiles'] if p['remarks']==selected_name)
+    active['outbounds'][0]['settings']['vnext'][0]['port']=14504
+    state['extra_sources']['/sub-third']=copy.deepcopy(state['profiles'])
+    task('fetch')
+    snapshot=read('/etc/podkop-tools/pending.json')
+    record('known_primary_keeps_legacy_active_id_during_first_multi_fetch',
+           snapshot['selected_id']==selected and not snapshot['fallback_used'] and pid()==old_pid)
+    prefix=(ROOT/'root/usr/libexec/podkop-tools/backend.uc').read_text().split('let command = ARGV',1)[0]
+    dex('mkdir','-p','/tmp/podkop-tools/job')
+    write('/tmp/source-recovery-check.uc',prefix+"""
+let accepted=state_seed(), current=actual_selection(accepted), pending=load(BASE+'/pending.json');
+let target=filter(pending.nodes,n=>n.id==current)[0];
+apply_candidate=function(candidate,urgent,reason){
+    print(sprintf('%J',{same_id:candidate.selected_id==current,
+        order_kept:canonical(candidate.source_order)==canonical(pending.source_order),urgent,reason}));
+};
+activate_verified(accepted,current,target,'outage',pending);
+""")
+    recovery=json.loads(dex('ucode','/tmp/source-recovery-check.uc').stdout)
+    record('urgent_apply_uses_verified_source_metadata',
+           recovery=={'same_id':True,'order_kept':True,'urgent':True,'reason':'profile_update'} and
+           fingerprint()==before and pid()==old_pid)
+    dex('rm','-f','/tmp/source-recovery-check.uc','/tmp/podkop-tools/job/hash')
+    state['profiles']=copy.deepcopy(good)
+    state['extra_sources']['/sub-third']=copy.deepcopy(good)
+    task('fetch')
+    record('mirror_only_refresh_records_origin_without_apply_or_reload',
+           not public()['pending'] and fingerprint()==before and pid()==old_pid and
+           all(n['source_group']==1 for n in public()['nodes']))
+    rotated=next(p for p in state['profiles'] if p['remarks']==selected_name)
+    rotated['outbounds'][0]['settings']['vnext'][0]['port']=14504
+    state['extra_sources']['/sub-third']=copy.deepcopy(state['profiles'])
+    task('fetch')
+    snapshot=read('/etc/podkop-tools/pending.json')
+    record('rotation_after_mirror_refresh_keeps_active_identity',
+           snapshot['selected_id']==selected and not snapshot['fallback_used'] and fingerprint()==before and pid()==old_pid)
+    state['profiles']=good
+    state['extra_sources']={'/sub-extra':[copy.deepcopy(state['profiles'][0]),copy.deepcopy(state['profiles'][1])],
+                            '/sub-third':[copy.deepcopy(state['profiles'][2])]}
+    for path, number in [('/sub-extra',14504),('/sub-third',14505)]:
+        profile=state['extra_sources'][path][-1]
+        profile['remarks']=path
+        profile['outbounds'][0]['settings']['vnext'][0]['port']=number
+    start_exit((14501,14502,14503,14504,14505))
+    combined=[primary,secondary,third]
+    record('three_sources_saved_privately',save_sources({'urls':combined})['ok'] and stored()['urls']==combined and
+           dex('ls','-l','/etc/config/podkop_tools_subscription').stdout.startswith('-rw-------'))
+    task('fetch');version=public()['pending_version']
+    status=public()
+    record('mixed_formats_stage_union_with_one_duplicate',version and status['pending_count']==5 and status['skipped']==1 and
+           TOKEN not in json.dumps(status) and fingerprint()==before and pid()==old_pid)
+    record('identical_save_and_invalid_urls_preserve_pending',save_sources({'urls':combined})['ok'] and
+           not save_sources({'urls':[primary,secondary.replace('https:', 'http:', 1)]})['ok'] and
+           not save_sources({'urls':[primary,primary]})['ok'] and stored()['urls']==combined and public()['pending_version']==version)
+    state['extra_sources']['/sub-extra']=None
+    failed=task('fetch',check=False)
+    record('partial_failure_invalidates_pending_but_keeps_working_MAIN',failed['error']=='subscription_unavailable_or_invalid' and
+           not public()['pending'] and fingerprint()==before and pid()==old_pid and public()['selected_id']==selected)
+    blocked=task('apply-prepared',version,check=False)
+    record('partial_failure_blocks_prepared_apply',not blocked['ok'] and fingerprint()==before and pid()==old_pid and public()['count']==3)
+    state['extra_sources']['/sub-extra']=[copy.deepcopy(state['extra_sources']['/sub-third'][0])]
+    profile=state['extra_sources']['/sub-extra'][0]
+    profile['remarks']='/sub-extra'
+    profile['outbounds'][0]['settings']['vnext'][0]['port']=14504
+    task('fetch');task('apply')
+    record('merged_apply_preserves_active_id',public()['count']==5 and public()['selected_id']==selected and pid()!=old_pid)
+    groups=public()['nodes']
+    record('public_status_groups_by_source_without_exposing_private_keys',
+           sorted(n['source_group'] for n in groups)==[1,1,1,2,3] and
+           not any('source_key' in n for n in groups))
+    order_fingerprint=fingerprint();order_pid=pid()
+    assert save_sources({'urls':[third,secondary,primary]})['ok']
+    task('fetch')
+    reordered={n['name']:n['source_group'] for n in public()['nodes']}
+    record('source_groups_follow_confirmed_url_order',
+           reordered['/sub-third']==1 and reordered['/sub-extra']==2 and
+           reordered[selected_name]==3 and not public()['pending'] and
+           fingerprint()==order_fingerprint and pid()==order_pid)
+    before=fingerprint();old_pid=pid()
+    record('removing_additional_sources_only_changes_private_configuration',save_sources({'urls':[primary]})['ok'] and
+           stored()['urls']==[primary] and fingerprint()==before and pid()==old_pid)
+    task('fetch')
+    record('single_source_still_stages_after_removal',public()['pending_count']==3 and public()['count']==5)
 def pid():return dex('pgrep','-f',r'^/usr/bin/sing-box run -c /etc/sing-box/config.json').stdout.strip()
 def fingerprint():return dex('sha256sum','/etc/config/podkop','/etc/sing-box/config.json').stdout
 
@@ -170,9 +301,71 @@ let command = ARGV[0]''',1)
             stale=next(n['test'] for n in public()['nodes'] if n['id']==sweden)
             record('auto_latency_ignores_measurements_from_previous_endpoint',
                    auto_picked_germany() and trace==['Германия','Латвия'] and stale['latency_stale'] and 'latency_endpoint' not in stale)
+
+            task('select',selected);allow_auto_switch()
+            dex('rm','-f','/tmp/podkop-tools/health-v2.json','/tmp/fixture-slow-sweden','/tmp/fixture-latency-trace')
+            meta=read('/etc/podkop-tools/selection.json')
+            meta['transitions']=[]
+            write('/etc/podkop-tools/selection.json',json.dumps(meta))
+            seed_latency(measured)
+            dex('uci','add_list','podkop_tools.main.automatic_excluded_ids='+sweden)
+            dex('uci','commit','podkop_tools')
+            task('health')
+            trace=dex('cat','/tmp/fixture-latency-trace').stdout.splitlines()
+            record('excluded_fastest_profile_is_not_selected_or_probed',auto_picked_germany() and 'Швеция' not in trace)
+            task('select',sweden)
+            record('excluded_profile_remains_available_to_manual_selection',
+                   public()['selected_id']==sweden and public()['preferred_id']==sweden and fingerprint()==before and pid()==old_pid)
+            task('restore')
+            record('boot_preserves_an_explicitly_selected_excluded_profile',public()['selected_id']==sweden)
+            task('select',selected)
+            prefix=original.split('let command = ARGV',1)[0]
+            cold_default='/tmp/fixture-cold-default.uc'
+            write(cold_default,prefix+"\napi('/proxies/main-out','PUT',{name:'main-1-out'});\n")
+            try:
+                dex('mkdir','-p','/tmp/podkop-tools/job')
+                dex('ucode',cold_default)
+                assert public()['selected_id']==sweden
+                task('health')
+                status=public()
+                record('health_respects_excluded_native_manual_choice_in_observed_runtime',
+                       status['selected_id']==sweden and status['preferred_id']==sweden and status['selection_origin']=='external' and
+                       fingerprint()==before and pid()==old_pid)
+                task('select',selected)
+                dex('mkdir','-p','/tmp/podkop-tools/job')
+                dex('ucode',cold_default)
+                journal='/etc/podkop-tools/selection.json'
+                meta=read(journal)
+                assert meta.pop('runtime_instance')
+                write(journal,json.dumps(meta))
+                task('restore')
+                status=public()
+                record('boot_does_not_promote_the_native_excluded_default',
+                       status['selected_id']==selected and status['preferred_id']==selected and fingerprint()==before and pid()==old_pid)
+
+                dex('uci','set','podkop_tools.main.automatic_excluded_ids='+selected)
+                dex('uci','commit','podkop_tools')
+                task('select',selected)
+                dex('mkdir','-p','/tmp/podkop-tools/job')
+                dex('ucode',cold_default)
+                meta=read(journal)
+                # The same kernel boot can have a new sing-box listener and a cold selector.
+                instance=meta['runtime_instance']
+                meta['runtime_instance']=instance.split(':',1)[0]+':0'
+                write(journal,json.dumps(meta))
+                task('health')
+                task('restore')
+                status=public()
+                record('health_before_boot_job_restores_explicit_excluded_selection',
+                       status['selected_id']==selected and status['preferred_id']==selected and status['selection_origin']=='manual' and
+                       fingerprint()==before and pid()==old_pid)
+            finally:
+                dex('rm','-f',cold_default)
         finally:
             write(backend,original)
             task('best-latency-set','0')
+            dex('uci','-q','delete','podkop_tools.main.automatic_excluded_ids',check=False)
+            dex('uci','commit','podkop_tools')
             dex('rm','-f','/tmp/fixture-slow-sweden','/tmp/fixture-unknown-sweden','/tmp/fixture-latency-trace')
         selected=reset((14501,14502,14503,14504))
         marker='/etc/podkop-tools/transaction.json'
@@ -458,6 +651,20 @@ def main():
             except (BrokenPipeError,ConnectionResetError,ssl.SSLError):pass
         def do_GET(self):
             state['counts'][self.client_address[0]]=state['counts'].get(self.client_address[0],0)+1
+            path=self.path.split('?')[0]; extra_sources=state.get('extra_sources',{})
+            if path in extra_sources:
+                profiles=extra_sources[path]
+                if profiles is None:
+                    self.send_response(503);self.end_headers();return
+                if path == '/sub-extra':
+                    links=[]
+                    for profile in profiles:
+                        peer=profile['outbounds'][0]['settings']['vnext'][0]
+                        links.append(f"vless://{UUID}@{peer['address']}:{peer['port']}?type=tcp#{profile['remarks']}")
+                    body=base64.b64encode('\n'.join(links).encode())
+                else:
+                    body=json.dumps(profiles).encode()
+                self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
             if self.path.startswith('/sub'):
                 callback=state.pop('on_sub',None)
                 if callback:callback()
@@ -535,6 +742,9 @@ def main():
         uci('podkop_tools.main.bootstrap_dns',gateway);uci('podkop_tools.main.bootstrap_port',dns_port)
         task('seed');initial_pid=pid();initial_hash=fingerprint()
         record('native_stock_MAIN_seeded',public()['count']==len(pairs))
+        if '--sources' in sys.argv:
+            sources(state,endpoint,start_exit)
+            return
         if '--uptime' in sys.argv:
             def uptime(start=None, end=None):
                 args = {key: str(value) for key, value in (('start', start), ('end', end)) if value is not None}
@@ -568,10 +778,10 @@ def main():
                    uptime(before_apply, end) == report)
             record('uptime_rejects_invalid_rpc_date', uptime('invalid')['error'] == 'invalid_range')
             return
-        if '--antigravity' in sys.argv:
-            import antigravity
-            antigravity.l = sys.modules[__name__]
-            antigravity.custom(state,start_exit,endpoint)
+        if '--sections' in sys.argv:
+            import antigravity as native_sections
+            native_sections.l = sys.modules[__name__]
+            native_sections.custom(state,start_exit,endpoint)
             return
         if '--baseline' in sys.argv:
             task('select',next(n['id'] for n in public()['nodes'] if n['name']=='Латвия'))
@@ -803,7 +1013,10 @@ def main():
         state_before=dex('sha256sum','/etc/podkop-tools/state.json').stdout
         dex('apk','del','luci-app-subscription-toolkit')
         record('APK_removal_preserves_native_dataplane_and_backups',fingerprint()==package_before and pid()==package_pid and dex('sha256sum','/etc/podkop-tools/state.json').stdout==state_before and dex('sha256sum','/etc/config/podkop_tools','/etc/config/podkop_tools_subscription').stdout==private_config)
+        luci_index='/tmp/luci-indexcache.ffffffff.json'
+        write(luci_index,'{}')
         dex('apk','add','--allow-untrusted','--no-network','/tmp/tools.apk')
+        record('APK_install_clears_hashed_LuCI_index',dex('test','!','-e',luci_index,check=False).returncode==0)
         record('all_jobs_use_integer_only_BusyBox_sleep',dex('test','!','-e','/tmp/rejected-fractional-sleep',check=False).returncode==0)
         (LAB/'integration-results.json').write_text(json.dumps({'passed':results,'environment':'OpenWrt 25.12.5 x86_64 Docker userspace; stock 0.7.22 source payload and official sing-box1.14.2; host kernel; not router validation'},ensure_ascii=False,indent=2)+'\n')
     finally:

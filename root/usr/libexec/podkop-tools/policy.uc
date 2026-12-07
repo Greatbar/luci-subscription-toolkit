@@ -4,6 +4,16 @@ export function remaining(deadline, now, cap, reserve) {
     let left = deadline - now - (reserve ?? 0);
     return left > 0 ? min(left, cap) : 0;
 };
+export function ru_name(name) {
+    return !!match(name, /\[[Rr][Uu]\]/) || index(name, '🇷🇺') >= 0;
+};
+export function automatic_allowed(node, exclusions) {
+    if (!node || index(exclusions.ids ?? [], node.id) >= 0) return false;
+    return !exclusions.ru || !ru_name(node.name ?? '');
+};
+export function automatic_candidates(nodes, exclusions) {
+    return filter(nodes, node => automatic_allowed(node, exclusions));
+};
 export function priority_order(nodes, preferred, priorities) {
     let result=[], seen={};
     for(let id in [preferred, ...(priorities ?? [])]) {
@@ -12,6 +22,25 @@ export function priority_order(nodes, preferred, priorities) {
     }
     for(let node in nodes)if(!seen[node.id]){push(result,node);seen[node.id]=true;}
     return result;
+};
+export function explicit_manual_selection(journal, id) {
+    return !!id && ((id == journal.intent?.to && index(['selected', 'restored_manual'], journal.intent?.reason) >= 0) ||
+        (id == journal.selected_id && id == journal.preferred_id && index(['manual', 'external'], journal.origin) >= 0));
+};
+export function allowed_runtime_selection(nodes, actual, journal, exclusions, same_runtime, native_default) {
+    let current = filter(nodes, node => node.id == actual)[0];
+    if (!current) return null;
+    let manual_id = explicit_manual_selection(journal, journal.intent?.to) ? journal.intent.to : journal.preferred_id;
+    if (!same_runtime && actual == native_default && explicit_manual_selection(journal, manual_id)) {
+        let manual = filter(nodes, node => node.id == manual_id)[0];
+        if (manual && !automatic_allowed(manual, exclusions)) return manual_id;
+    }
+    if (automatic_allowed(current, exclusions)) return actual;
+    if (explicit_manual_selection(journal, actual)) return actual;
+    if (same_runtime && journal.selected_id && actual != journal.selected_id && actual != journal.intent?.to) return actual;
+
+    let eligible = automatic_candidates(nodes, exclusions);
+    return priority_order(eligible, journal.selected_id, [journal.preferred_id])[0]?.id ?? null;
 };
 function nonnegative_measurement(value) {
     return (type(value) == 'int' || type(value) == 'double') && value >= 0 && value - value == 0;

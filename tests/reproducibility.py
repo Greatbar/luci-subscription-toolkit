@@ -6,7 +6,7 @@ sys.dont_write_bytecode=True
 import argparse, hashlib, os, pathlib, subprocess, tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
-from security import APK_NAME, Snapshot, git_env
+from security import Snapshot, git_env
 p=argparse.ArgumentParser()
 p.add_argument('--apk',default=str(ROOT/'.build/openwrt-imagebuilder-25.12.5-x86-64.Linux-x86_64/staging_dir/host/bin/apk'))
 a=p.parse_args()
@@ -22,9 +22,9 @@ try:
     os.utime(target,(1700000000+i*86400,1700000000+i*86400))
    output=tmp/('output-'+str(i))
    subprocess.run([sys.executable,'-B',str(clone/'tools/build-podkop-tools.py'),'--apk',a.apk,'--output',str(output)],check=True)
-   results.append((output/APK_NAME).read_bytes())
+   results.append((output/snapshot.apk_name).read_bytes())
   if results[0]!=results[1]:raise SystemExit('FAIL: checkout mtimes affect APK')
-  if results[0]!=(ROOT/'dist'/APK_NAME).read_bytes():raise SystemExit('FAIL: clean clone APK differs from release APK')
+  if results[0]!=(ROOT/'dist'/snapshot.apk_name).read_bytes():raise SystemExit('FAIL: clean clone APK differs from release APK')
   snapshot.verify_unchanged()
   print('PASS two clean candidate clones: identical APK, SHA256 '+hashlib.sha256(results[0]).hexdigest())
 finally:snapshot.close()

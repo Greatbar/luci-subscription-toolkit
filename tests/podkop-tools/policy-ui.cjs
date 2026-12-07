@@ -40,8 +40,8 @@ function harness() {
   v.redraw(h.state);
   h.state.antigravity = { mode: 'selector', selected_id: h.b, reason: 'node_removed' };
   v.redraw(h.state);
-  assert.ok(text(tree).replace(/\s+/g, ' ').includes('Antigravity <script>bad</script>'));
-  assert.ok(text(tree).includes('Сервер удалён из подписки'));
+  assert.ok(!text(summary).includes('Antigravity'));
+  assert.ok(!text(tree).includes('Сервер удалён из подписки'));
   const probeHarness = harness(), probeView = probeHarness.load('dashboard');
   probeHarness.state.control = {ok: null, at: 1700000000, failures: 0};
   assert.ok(text(probeView.render(await probeView.load())).includes('Неизвестно'));
@@ -112,6 +112,14 @@ function harness() {
   assert.equal(h.options.find(o => o.name === 'health_minutes').default, '1');
   assert.equal(h.options.find(o => o.name === 'priority_ids').type, 4);
   assert.ok(h.options.find(o => o.name === 'priority_ids').values.some(([id]) => id === h.a));
+  const automaticExclusions = h.options.find(o => o.name === 'automatic_excluded_ids');
+  assert.equal(automaticExclusions?.type, 4, 'settings allow saving automatic selection exclusions');
+  assert.deepEqual(automaticExclusions.values, [[h.a, '№1 Предпочтение'], [h.b, '№2 <script>bad</script>']]);
+  assert.equal(automaticExclusions.validate('main', h.a), true);
+  assert.notEqual(automaticExclusions.validate('main', 'invalid'), true);
+  const excludeRussia = h.options.find(o => o.name === 'exclude_ru_automatic');
+  assert.equal(excludeRussia?.type, 1, 'country exclusion can be enabled explicitly');
+  assert.equal(excludeRussia?.default, '0', 'existing settings remain opt-in');
   assert.equal(h.options.find(o => o.name === 'latency_enabled').default, '0');
   assert.ok(!h.options.some(o => o.name === 'best_latency_enabled'), 'only the dashboard can change automatic server selection');
   assert.equal(h.options.find(o => o.name === 'failback_enabled').default, '1');

@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 import zlib
 import os
-from security import (APK_NAME, SOURCE_NAME, EPOCH, SecurityError, Snapshot,
+from security import (EPOCH, SecurityError, Snapshot,
                       check_release_directory, verify_payload, git, read_regular)
 from audit import audit_snapshot, gitleaks
 
@@ -95,11 +95,12 @@ def check_apk(snapshot, apk, artifact, directory, executable):
     if 'license: GPL-2.0-only' not in metadata or "'!luci-app-podkop-tools'" not in metadata:
         raise SecurityError('APK license/conflict mismatch')
     # Embedded scripts must equal the approved bytes, including the terminal newline.
-    for name in ('post-install', 'pre-deinstall'):
-        expected = snapshot.files['scripts/'+name][0].decode()
-        block = '  '+name+': |\n'+''.join('    '+line+'\n' for line in expected.splitlines())
+    scripts = {'post-install': 'post-install', 'post-upgrade': 'post-install', 'pre-deinstall': 'pre-deinstall'}
+    for hook, script in scripts.items():
+        expected = snapshot.files['scripts/'+script][0].decode()
+        block = '  '+hook+': |\n'+''.join('    '+line+'\n' for line in expected.splitlines())
         if block not in metadata:
-            raise SecurityError('APK install script mismatch: '+name)
+            raise SecurityError('APK lifecycle script mismatch: '+hook)
     directory.mkdir()
     subprocess.run([native, 'extract', '--allow-untrusted', '--no-chown', '--destination', str(directory), str(artifact)],
                    check=True, capture_output=True)
@@ -115,9 +116,10 @@ def main():
     p.add_argument('--require-head', action='store_true', help='push gate: candidate must equal HEAD tree')
     a = p.parse_args()
     output = pathlib.Path(a.output).absolute()
-    check_release_directory(output)
     snapshot = Snapshot(ROOT)
     try:
+        check_release_directory(output, snapshot.release_files)
+        apk_name, source_name = snapshot.apk_name, snapshot.source_name
         if a.require_head and git(ROOT, 'rev-parse', 'HEAD^{tree}').decode().strip() != snapshot.tree:
             raise SecurityError('candidate differs from HEAD; an authorized commit and rerun are required')
         verify_tools(snapshot, a.apk, a.gitleaks)
@@ -136,16 +138,16 @@ def main():
             release = tmp/'release'
             artifact = builder.build(snapshot, a.apk, release)
             check_apk(snapshot, a.apk, artifact, tmp/'payload', a.gitleaks)
-            source_archive(snapshot, release/SOURCE_NAME)
-            verify_archive(snapshot, release/SOURCE_NAME)
+            source_archive(snapshot, release/source_name)
+            verify_archive(snapshot, release/source_name)
             sums = ''.join(hashlib.sha256((release/name).read_bytes()).hexdigest()+'  '+name+'\n'
-                           for name in sorted((APK_NAME, SOURCE_NAME)))
+                           for name in sorted((apk_name, source_name)))
             (release/'SHA256SUMS').write_text(sums)
-            check_release_directory(release, complete=True)
+            check_release_directory(release, snapshot.release_files, complete=True)
             snapshot.verify_unchanged()
-            check_release_directory(output)
+            check_release_directory(output, snapshot.release_files)
             output.mkdir(parents=True, exist_ok=True)
-            for name in (APK_NAME, SOURCE_NAME, 'SHA256SUMS'):
+            for name in (apk_name, source_name, 'SHA256SUMS'):
                 # Atomic replacement never follows an output symlink or hardlink.
                 with tempfile.NamedTemporaryFile(dir=output, prefix='.prepublish-', delete=False) as stream:
                     temporary = pathlib.Path(stream.name)
@@ -154,15 +156,15 @@ def main():
                     os.fsync(stream.fileno())
                 temporary.chmod(0o644)
                 os.replace(temporary, output/name)
-            check_release_directory(output, complete=True)
-            verify_archive(snapshot, output/SOURCE_NAME)
+            check_release_directory(output, snapshot.release_files, complete=True)
+            verify_archive(snapshot, output/source_name)
             if (output/'SHA256SUMS').read_text() != sums:
                 raise SecurityError('release checksums mismatch')
-            for name in (APK_NAME, SOURCE_NAME):
+            for name in (apk_name, source_name):
                 if (output/name).read_bytes() != (release/name).read_bytes():
                     raise SecurityError('release bytes mismatch: '+name)
             report.update(apk_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
-                          release_files=sorted((APK_NAME, SOURCE_NAME, 'SHA256SUMS')), payload_files=len(json.loads(snapshot.files['tools/payload.json'][0])))
+                          release_files=sorted(snapshot.release_files), payload_files=len(json.loads(snapshot.files['tools/payload.json'][0])))
             receipt = ROOT/'.build/prepublish.json'
             receipt.parent.mkdir(exist_ok=True)
             receipt.write_text(json.dumps(report, indent=2)+'\n')

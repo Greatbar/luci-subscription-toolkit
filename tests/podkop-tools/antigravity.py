@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Shared AG/independent-section suite in the exclusively owned native fixture."""
+"""Independent-sections suite in the exclusively owned native fixture."""
 from sections_integration import scenarios
 
 

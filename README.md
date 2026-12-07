@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.3.3-r1 (Experimental)
+# LuCI Subscription Toolkit — v0.3.3-r5 (Experimental)
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -12,7 +12,6 @@ v0.2.0: [policy, deadlines and history](docs/V0.2.0.md). [Changelog](CHANGELOG.m
 - Deadline-bound minute monitoring, optional latency switching and guarded failback.
 - Bounded hourly HTTPS sample/switch history with 24h, 7d and 30d SVG charts.
 - Preserve independent native Podkop Proxy, VPN, Exclusion and Block sections and their DNS/routes.
-- Optional independent AG Selector with the full subscription list and a separate stable-ID choice.
 - Serialized scheduled fetch/due with bounded priority waits; clock-jump-safe minute health.
 
 - Fetch a validated subscription candidate without switching MAIN; apply separately.
@@ -32,7 +31,7 @@ v0.2.0: [policy, deadlines and history](docs/V0.2.0.md). [Changelog](CHANGELOG.m
 ## Compatibility
 
 **Experimental.** Real AX6S: OpenWrt 25.12.5 / Podkop 0.7.22 / sing-box 1.14.2.
-The first overnight auto-apply updated five profiles and retained MAIN/AG choices
+The first overnight auto-apply updated five profiles and retained the active choices
 and independent routing. Podkop 0.7.14 / sing-box 1.12.17 has been tested only in
 Docker. Emergency recovery/rollback has not been exercised on a physical router.
 Successful control probes do not certify individual applications or other builds.
@@ -64,23 +63,14 @@ supported. Provider inbounds, DNS and routing are never imported.
 
 ## Managed and independent sections
 
-Toolkit owns MAIN's subscription profiles. An optional `antigravity` section is
-managed only when explicitly bound with a nonempty `subscription_node_id`.
-An unmarked section with the same name is independent. Native Proxy, VPN,
-Exclusion and Block sections are not rejected by name or connection type.
-
-A bound legacy AG outbound migrates to a full native Selector on approved/deferred
-apply. MAIN and AG share the subscription list but retain independent choices by
-stable ID. Apply, recovery and rollback preserve the choice; removal falls back
-to retained MAIN or the first candidate, with an explicit status reason. Cold
-restore uses the last observed AG choice; background observation needs enabled
-automation or a maintenance operation.
+Toolkit manages MAIN's subscription profiles. Podkop's other sections retain
+their own configuration, including a previously linked `antigravity` section.
 
 User domains, ports and independent resolver settings are retained from current
 UCI, including edits made after apply when rolling back. Native baseline/candidate
 generation compares independent routes/DNS/local rulesets before live writes.
 Duplicate tags, changed independent profiles or changed targets of direct member
-references block mutation; references to stable MAIN/AG groups are supported.
+references block mutation; references to the stable MAIN group are supported.
 Specialized personal routing/resolvers remain normal Podkop configuration.
 
 ## Build from public sources
@@ -95,8 +85,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.3-r1.apk`,
-`luci-subscription-toolkit-0.3.3-r1-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.3.3-r5.apk`,
+`luci-subscription-toolkit-0.3.3-r5-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -113,7 +103,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.3-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.3.3-r5.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does

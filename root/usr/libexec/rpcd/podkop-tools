@@ -3,7 +3,7 @@
 set -eu
 case "$1" in
 list)
-    printf '%s\n' '{"source":{"url":""},"source_get":{},"status":{"token":""},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{},"apply":{"version":""},"apply_prepared":{"version":"","token":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{}}'
+    printf '%s\n' '{"source":{"url":"","urls":[]},"source_get":{},"status":{"token":""},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{},"apply":{"version":""},"apply_prepared":{"version":"","token":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{}}'
     ;;
 call)
     case "$2" in
@@ -43,8 +43,9 @@ call)
         source_get)
             exec ucode -e '
                 import { cursor } from "uci";
-                let url = cursor().get("podkop_tools_subscription", "main", "url");
-                print(sprintf("%J\n", { url: type(url) == "string" ? url : "" }));
+                import { subscription_urls } from "/usr/libexec/podkop-tools/model.uc";
+                let urls = subscription_urls(cursor());
+                print(sprintf("%J\n", { url: urls[0] ?? "", urls }));
             ' ;;
         schedule) /etc/init.d/podkop-tools reload >/dev/null 2>&1; printf '{"ok":true}\n'; exit ;;
         seed|fetch) set -- "$2" ;;
