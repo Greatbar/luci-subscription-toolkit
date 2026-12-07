@@ -95,11 +95,12 @@ def check_apk(snapshot, apk, artifact, directory, executable):
     if 'license: GPL-2.0-only' not in metadata or "'!luci-app-podkop-tools'" not in metadata:
         raise SecurityError('APK license/conflict mismatch')
     # Embedded scripts must equal the approved bytes, including the terminal newline.
-    for name in ('post-install', 'pre-deinstall'):
-        expected = snapshot.files['scripts/'+name][0].decode()
-        block = '  '+name+': |\n'+''.join('    '+line+'\n' for line in expected.splitlines())
+    scripts = {'post-install': 'post-install', 'post-upgrade': 'post-install', 'pre-deinstall': 'pre-deinstall'}
+    for hook, script in scripts.items():
+        expected = snapshot.files['scripts/'+script][0].decode()
+        block = '  '+hook+': |\n'+''.join('    '+line+'\n' for line in expected.splitlines())
         if block not in metadata:
-            raise SecurityError('APK install script mismatch: '+name)
+            raise SecurityError('APK lifecycle script mismatch: '+hook)
     directory.mkdir()
     subprocess.run([native, 'extract', '--allow-untrusted', '--no-chown', '--destination', str(directory), str(artifact)],
                    check=True, capture_output=True)

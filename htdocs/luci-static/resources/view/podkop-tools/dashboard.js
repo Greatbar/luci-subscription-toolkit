@@ -10,6 +10,28 @@
 const status = rpc.declare({ object: 'podkop-tools', method: 'status', params: ['token'], expect: {} });
 const bestLatencySet = rpc.declare({ object: 'podkop-tools', method: 'best_latency_set', params: ['enabled'], expect: {}, nobatch: true });
 const uptime = rpc.declare({ object: 'podkop-tools', method: 'uptime', params: ['start', 'end'], expect: {}, nobatch: true });
+const sortModes = { subscription: 'Текущий порядок', latency: 'По задержке', speed: 'По скорости' };
+
+function sourceGroup(node) {
+    return Number.isSafeInteger(node.source_group) && node.source_group > 0 ? node.source_group : null;
+}
+
+function measurementServers(nodes, scope) {
+    if (scope === 'all') return nodes;
+    if (scope === 'active') return nodes.filter(node => node.selected);
+    return nodes.filter(node => scope === 'source-' + (sourceGroup(node) ?? 'unknown'));
+}
+
+function sortScore(node, mode) {
+    const test = node.test || {};
+    if (mode === 'latency' && !test.latency_stale && !test.latency_error) return metric(test.latency) ?? Infinity;
+    if (mode === 'speed' && !test.speed_stale && !test.error) {
+        const value = metric(test.mbps);
+        return value === null ? Infinity : -value;
+    }
+    return Infinity;
+}
+
 function uptimePanel() {
     const from = E('input', { type: 'date', 'aria-label': 'Начало периода' });
     const to = E('input', { type: 'date', 'aria-label': 'Конец периода' });
@@ -88,7 +110,7 @@ const labels = { latency: 'Задержка', service: 'Telegram Web', speed: '�
 function policyLabel(value) {
     return ({manual:'Выбор пользователя', selected:'Выбор пользователя', external:'Выбор в Podkop', migrated:'Принят при обновлении',
         active_unavailable:'Нет ответа активного сервера', boot_adopted_unknown:'Принят при загрузке', outage:'Восстановление после отказа', failback:'Возврат на основной',
-        restored_eligible:'Восстановлен разрешённый сервер',
+        restored_eligible:'Восстановлен разрешённый сервер', restored_manual:'Восстановлен ручной выбор',
         profile_update:'Обновление адреса сервера', latency:'Высокая задержка', best_latency:'Автовыбор по задержке', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
         confirm:'Подтверждение отказа', fetch:'Обновление подписки', same:'Проверка нового адреса', reserves:'Проверка резервов',
         node_removed:'Сервер удалён из подписки'})[value] || '—';
@@ -100,6 +122,7 @@ const compatibilityReasons = {
     api_unavailable: 'API управления sing-box недоступен', runtime_unavailable: 'Рабочая конфигурация sing-box недоступна',
     sing_box_unavailable: 'sing-box недоступен', dependency_missing: 'Отсутствует необходимая зависимость',
     rollback_unavailable: 'Нет сохранённой копии для отката', recovery_required: 'Сначала требуется восстановить прерванную транзакцию',
+    legacy_transaction_requires_recovery: 'Завершите откат прерванной операции в предыдущей версии Toolkit',
     validation_failed: 'sing-box отклонил подготовленную конфигурацию', generation_failed: 'Не удалось подготовить конфигурацию Podkop',
     generated_nodes_mismatch: 'Генератор изменил список серверов', routing_changed: 'Подготовленная конфигурация меняет защищённые маршруты',
     state_conflict: 'Состояние Toolkit расходится с конфигурацией Podkop',
@@ -426,9 +449,9 @@ return view.extend({
                 })])
         ]);
     },
-    startTests: function(ids, kinds) {
+    startTests: function(ids, kinds, scope) {
         if (!ids.length || !kinds.length || this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, 'measurement')) return;
-        return this.runTests(ids, kinds);
+        return this.runTests(ids, kinds, scope);
     },
     stopTests: function() { this.stopping = true; this.redraw(); },
     latencyCell: function(id, test) {
@@ -461,8 +484,10 @@ return view.extend({
             ...(rows.length ? [detailFields(rows)] : [])
         ]);
     },
-    runTests: async function(ids, kinds) {
+    runTests: async function(ids, kinds, scope) {
         if (this.running || this.localBusy || !this.canWrite || capabilityBlocked(this.state, 'measurement')) return;
+        if (this.sortMode !== 'subscription')
+            this.sortSnapshot = new Map((this.state.nodes || []).map(node => [node.id, sortScore(node, this.sortMode)]));
         this.running = true; this.stopping = false;
         this.batchToken = null;
         this.latencyIds = new Set(kinds.includes('latency') ? ids : []);
@@ -473,6 +498,11 @@ return view.extend({
             const s = await this.refresh();
             if (capabilityBlocked(s, 'measurement')) throw new Error(compatibilityReason(s.compatibility.capabilities.measurement.reason));
             if (s.busy) throw new Error('Роутер выполняет другое задание');
+            if (scope) {
+                const current = measurementServers(s.nodes || [], scope);
+                if (current.length !== ids.length || current.some(node => !ids.includes(node.id)))
+                    throw new Error('Список серверов изменился. Запустите проверку снова.');
+            }
             const speed = kinds.includes('speed'), cap = speed ? count(s.speed_bytes) : 0;
             if (speed && !cap) throw new Error('Лимит трафика неизвестен. Обновите список.');
             if (this.stopping || this.container && this.container.isConnected === false) {
@@ -509,7 +539,7 @@ return view.extend({
             }
             message = 'Не удалось подтвердить завершение. Обновите список.';
         } catch (error) { message = error.message || 'Связь потеряна. Обновите список.'; }
-        finally { this.running = false; this.progress.message = message; this.redraw(undefined, true); }
+        finally { this.running = false; this.sortSnapshot = null; this.progress.message = message; this.redraw(undefined, true); }
     },
     content: function(s) {
         const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
@@ -517,16 +547,45 @@ return view.extend({
         const nodes = s.nodes || [], active = nodes.find(n => n.selected), preferred = nodes.find(n => n.id === s.preferred_id), serviceName = s.service_name || 'Telegram Web';
         const preferredNote = preferred ? {manual: 'Выбран вручную', best_latency: 'Выбран автоматически'}[s.selection_origin] : null;
         const activeNote = active && preferred && active.id !== preferred.id ? policyLabel(s.last_switch_reason) : null;
-        const testNodes = () => this.scope === 'all' ? nodes : nodes.filter(node => node.selected);
+        const groups = new Map(), nameCounts = new Map(), serverNumbers = new Map();
+        for (const [index, node] of nodes.entries()) {
+            // Use the same accepted MAIN order as the exclusion list in settings.
+            serverNumbers.set(node.id, index + 1);
+            nameCounts.set(node.name, (nameCounts.get(node.name) ?? 0) + 1);
+            const group = sourceGroup(node);
+            if (!groups.has(group)) groups.set(group, []);
+            groups.get(group).push(node);
+        }
+        const grouped = groups.size > 1;
+        const sections = [...groups].sort(([a], [b]) => (a ?? Infinity) - (b ?? Infinity));
+        const sourceLabel = group => group ? 'Подписка ' + group : 'Без указания подписки';
+        const scopeStillMatches = servers => !this.scopeMembers ||
+            (servers.length === this.scopeMembers.size && servers.every(node => this.scopeMembers.has(node.id)));
+        if (!scopeStillMatches(measurementServers(nodes, this.scope))) {
+            this.scope = 'unavailable';
+            this.scopeMembers = null;
+        }
+        const scopes = new Map([['all', { label: 'Все серверы', servers: nodes }],
+            ['active', { label: 'Только активный', servers: active ? [active] : [] }]]);
+        for (const [group, servers] of sections) {
+            const value = 'source-' + (group ?? 'unknown');
+            if (grouped || value === this.scope) scopes.set(value, { label: sourceLabel(group), servers });
+        }
+        const testNodes = () => {
+            const servers = measurementServers(this.state.nodes || [], this.scope);
+            return scopeStillMatches(servers) ? servers : [];
+        };
         const testsUnavailable = () => unavailable('measurement') || !this.selectedTests().length || !testNodes().length;
-        const launchTests = button('Запустить проверку', () => this.startTests(testNodes().map(node => node.id), this.selectedTests()), testsUnavailable());
-        const cards = nodes.map(n => {
+        const launchTests = button('Запустить проверку',
+            () => this.startTests(testNodes().map(node => node.id), this.selectedTests(), this.scope), testsUnavailable());
+        const serverCard = n => {
             const t = n.test || {}, service = t.service;
+            const name = nameCounts.get(n.name) > 1 ? `№${serverNumbers.get(n.id)} ${n.name}` : n.name;
             const individualTests = Object.keys(labels).map(kind => button(kind === 'service' ? serviceName : labels[kind],
                 () => this.startTests([n.id], [kind]), unavailable('measurement')));
             const roles = [n.selected && 'Активный', n.id === s.preferred_id && 'Предпочтительный'].filter(Boolean);
             return E('article', { 'class': 'stk-card stk-server' + (n.selected ? ' stk-server-active' : '') }, [
-                E('h4', {}, [n.name]),
+                E(grouped ? 'h5' : 'h4', {}, [name]),
                 ...(roles.length ? [E('p', { 'class': 'stk-server-role' }, roles.join(', '))] : []),
                 E('dl', { 'class': 'stk-metrics' }, [
                     field('Задержка', this.latencyCell(n.id, t)),
@@ -540,7 +599,22 @@ return view.extend({
                 ]),
                 this.serverDetails(n.id, t, serviceName, individualTests)
             ]);
-        });
+        };
+        const score = node => this.sortSnapshot?.get(node.id) ?? sortScore(node, this.sortMode);
+        const serverGrid = servers => {
+            const ordered = this.sortMode === 'subscription' ? servers : [...servers].sort((a, b) => score(a) - score(b));
+            return E('div', { 'class': 'stk-grid stk-servers' }, ordered.map(serverCard));
+        };
+        const serverSections = () => E('div', {}, sections.map(([group, servers]) => {
+            const titleId = 'stk-source-' + (group ?? 'unknown');
+            return E('section', { 'class': 'stk-source', 'aria-labelledby': titleId }, [
+                E('div', { 'class': 'stk-source-heading' }, [
+                    E('h4', { id: titleId }, sourceLabel(group)),
+                    E('span', {}, String(servers.length))
+                ]),
+                serverGrid(servers)
+            ]);
+        }));
         return E('div', { 'class': 'stk-dashboard' }, [
             E('style', {}, `
                 .stk-dashboard { --stk-border: color-mix(in srgb, currentColor 23%, transparent); }
@@ -561,15 +635,19 @@ return view.extend({
                 .stk-dashboard .stk-auto-help { border-radius: 50%; width: 2.25rem; height: 2.25rem; padding: 0; }
                 .stk-dashboard .stk-summary dd { margin: 4px 0 0; }
                 .stk-dashboard .stk-servers { margin-top: 12px; }
+                .stk-dashboard .stk-source { margin-top: 16px; }
+                .stk-dashboard .stk-source + .stk-source { border-top: 1px solid var(--stk-border); padding-top: 12px; }
+                .stk-dashboard .stk-source-heading { display: flex; align-items: baseline; gap: 8px; }
+                .stk-dashboard .stk-source-heading h4 { margin: 0; color: inherit; }
                 .stk-dashboard .stk-servers:has(.stk-server details[open]) { align-items: start; }
                 .stk-dashboard .stk-card {
                     min-width: 0; padding: 12px; border: 1px solid var(--stk-border); border-radius: 6px;
                     background: color-mix(in srgb, currentColor 3%, transparent); overflow-wrap: anywhere;
                 }
-                .stk-dashboard .stk-card h4, .stk-dashboard .stk-server-header h3 {
+                .stk-dashboard .stk-card :is(h4,h5), .stk-dashboard .stk-server-header h3 {
                     margin: 0; color: inherit; letter-spacing: normal; text-transform: none;
                 }
-                .stk-dashboard .stk-card h4 { font-size: 1rem; line-height: 1.35; }
+                .stk-dashboard .stk-card :is(h4,h5) { font-size: 1rem; line-height: 1.35; }
                 .stk-dashboard .stk-server { display: flex; flex-direction: column; }
                 .stk-dashboard .stk-server-header { justify-content: space-between; margin-bottom: 12px; }
                 .stk-dashboard .stk-server-heading { display: flex; align-items: baseline; gap: 8px; }
@@ -597,7 +675,10 @@ return view.extend({
                 .stk-dashboard .stk-detail-fields dd { text-align: right; }
                 .stk-dashboard .stk-individual-tests { margin-top: 8px; }
                 .stk-dashboard .stk-individual-tests .cbi-button { white-space: normal; }
-                .stk-dashboard .stk-test-bar { margin-top: 12px; }
+                .stk-dashboard .stk-test-panel {
+                    margin-top: 12px; padding: 12px; border: 1px solid var(--stk-border); border-radius: 6px;
+                }
+                .stk-dashboard .stk-test-panel h4 { margin: 0 0 9px; color: inherit; }
                 .stk-dashboard .stk-test-choice { padding: 5px 9px; border: 1px solid var(--stk-border); border-radius: 4px; cursor: pointer; }
                 .stk-dashboard .stk-test-choice:has(:checked) { border-color: #22866e; }
                 .stk-dashboard .stk-history { margin-top: 14px; }
@@ -616,22 +697,21 @@ return view.extend({
                 .stk-dashboard .stk-latency-medium { --stk-latency-color: #c48120; }
                 .stk-dashboard .stk-latency-high { --stk-latency-color: #da5555; }
                 .stk-dashboard .stk-progress { margin-top: 12px; }
-                .stk-dashboard .stk-progress progress { display: block; width: min(100%, 24rem); height: .65rem; margin: .4em 0; }
+                .stk-dashboard .stk-progress progress { display: block; width: min(100%, 24rem); height: .5rem; margin: .4em 0 0; }
             `),
             E('h2', {}, 'Серверы и подписка'),
             E('section', { 'class': 'stk-section' }, [
                 E('dl', { 'class': 'stk-summary stk-grid', 'aria-label': 'Сводка' }, [
                     ...(active && active.id === s.preferred_id
-                        ? [['Активный и предпочтительный сервер', active.name, preferredNote]]
+                        ? [['Активный и предпочтительный сервер', active.name,
+                            s.last_switch_reason === 'restored_manual' ? policyLabel(s.last_switch_reason) : preferredNote]]
                         : [['Активный сервер', active?.name || '—', activeNote],
                             ['Предпочтительный сервер', preferred?.name || '—', preferredNote]]),
                     ...(s.pending || !s.fetch_stage_error
                         ? [['Подписка', s.pending_stale ? 'Кандидат устарел' : s.pending ? 'Ожидает применения' : 'Нет изменений',
                             timestamp(s.last_success)]]
                         : []),
-                    ...(s.enabled === false ? [['Автоматизация', 'Выключена']] : []),
-                    ...(s.antigravity ? [['Antigravity', nodes.find(n => n.id === s.antigravity.selected_id)?.name || '—',
-                        policyLabel(s.antigravity.reason)]] : [])
+                    ...(s.enabled === false ? [['Автоматизация', 'Выключена']] : [])
                 ].map(([label, value, note]) => E('div', { 'class': 'stk-card' }, [
                     E('dt', {}, label),
                     E('dd', {}, [
@@ -664,8 +744,16 @@ return view.extend({
                         E('h3', { id: 'stk-servers-title' }, 'Серверы'), E('span', {}, String(nodes.length))
                     ]),
                     E('div', { 'class': 'stk-buttons' }, [
-                        button('Проверить задержку всех серверов', () => this.startTests(nodes.map(n => n.id), ['latency']), unavailable('measurement') || !nodes.length),
-                        ...(this.running ? [button('Остановить', () => this.stopTests(), this.stopping)] : [])
+                        E('label', {}, ['Сортировка', E('select', {
+                            id: 'stk-server-sort', 'class': 'cbi-input-select', disabled: this.running || !nodes.length ? true : null,
+                            change: event => {
+                                const focused = this.container.ownerDocument?.activeElement === event.target;
+                                this.sortMode = event.target.value;
+                                this.redraw();
+                                if (focused) this.container.querySelector('#stk-server-sort')?.focus({ preventScroll: true });
+                            }
+                        }, Object.entries(sortModes).map(([mode, label]) =>
+                            E('option', { value: mode, selected: this.sortMode === mode ? true : null }, label)))])
                     ])
                 ]),
                 ...(typeof s.policy?.best_latency_enabled === 'boolean' ? [E('div', { 'class': 'stk-buttons stk-auto-selection' }, [
@@ -674,25 +762,35 @@ return view.extend({
                     E('button', { type: 'button', 'class': 'cbi-button stk-auto-help',
                         'aria-label': 'Как работает автоматический выбор сервера', click: () => this.showBestLatencyHelp() }, '?')
                 ])] : []),
-                ...(this.progress ? [E('div', { 'class': 'stk-progress' }, [
-                    E('div', { role: 'status', 'aria-live': 'polite' }, ['Проверено ' + this.progress.done + ' из ' + this.progress.total + '. ' +
-                        (this.stopping && this.running ? 'Останавливаем проверку…' : this.progress.message)]),
-                    E('progress', { value: this.progress.done, max: this.progress.total, 'aria-label': 'Прогресс проверки серверов' })
-                ])] : []),
-                E('div', { 'class': 'stk-controls stk-test-bar', role: 'group', 'aria-label': 'Параметры проверки' }, Object.keys(labels).map(kind =>
-                    E('label', { 'class': 'stk-test-choice' }, [E('input', { type: 'checkbox', checked: this.tests[kind] ? true : null, disabled: this.running || this.localBusy ? true : null,
-                        change: event => { this.tests[kind] = event.target.checked; this.redraw(); } }), kind === 'service' ? serviceName : labels[kind]])
-                ).concat([
-                    E('label', {}, ['Область: ', E('select', { 'class': 'cbi-input-select', disabled: this.running || this.localBusy ? true : null,
-                        change: event => {
-                            this.scope = event.target.value;
-                            launchTests.disabled = testsUnavailable();
-                        } }, [
-                        E('option', { value: 'all', selected: this.scope === 'all' ? true : null }, 'Все серверы'),
-                        E('option', { value: 'active', selected: this.scope === 'active' ? true : null }, 'Только активный')])]),
-                    launchTests
-                ])),
-                cards.length ? E('div', { 'class': 'stk-grid stk-servers' }, cards) :
+                E('section', { 'class': 'stk-test-panel', 'aria-labelledby': 'stk-test-title' }, [
+                    E('h4', { id: 'stk-test-title' }, 'Замеры'),
+                    E('div', { 'class': 'stk-controls stk-test-bar', role: 'group', 'aria-label': 'Параметры проверки' }, [
+                        E('label', {}, ['Серверы для замера', E('select', {
+                            id: 'stk-test-scope', 'class': 'cbi-input-select', disabled: this.running || this.localBusy ? true : null,
+                            change: event => {
+                                this.scope = event.target.value;
+                                this.scopeMembers = this.scope.startsWith('source-')
+                                    ? new Set((scopes.get(this.scope)?.servers || []).map(node => node.id)) : null;
+                                launchTests.disabled = testsUnavailable();
+                            }
+                        }, [
+                            ...(!scopes.has(this.scope) ? [E('option', { value: this.scope, selected: true, disabled: true }, 'Выбранная подписка недоступна')] : []),
+                            ...[...scopes].map(([value, scope]) => E('option', { value, selected: this.scope === value ? true : null }, scope.label))
+                        ])]),
+                        ...Object.keys(labels).map(kind =>
+                            E('label', { 'class': 'stk-test-choice' }, [E('input', { type: 'checkbox', checked: this.tests[kind] ? true : null,
+                                disabled: this.running || this.localBusy ? true : null,
+                                change: event => { this.tests[kind] = event.target.checked; this.redraw(); } }),
+                                kind === 'service' ? serviceName : labels[kind]])),
+                        this.running ? button('Остановить', () => this.stopTests(), this.stopping) : launchTests
+                    ]),
+                    ...(this.progress ? [E('div', { 'class': 'stk-progress' }, [
+                        E('div', { role: 'status', 'aria-live': 'polite' }, ['Проверено ' + this.progress.done + ' из ' + this.progress.total + '. ' +
+                            (this.stopping && this.running ? 'Останавливаем проверку…' : this.progress.message)]),
+                        ...(this.running ? [E('progress', { value: this.progress.done, max: this.progress.total, 'aria-label': 'Прогресс проверки серверов' })] : [])
+                    ])] : [])
+                ]),
+                nodes.length ? (grouped ? serverSections() : serverGrid(nodes)) :
                     E('div', {}, [
                         E('p', {}, 'Серверов пока нет.'),
                         button('Прочитать текущий MAIN', () => this.operation('seed'), unavailable('selector'))
@@ -707,6 +805,8 @@ return view.extend({
         this.canWrite = !L.hasViewPermission || L.hasViewPermission();
         this.statusRevision = 0;
         this.tests = { latency: true, service: true, speed: false }; this.scope = 'all'; this.openDetails = {}; this.failures = {};
+        this.scopeMembers = null;
+        this.sortMode = 'subscription'; this.sortSnapshot = null;
         this.statisticsId = data.preferred_id || (data.nodes || []).find(n => n.selected)?.id || (data.nodes || [])[0]?.id || '';
         this.statisticsPeriod = '24h'; this.statisticsData = null; this.statisticsLoading = false; this.statisticsError = false;
         this.container = E('div');

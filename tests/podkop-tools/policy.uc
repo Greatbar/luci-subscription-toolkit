@@ -31,6 +31,19 @@ check(allowed_runtime_selection(countries,'renewed-ru',{intent:{to:'renewed-ru',
     'inflight_manual_excluded_selection_is_preserved');
 check(allowed_runtime_selection(slice(countries,0,2),'renewed-ru',{},guard)==null,
     'no_allowed_startup_target_is_not_adopted');
+let live_choice = {selected_id:'eu',preferred_id:'eu',origin:'manual'};
+check(allowed_runtime_selection(countries,'renewed-ru',live_choice,guard,true,'renewed-ru')=='renewed-ru',
+    'native_manual_choice_in_observed_runtime_is_kept_even_if_excluded');
+check(allowed_runtime_selection(countries,'renewed-ru',live_choice,guard,false,'renewed-ru')=='eu',
+    'same_id_on_a_new_runtime_is_cold_default_not_manual');
+let last_manual = {selected_id:'renewed-ru',preferred_id:'renewed-ru',origin:'external'};
+check(allowed_runtime_selection(countries,'eu',last_manual,guard,false,'eu')=='renewed-ru',
+    'cold_default_restores_previously_observed_manual_excluded_selection');
+check(allowed_runtime_selection(countries,'ca',last_manual,guard,false,'eu')=='ca',
+    'nondefault_live_choice_is_not_overwritten_on_restart');
+let automatic_intent = { ...live_choice, intent:{to:'renewed-ru',reason:'outage'} };
+check(allowed_runtime_selection(countries,'renewed-ru',automatic_intent,guard,true,'renewed-ru')=='eu',
+    'same_runtime_does_not_reclassify_an_automatic_intent_as_manual');
 check(join('', map(rank_by_latency(nodes, { a: { delay: 0, speed: '100' }, b: { delay: 0 },
     c: { delay: '42' }, d: { delay: -1 } }), node => node.id)) == 'ab', 'invalid_measurements_and_stable_ties');
 check(!length(rank_by_latency(nodes, {})), 'only_measured_nodes_ranked');

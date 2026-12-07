@@ -8,15 +8,33 @@
 
 const status = rpc.declare({ object: 'podkop-tools', method: 'status', expect: {} });
 const sourceGet = rpc.declare({ object: 'podkop-tools', method: 'source_get', expect: {}, nobatch: true, reject: true });
-const source = rpc.declare({ object: 'podkop-tools', method: 'source', params: ['url'], expect: {} });
+const source = rpc.declare({ object: 'podkop-tools', method: 'source', params: ['urls'], expect: {} });
 const schedule = rpc.declare({ object: 'podkop-tools', method: 'schedule', expect: {} });
+const sourceLines = value => String(value || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+function serverChoices(option, nodes, label) {
+    nodes.forEach((node, index) => option.value(node.id, label(node, index)));
+    const known = new Set(nodes.map(node => node.id)), load = option.load;
+    let missing = 0;
+    option.load = async function(section) {
+        const value = await load.call(this, section);
+        for (const id of [].concat(value ?? [])) {
+            if (typeof id !== 'string' || !id || known.has(id)) continue;
+            this.value(id, 'Нет в текущем списке №' + (++missing));
+            known.add(id);
+        }
+        return value;
+    };
+    option.validate = (section, value) => !value || /^[a-f0-9]{64}$/.test(value) ? true : 'Выберите сервер из списка';
+}
 return view.extend({
     load: async function() {
         const [state, currentSource] = await Promise.all([
             status(),
             L.hasViewPermission?.() === true ? sourceGet().catch(() => null) : null
         ]);
-        this.subscriptionUrl = typeof currentSource?.url === 'string' ? currentSource.url : '';
+        this.subscriptionUrls = Array.isArray(currentSource?.urls) ? currentSource.urls :
+            typeof currentSource?.url === 'string' && currentSource.url ? [currentSource.url] : [];
+        this.sourcesReadable = Array.isArray(currentSource?.urls) || typeof currentSource?.url === 'string';
         return state;
     },
     render: function(state) {
@@ -24,17 +42,25 @@ return view.extend({
         const m = new form.Map('podkop_tools', 'Subscription Toolkit: настройки');
         const s = m.section(form.NamedSection, 'main', 'tools'); s.anonymous = true;
         let o = s.option(form.Flag, 'enabled', 'Периодические проверки и восстановление выбора при старте'); o.rmempty = false;
-        o = s.option(form.Value, 'subscription_url', 'URL подписки');
-        o.cfgvalue = () => this.subscriptionUrl || '';
+        o = s.option(form.TextValue, 'subscription_url', 'URL подписок',
+            'Один HTTPS URL на строку, до 8 подписок. Серверы появятся в общем списке после проверки и применения изменений.');
+        o.rows = 4;
+        o.readonly = !this.sourcesReadable;
+        o.cfgvalue = () => this.subscriptionUrls.join('\n');
         o.write = async (section, value) => {
-            if (!value || value === this.subscriptionUrl) return;
-            const result = await source(value);
+            const urls = sourceLines(value);
+            if (!this.sourcesReadable || !urls.length || urls.join('\n') === this.subscriptionUrls.join('\n')) return;
+            const result = await source(urls);
             if (result.ok === false) throw new Error(result.error || 'Не удалось сохранить подписку');
-            this.subscriptionUrl = value;
+            this.subscriptionUrls = urls;
         };
         o.remove = () => {};
         o.validate = function(section, value) {
-            return !value || /^https:\/\/[^\s@/]+\//.test(value) && !/[\x00-\x20\x7f]/.test(value) ? true : 'Нужен HTTPS URL без пробелов и userinfo';
+            const urls = sourceLines(value);
+            if (urls.length > 8) return 'Можно указать до 8 подписок';
+            if (new Set(urls).size !== urls.length) return 'Каждый URL должен встречаться один раз';
+            return urls.every(url => url.length <= 4096 && /^https:\/\/[^\s@/]+\//.test(url) &&
+                !/[\x00-\x20\x7f]/.test(url)) ? true : 'Нужен HTTPS URL без пробелов и userinfo';
         };
         o = s.option(form.ListValue, 'fetch_hours', 'Интервал получения');
         [1, 2, 3, 4, 6, 8, 12, 24].forEach(h => o.value(String(h), h + ' ч'));
@@ -49,13 +75,11 @@ return view.extend({
         o = s.option(form.Flag, 'priority_recovery', 'Восстановление при отказе активного сервера',
             'Отказ подтверждается числом последовательных ошибок и временем. Затем проверяется свежий профиль предпочтительного сервера и резервы. HTTPS-проба не подтверждает работу приложений.'); o.rmempty = false;
         o = s.option(form.DynamicList, 'priority_ids', 'Порядок резервных серверов',
-            'Выберите резервные серверы по порядку предпочтения. Серверы вне списка проверяются последними. Основной выбирается на странице серверов.');
-        (state.nodes || []).forEach(n => o.value(n.id, n.name));
-        o.validate = (section, value) => !value || /^[a-f0-9]{64}$/.test(value) ? true : 'Выберите сервер из списка';
+            'Выберите резервные серверы по порядку предпочтения. Записи с пометкой «Нет в текущем списке» сейчас не участвуют в выборе. Основной выбирается на странице серверов.');
+        serverChoices(o, state.nodes || [], node => node.name);
         o = s.option(form.DynamicList, 'automatic_excluded_ids', 'Исключить из автоматического выбора',
-            'Эти серверы можно выбирать вручную в Toolkit и замерять. Автоматика пропускает их при переключении основной секции.');
-        (state.nodes || []).forEach((n, i) => o.value(n.id, `№${i + 1} ${n.name}`));
-        o.validate = (section, value) => !value || /^[a-f0-9]{64}$/.test(value) ? true : 'Выберите сервер из списка';
+            'Эти серверы доступны для ручного выбора и замеров. Номера одноимённых серверов совпадают с номерами на карточках.');
+        serverChoices(o, state.nodes || [], (node, index) => `№${index + 1} ${node.name}`);
         o = s.option(form.Flag, 'exclude_ru_automatic', 'Пропускать RU-серверы при автовыборе',
             'Действует для серверов с меткой [RU] или флагом 🇷🇺 в подписке. Ручной выбор в Toolkit остаётся доступен.');
         o.default = '0'; o.rmempty = false;

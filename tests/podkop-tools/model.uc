@@ -13,6 +13,51 @@ let incoming = [
 // Inject a deterministic opaque-ID hash solely in the pure model tests.
 function hash(v) { return v; }
 let previous = reconcile([], incoming, hash), selected = previous[1].id;
+let first = { ...incoming[0], source_key: 'first' };
+let mirror = { ...first, name: '[RU] Sweden', source_key: 'second' };
+let merged = model.merge_subscriptions([{ nodes: [{ ...first }], skipped: [] }, { nodes: [mirror], skipped: [] }]);
+assert(length(merged.nodes) == 1 && merged.nodes[0].name == '[RU] Sweden' &&
+    merged.skipped[0] == 'duplicate_connection', 'mirrored_profile_preserves_country_flag');
+let scoped = reconcile([], [first], hash);
+let rotated = { ...first, outbound: { ...first.outbound, server: incoming[1].outbound.server } };
+assert(reconcile(scoped, [rotated], hash)[0].id == scoped[0].id, 'same_provider_rotation_keeps_id');
+assert(reconcile(scoped, [{ ...rotated, source_key: 'second' }], hash)[0].id != scoped[0].id,
+    'matching_names_from_different_providers_do_not_reuse_id');
+let legacy_profile = previous[0];
+let adopted = plan([legacy_profile], [{ ...first, name: legacy_profile.name }], legacy_profile.id, hash);
+assert(adopted.sources_changed && !adopted.runtime_changed && !adopted.labels_changed,
+    'source_assignment_is_a_metadata_change');
+assert(!plan(scoped, scoped, scoped[0].id, hash).sources_changed, 'unchanged_sources');
+assert(reconcile([legacy_profile], [rotated], hash, 'first')[0].id == legacy_profile.id,
+    'known_primary_can_reconcile_a_rotated_legacy_profile');
+assert(plan([legacy_profile], [rotated], legacy_profile.id, hash, null, 'first').selected_id == legacy_profile.id,
+    'known_primary_preserves_legacy_selection_through_planning');
+assert(reconcile([legacy_profile], [rotated], hash)[0].id != legacy_profile.id &&
+    reconcile([legacy_profile], [{ ...rotated, source_key: 'second' }], hash, 'first')[0].id != legacy_profile.id,
+    'legacy_names_do_not_cross_unproven_sources');
+let unscoped_namesake = { ...legacy_profile, id: 'legacy-namesake', outbound: { ...first.outbound, server: 'legacy.example' } };
+assert(reconcile([unscoped_namesake, scoped[0]], [rotated], hash, 'first')[0].id == scoped[0].id,
+    'scoped_rotation_takes_precedence_over_legacy_namesake');
+let rotated_active = reconcile(scoped, [rotated], hash);
+let returned_alias = { name: 'Former address from another source', outbound: first.outbound, source_key: 'second' };
+let with_alias = reconcile(rotated_active, [returned_alias, rotated], hash);
+assert(with_alias[0].id != with_alias[1].id && with_alias[1].id == rotated_active[0].id,
+    'former_address_cannot_reuse_the_stable_id_of_an_active_profile');
+let alias_plan = plan(rotated_active, with_alias, rotated_active[0].id, hash);
+assert(length(alias_plan.nodes) == 2 && alias_plan.nodes[0].outbound.server == rotated.outbound.server && !alias_plan.fallback_used,
+    'prepared_candidate_keeps_the_active_profile_and_the_returned_alias');
+let removed_active = reconcile(rotated_active, [returned_alias], hash);
+assert(removed_active[0].id != rotated_active[0].id &&
+    plan(rotated_active, removed_active, rotated_active[0].id, hash, removed_active[0].id).fallback_used,
+    'former_address_does_not_masquerade_as_removed_active_profile');
+// A preferred ID can outlive a removed node in the selection journal.
+let after_removal = reconcile(rotated_active, [incoming[2]], hash);
+let returned_after_gap = reconcile(after_removal, [returned_alias, incoming[2]], hash);
+assert(returned_after_gap[0].id != rotated_active[0].id, 'other_source_cannot_claim_removed_id_after_snapshot_gap');
+let legacy_after_rotation = reconcile([legacy_profile], [rotated], hash, 'first');
+after_removal = reconcile(legacy_after_rotation, [incoming[2]], hash);
+assert(reconcile(after_removal, [returned_alias], hash)[0].id != legacy_profile.id,
+    'new_source_cannot_claim_legacy_removed_id_after_snapshot_gap');
 let result = plan(previous, [incoming[2], incoming[0], incoming[1]], selected, hash);
 assert(!result.runtime_changed && canonical(previous) == canonical(result.nodes), 'reorder_noop');
 let changed = json(sprintf('%J', incoming)); changed[1].name = 'Латвия';
@@ -31,6 +76,61 @@ rejected(() => parse_provider('[]'), 'invalid_root');
 let profile = { remarks: '🇸🇪 Швеция', outbounds: [{ protocol: 'vless', tag: 'proxy', settings: { vnext: [{ address: 'localhost', port: 443, users: [{ id: '00000000-0000-4000-8000-000000000001' }] }] }, streamSettings: { network: 'tcp', security: 'none' } }] };
 let parsed = parse_provider(sprintf('%J', [profile]));
 assert(length(parsed.nodes) == 1 && parsed.nodes[0].name == profile.remarks, 'provider_names');
+let ru_duplicate = { ...profile, remarks: '[RU] Russia' };
+let primary_json = parse_provider(sprintf('%J', [profile, ru_duplicate]));
+assert(length(primary_json.nodes) == 1 && primary_json.nodes[0].name == '[RU] ' + profile.remarks &&
+    primary_json.skipped[0] == 'duplicate_connection', 'xray_duplicate_preserves_country_flag');
+let reversed_json = parse_provider(sprintf('%J', [ru_duplicate, profile]));
+assert(length(reversed_json.nodes) == 1 && reversed_json.nodes[0].name == ru_duplicate.remarks &&
+    reversed_json.skipped[0] == 'duplicate_connection', 'xray_duplicate_keeps_first_flagged_name');
+
+let raw_link = proxy_uri({name:'URI profile',outbound:{type:'vless',server:incoming[0].outbound.server,server_port:443,
+    uuid:parsed.nodes[0].outbound.uuid,tls:{enabled:true,utls:{enabled:true,fingerprint:'chrome'}},
+    transport:{type:'ws',path:'/socket'}}});
+let other_link = replace(raw_link, '#', '&fm=masked#');
+let uri_result = parse_provider(b64enc(raw_link + '\r\n' + other_link + '\n'));
+assert(length(uri_result.nodes) == 1 && uri_result.nodes[0].name == 'URI profile' &&
+       uri_result.nodes[0].outbound.transport.path == '/socket' &&
+       uri_result.skipped[0] == 'unsupported_transport_options', 'base64_vless_preserves_ws_skips_finalmask');
+assert(proxy_uri(parse_provider(raw_link).nodes[0]) == raw_link, 'plain_vless_round_trip');
+rejected(() => parse_provider(raw_link + '%00'), 'empty_compatible_set');
+rejected(() => parse_provider(replace(raw_link, '#', '&sni=a%3Db#')), 'empty_compatible_set');
+
+let link_prefix = 'vless://' + parsed.nodes[0].outbound.uuid + '@';
+let reality_key = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+let mixed_links = parse_provider(join('\n', [raw_link,
+    link_prefix + 'a.example:443?type=grpc&security=tls#Default gRPC',
+    link_prefix + 'b.example:443?type=grpc&security=tls&serviceName=rpc#Named gRPC',
+    link_prefix + 'c.example:443?security=tls&alpn=h2%2Chttp%2F1.1&fp=360#TLS',
+    link_prefix + 'd.example:443?security=reality&fp=chrome&pbk=' + reality_key + '#REALITY',
+    link_prefix + '[2001:db8::1]:443?security=tls',
+    link_prefix + 'e.example:443?security=tls&alpn=h2%22name',
+    link_prefix + 'e.example:443?security=tls&alpn=h2%5Cname',
+    link_prefix + 'e.example:443?security=tls&fp=unsafe',
+    link_prefix + 'e.example:443?security=tls&fp=HelloChrome_106_Shuffle',
+    link_prefix + 'e.example:443?security=reality&pbk=' + reality_key
+]));
+assert(length(mixed_links.nodes) == 5 &&
+    canonical(mixed_links.skipped) == canonical(['unrepresentable_stock_uri', 'unrepresentable_stock_uri',
+        'unrepresentable_stock_uri', 'unsupported_tls_fingerprint', 'unsupported_tls_fingerprint', 'unsupported_tls_fingerprint']),
+    'incompatible_links_leave_healthy_profiles_and_keep_skip_reasons');
+assert(canonical(mixed_links.nodes[1].outbound.transport) == canonical({ type: 'grpc' }) &&
+    index(proxy_uri(mixed_links.nodes[1]), 'serviceName=') >= 0 &&
+    mixed_links.nodes[2].outbound.transport.service_name == 'rpc', 'grpc_matches_native_default_and_preserves_named_service');
+assert(canonical(mixed_links.nodes[3].outbound.tls.alpn) == canonical(['h2', 'http/1.1']) &&
+    mixed_links.nodes[3].outbound.tls.utls.fingerprint == '360' &&
+    mixed_links.nodes[4].outbound.tls.utls.fingerprint == 'chrome', 'supported_tls_options_preserved');
+
+let incompatible_xray = json(sprintf('%J', profile));
+incompatible_xray.outbounds[0].streamSettings = { security: 'tls', tlsSettings: { fingerprint: 'unsafe' } };
+let xray_peers = parse_provider(sprintf('%J', [profile, incompatible_xray]));
+assert(length(xray_peers.nodes) == 1 && xray_peers.skipped[0] == 'unsupported_tls_fingerprint',
+    'incompatible_xray_fingerprint_keeps_other_profiles');
+incompatible_xray.outbounds[0].streamSettings.tlsSettings = { alpn: ['h2', 'name\\quoted'] };
+xray_peers = parse_provider(sprintf('%J', [profile, incompatible_xray]));
+assert(length(xray_peers.nodes) == 1 && xray_peers.skipped[0] == 'unrepresentable_stock_uri',
+    'unrepresentable_alpn_is_skipped_in_xray_json');
+
 let uri = proxy_uri(parsed.nodes[0]);
 assert(decode(split(uri, '#')[1]) == profile.remarks, 'utf8_fragment_roundtrip');
 profile.outbounds[0].streamSettings = { network: 'grpc', security: 'tls',

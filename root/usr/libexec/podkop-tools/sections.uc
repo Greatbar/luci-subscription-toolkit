@@ -38,14 +38,10 @@ function member_references(value, members, found, parent_key) {
     } else if (type(value) == 'string' && index(members, value) >= 0 &&
         index(['outbound', 'outbounds', 'detour', 'download_detour', 'default'], parent_key) >= 0) found[value] = true;
 }
-export function independent_snapshot(config, owned_ag, read_ruleset) {
+export function independent_snapshot(config, read_ruleset) {
     validate_tags(config);
-    let members = [...group_members(config, 'main-out')], managed = ['main-out'];
-    if (owned_ag) {
-        push(managed, 'antigravity-out');
-        members = [...members, ...group_members(config, 'antigravity-out')];
-    }
-    managed = [...managed, ...members];
+    let members = group_members(config, 'main-out');
+    let managed = ['main-out', ...members];
     let view = json(sprintf('%J', config));
     view.outbounds = filter(view.outbounds ?? [], o => index(managed, o.tag) < 0);
     // Local rulesets move into staging, but their contents must not change.

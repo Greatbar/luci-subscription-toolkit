@@ -40,8 +40,8 @@ function harness() {
   v.redraw(h.state);
   h.state.antigravity = { mode: 'selector', selected_id: h.b, reason: 'node_removed' };
   v.redraw(h.state);
-  assert.ok(text(tree).replace(/\s+/g, ' ').includes('Antigravity <script>bad</script>'));
-  assert.ok(text(tree).includes('Сервер удалён из подписки'));
+  assert.ok(!text(summary).includes('Antigravity'));
+  assert.ok(!text(tree).includes('Сервер удалён из подписки'));
   const probeHarness = harness(), probeView = probeHarness.load('dashboard');
   probeHarness.state.control = {ok: null, at: 1700000000, failures: 0};
   assert.ok(text(probeView.render(await probeView.load())).includes('Неизвестно'));

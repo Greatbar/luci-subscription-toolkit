@@ -444,6 +444,18 @@
     "reason": "deliberately synthetic fixture UUID"
   },
   {
+    "file": "tests/podkop-tools/model.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "880cec906ad62573d1b756b53ac25a0c21fbb8b073c0abf6a9ac1cbe182aafa3",
+    "reason": "reserved .example hostname for the legacy identity test"
+  },
+  {
+    "file": "tests/podkop-tools/model.uc",
+    "kind": "ipv6",
+    "value_sha256": "5afd19e856d1c18d17d600dfd2b5f534992333985e126c2a951047102c1ed536",
+    "reason": "documentation IPv6 range used in a synthetic Podkop compatibility test"
+  },
+  {
     "file": "tests/podkop-tools/ownership.py",
     "kind": "ipv4",
     "value_sha256": "12ca17b49af2289436f303e0166030a21e525d266e209267433801a8fd4071a0",

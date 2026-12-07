@@ -32,8 +32,9 @@ def build(snapshot, apk, output):
                 '--info', 'description:Priority failover and bounded history for stock Podkop',
                 '--info', 'depends:!luci-app-podkop-tools podkop sing-box luci-base rpcd ucode ucode-mod-fs ucode-mod-uci liblucihttp-ucode curl jq bind-dig coreutils-timeout coreutils-nohup',
                 '--files', str(payload), '--output', str(artifact)]
-        for name in ('post-install', 'pre-deinstall'):
-            args += ['--script', name + ':' + str(payload / 'usr/share/podkop-tools' / name)]
+        scripts = {'post-install': 'post-install', 'post-upgrade': 'post-install', 'pre-deinstall': 'pre-deinstall'}
+        for hook, script in scripts.items():
+            args += ['--script', hook + ':' + str(payload / 'usr/share/podkop-tools' / script)]
         subprocess.run(['fakeroot', '/bin/sh', '-c',
                         'set -e; chown -R 0:0 "$1"; shift; exec "$@"', 'toolkit-build', str(payload), *args],
                        check=True, env={**os.environ, 'SOURCE_DATE_EPOCH': str(EPOCH), 'LC_ALL': 'C', 'TZ': 'UTC'})
