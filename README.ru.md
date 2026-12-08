@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.4.0-r1 (Experimental)
+# LuCI Subscription Toolkit — v0.4.0-r2 (Experimental)
 
 Независимое расширение LuCI для управления подпиской и измерений через VLESS.
 Проверяет возможности установленного Podkop и sing-box; неизвестная версия сама
@@ -95,8 +95,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-В `dist/` создаются `luci-app-subscription-toolkit-0.4.0-r1.apk`,
-`luci-subscription-toolkit-0.4.0-r1-source.tar.gz` и `SHA256SUMS`.
+В `dist/` создаются `luci-app-subscription-toolkit-0.4.0-r2.apk`,
+`luci-subscription-toolkit-0.4.0-r2-source.tar.gz` и `SHA256SUMS`.
 Сборщик нормализует timestamp/права и проверяет root-владельцев. APK не подписан.
 Сборка через OpenWrt SDK также доступна: скопируйте этот каталог в
 `package/luci-app-subscription-toolkit` и выполните
@@ -113,7 +113,7 @@ python3 tests/reproducibility.py
 Передайте **собранный вами и проверенный** APK на роутер, затем на роутере:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.4.0-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.4.0-r2.apk
 ```
 
 `--allow-untrusted` нужен для этого неподписанного локального APK. Установка не
@@ -174,8 +174,10 @@ HTTPS-проб и минимум двух минут с первой ошибк�
 сервер и одного кандидата. Пара замеров расходует до 8 МиБ каждые 30 минут. При
 провале контрольной HTTPS-проверки кандидата лимит скачивания сохраняется.
 Причина пропуска или ошибки замера видна под автовыбором. Переключение может
-поменять внешний IP и страну. Аварийное восстановление и ночное обновление
-подписки регулируются отдельно.
+поменять внешний IP и страну. Настройка «Окно планового автовыбора» допускает
+одну попытку планового переключения за календарные сутки в выбранный час по
+времени роутера. По умолчанию действует режим «В любое время». Аварийное
+восстановление и ночное обновление подписки регулируются отдельно.
 
 В оболочке роутера под root передайте в `task apply-verified` точную версию
 `pending_version` из `task status`. Команда заново скачивает согласованную

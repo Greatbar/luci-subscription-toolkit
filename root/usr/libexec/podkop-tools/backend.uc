@@ -2,7 +2,7 @@
 import * as fs from 'fs';
 import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
-import { ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import { ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, auto_selection_window, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
 import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
@@ -653,6 +653,10 @@ function selector_runtime() {
     // The listener socket is replaced on a sing-box restart, even in the same kernel boot.
     return length(listeners) ? trim(fs.readfile('/proc/sys/kernel/random/boot_id')) + ':' + join(',', sort(listeners)) : null;
 }
+function timed_selection(meta, settings, now) {
+    if (!settings) return { allowed: false, day: null };
+    return auto_selection_window(cfg('auto_select_hour', 'anytime', settings), localtime(now), meta.auto_select_day);
+}
 function select_node(state, id, reason, previous_id, settings) {
     require_operation('switch');
     let position = index(map(state.nodes, n => n.id), id);
@@ -668,7 +672,14 @@ function select_node(state, id, reason, previous_id, settings) {
         meta.preferred_id = id;
         meta.origin = reason;
     }
-    meta.intent = { from, to: id, reason, profile: hash(canonical(state.nodes[position].outbound)), at: time() }; save(BASE + '/selection.json', meta);
+    meta.intent = { from, to: id, reason, profile: hash(canonical(state.nodes[position].outbound)), at: time() };
+    if (reason == 'best_latency' || reason == 'latency') {
+        let schedule = timed_selection(meta, committed_settings(), time());
+        if (!schedule.allowed) return false;
+        // Reserve the night before the API write so an interrupted switch cannot repeat.
+        if (schedule.day != null) meta.auto_select_day = schedule.day;
+    }
+    save(BASE + '/selection.json', meta);
     api('/proxies/main-out', 'PUT', { name: sprintf('main-%d-out', position + 1) });
     if (api('/proxies/main-out').now != sprintf('main-%d-out', position + 1)) die('selection_failed');
     let switched_at = time();
@@ -684,6 +695,7 @@ function select_node(state, id, reason, previous_id, settings) {
     if ((previous_id ?? from) != id || reason == 'profile_update' || reason == 'rolled_back')
         record_uptime(state.nodes[position], switched_at, null);
     status_update({ state: reason, selected_id: id, control: null });
+    return true;
 }
 function selection_state(state, boot, settings) {
     let instance = selector_runtime(), actual = actual_selection(state), old = load(BASE + '/selection.json', {});
@@ -1102,7 +1114,7 @@ function activate_verified(state,selected,chosen,reason,pending,settings) {
     execution_deadline=null;
     let applied=filter(state.nodes,n=>n.id==chosen.id && canonical(n.outbound)==canonical(chosen.outbound))[0];
     if (applied) {
-        select_node(state, chosen.id, reason, selected, settings);
+        if (!select_node(state, chosen.id, reason, selected, settings)) return;
         record_uptime(chosen, time(), true);
     }
     else {
@@ -1381,6 +1393,7 @@ function check_active(speed_settings_contents) {
     if(current?.confirmed && recovery_enabled){recover_active(state,selected,settings);return;}
     if(!current?.ok || !nonemergency_allowed(meta,now,config))return;
     if (config.best_latency) {
+        if (!timed_selection(meta, committed_settings(), time()).allowed) return;
         if (settings != null) compare_auto_speed(state, active, eligible, config, speed_settings_contents);
         else compare_best_latency(state, active, health_state, now, config, eligible);
         return;
@@ -1390,7 +1403,7 @@ function check_active(speed_settings_contents) {
     if(selected!=meta.preferred_id && length(filter(eligible,n=>n.id==meta.preferred_id)) && cfg('failback_enabled','1')=='1' && preferred?.ok &&
         preferred.successes>=number('failback_successes',3,1,100) && now-preferred.success_since>=number('failback_seconds',600,1,86400) && now-preferred.at<=360) {
         target=pending_fresh(pending) && pending_preferred && hash(canonical(pending_preferred.outbound))==preferred.key?pending_preferred:filter(state.nodes,n=>n.id==meta.preferred_id)[0];reason='failback';
-    } else if(cfg('latency_enabled','0')=='1' && current.high) {
+    } else if(cfg('latency_enabled','0')=='1' && current.high && timed_selection(meta, committed_settings(), time()).allowed) {
         target=filter(priority_order(eligible,meta.preferred_id,priorities()),n=>n.id!=selected && health_state.records[n.id]?.ok)[0];reason='latency';
     }
     // Comparison and strict verification are a separate bounded exceptional phase.
@@ -1646,6 +1659,8 @@ function public_status() {
     let compare_speed = best_latency && auto_speed, policy_settings = compare_speed ? settings : ctx;
     status.policy = { latency_enabled: cfg('latency_enabled', '0', policy_settings) == '1', best_latency_enabled: best_latency,
         auto_speed_enabled: auto_speed,
+        auto_select_hour: cfg('auto_select_hour', 'anytime', settings),
+        auto_select_window_open: timed_selection(selection, settings, time()).allowed,
         cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds', 600, 0, 86400, policy_settings) };
     try { status.speed_bytes = number('speed_bytes', 4194304, 262144, 16777216); }
     catch (e) {

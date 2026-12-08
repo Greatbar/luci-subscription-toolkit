@@ -149,6 +149,9 @@ function harness() {
   const automaticSpeed = h.options.find(o => o.name === 'auto_speed_enabled');
   assert.equal(automaticSpeed?.type, 1, 'settings expose speed-aware automatic selection');
   assert.equal(automaticSpeed?.default, '0', 'scheduled speed tests require opt-in');
+  const automaticHour = h.options.find(o => o.name === 'auto_select_hour');
+  assert.equal(automaticHour?.default, 'anytime', 'existing installations keep the unrestricted policy');
+  assert.ok(automaticHour.values.some(([value, label]) => value === '4' && label === '04:00–04:59'));
   const speedEndpoint = h.options.find(o => o.name === 'speed_url');
   assert.equal(speedEndpoint.validate('main', ''), true, 'an empty URL uses the default endpoint');
   assert.equal(speedEndpoint.validate('main', 'https://fixture.local/download?bytes={bytes}'), true);

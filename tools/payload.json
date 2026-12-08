@@ -7,9 +7,9 @@
   },
   {
     "source": "htdocs/luci-static/resources/view/podkop-tools/settings.js",
-    "target": "www/luci-static/resources/view/podkop-tools/settings-v4.js",
+    "target": "www/luci-static/resources/view/podkop-tools/settings-v5.js",
     "mode": 420,
-    "sha256": "e6956b83addc84ab9bf5a660cc68ccfb517fa3ada2fa97bc3e45e91286f82b3f"
+    "sha256": "2f4ee000ace595ca87e69790bf01fcaa1f70f019306e896a42f58da3f6278ee9"
   },
   {
     "source": "root/etc/config/podkop_tools",
@@ -39,7 +39,7 @@
     "source": "root/usr/libexec/podkop-tools/backend.uc",
     "target": "usr/libexec/podkop-tools/backend.uc",
     "mode": 420,
-    "sha256": "0eea0bd60ac4f8c425bc5e1787bafec4c4078a63f1061720d2301f6074c2d2c4"
+    "sha256": "2ced1364350d521a64111cf2373a18282379d4d73334a150509be58e91cbf7c8"
   },
   {
     "source": "root/usr/libexec/podkop-tools/boot",
@@ -75,7 +75,7 @@
     "source": "root/usr/share/luci/menu.d/luci-app-subscription-toolkit.json",
     "target": "usr/share/luci/menu.d/luci-app-subscription-toolkit.json",
     "mode": 420,
-    "sha256": "90c6a0be18615333d4a36a4eabfde4e4e09d24d9b574212f32489088f99e93e5"
+    "sha256": "7a4a73f750d04e7933ab7a34bf31d3bcd186e6e5ea5f5bc28a5f08986fed64b4"
   },
   {
     "source": "root/usr/share/podkop-tools/compat.sha256",
@@ -123,7 +123,7 @@
     "source": "root/usr/libexec/podkop-tools/policy.uc",
     "target": "usr/libexec/podkop-tools/policy.uc",
     "mode": 420,
-    "sha256": "fb8bc30961b7c6d2f1c2b94fbb54e898b0e2aec3fa9f77af28fc7ef5660ec5bf"
+    "sha256": "e767755d6bc883560eb45145ed3e537b7fcebec07f171388c71598d5855e1990"
   },
   {
     "source": "root/usr/libexec/podkop-tools/statistics.uc",

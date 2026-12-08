@@ -87,6 +87,14 @@ return view.extend({
         o = s.option(form.Flag, 'auto_speed_enabled', 'Учитывать скорость при автовыборе',
             'Требует включить автовыбор на странице серверов. Toolkit сравнивает расчётное время загрузки 1 МиБ у активного сервера и одного кандидата. На замеры уходит до 8 МиБ раз в 30 минут.');
         o.default = '0'; o.rmempty = false;
+        o = s.option(form.ListValue, 'auto_select_hour', 'Окно планового автовыбора',
+            'В выбранный час допускается одно плановое переключение за календарные сутки. Час указан по времени роутера. Аварийное восстановление работает круглосуточно.');
+        o.value('anytime', 'В любое время');
+        for (let hour = 0; hour < 24; hour++) {
+            const label = String(hour).padStart(2, '0');
+            o.value(String(hour), label + ':00–' + label + ':59');
+        }
+        o.default = 'anytime'; o.rmempty = false;
         const numeric = (key, label, value, range, description) => {
             const field = s.option(form.Value, key, label, description);
             field.datatype = range; field.default = value; field.rmempty = false;

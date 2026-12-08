@@ -11,6 +11,6 @@
   },
   "admin/services/podkop_tools/settings": {
     "title": "Настройки", "order": 2,
-    "action": { "type": "view", "path": "podkop-tools/settings-v4" }
+    "action": { "type": "view", "path": "podkop-tools/settings-v5" }
   }
 }

@@ -66,6 +66,16 @@ check(reserve_slot(nodes,'c','a',{cursor:0,preferred_at:0},600).id=='a','preferr
 check(reserve_slot(nodes,'c','a',{cursor:0,preferred_at:600},660).id=='b','other_reserves_progress');
 check(!nonemergency_allowed({last_switch:500,transitions:[]},600,{}),'cooldown');
 check(!nonemergency_allowed({last_switch:0,transitions:[100,200,300]},1000,{}),'nonemergency_rate');
+let night = {year:2026, mon:12, mday:8, hour:4};
+check(type(policy.auto_selection_window) == 'function' &&
+    policy.auto_selection_window('4', night, null).allowed, 'daily_auto_selection_allowed_in_configured_hour');
+check(!policy.auto_selection_window('4', {...night, hour:16}, null).allowed &&
+    !policy.auto_selection_window('invalid', night, null).allowed, 'daily_auto_selection_rejects_daytime_and_bad_settings');
+check(!policy.auto_selection_window('4', night, '2026-12-08').allowed &&
+    policy.auto_selection_window('4', {...night, mday:9}, '2026-12-08').allowed, 'daily_auto_selection_allows_only_one_per_local_date');
+check(policy.auto_selection_window('anytime', {...night, hour:16}, null).allowed, 'existing_unrestricted_mode_is_preserved');
+check(policy.auto_selection_window('0', {...night, hour:0}, null).allowed &&
+    !policy.auto_selection_window('0', night, null).allowed, 'midnight_is_a_valid_configured_hour');
 check(latency_better(1500,800,{}) && !latency_better(1500,1400,{}),'fresh_comparison_margin');
 check(latency_improves(1500,1100,{}) && !latency_better(1500,1100,{}), 'improvement_without_absolute_ceiling');
 check(!latency_improves(200,160,{}) && !latency_improves(1000,850,{}) && !latency_improves(null,5,{}), 'both_margins_required');
@@ -102,4 +112,11 @@ check(s.selected_id == 'b' && s.preferred_id == 'b' && s.origin == 'best_latency
 s = selection_event(auto_intent, 'a', 360, true);
 check(s.selected_id == 'a' && s.preferred_id == 'a' && s.origin == 'manual' && !s.intent,
     'unapplied_auto_pick_keeps_preference');
+let scheduled_intent = { ...auto_intent, auto_select_day: '2026-12-08' };
+s = selection_event(scheduled_intent, 'b', 360, true);
+check(s.auto_select_day == '2026-12-08' &&
+    selection_event(s, 'd', 420).auto_select_day == '2026-12-08',
+    'confirmed_nightly_switch_survives_reconciliation_and_external_selection');
+check(selection_event(scheduled_intent, 'a', 360, true).auto_select_day == '2026-12-08',
+    'nightly_switch_reservation_survives_uncertain_api_result');
 print(sprintf('%J\n',{passed:n}));

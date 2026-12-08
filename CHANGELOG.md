@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0-r2 — 2026-12-08 (Experimental)
+
+- Add an optional router-local hour for planned automatic server selection.
+  Limit planned switching to one attempt per local calendar day in that hour.
+- Preserve the daily limit when the response to a switch is interrupted.
+  Emergency recovery and scheduled subscription updates keep their existing
+  policies.
+
 ## 0.4.0-r1 — 2026-12-08 (Experimental)
 
 - Add optional speed-aware automatic selection. Compare fresh HTTPS latency and

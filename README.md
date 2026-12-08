@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.4.0-r1 (Experimental)
+# LuCI Subscription Toolkit — v0.4.0-r2 (Experimental)
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -85,8 +85,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.4.0-r1.apk`,
-`luci-subscription-toolkit-0.4.0-r1-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.4.0-r2.apk`,
+`luci-subscription-toolkit-0.4.0-r2-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -103,7 +103,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.4.0-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.4.0-r2.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does
@@ -171,7 +171,9 @@ Automatic checks use applied settings. The dashboard shows why a speed
 comparison could not run. Both measurements must succeed and the candidate
 must meet the configured improvement thresholds. Switching can change the
 public IP address and country.
-Emergency recovery and deferred subscription updates are configured separately.
+Select an hour under **Окно планового автовыбора** to allow one planned
+switch attempt per router-local calendar day. The default is **В любое время**.
+Emergency recovery and deferred subscription updates have separate policies.
 
 From a root shell, pass the exact `pending_version` from `task status` as the
 argument to `task apply-verified`. The command fetches and checks the approved

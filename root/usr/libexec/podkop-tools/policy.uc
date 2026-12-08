@@ -87,6 +87,12 @@ export function nonemergency_allowed(state,now,config) {
     if(now-(state.last_switch ?? 0)<(config.cooldown_seconds ?? 600))return false;
     return length(filter(state.transitions ?? [],t=>t<=now && now-t<1800))<3;
 };
+export function auto_selection_window(hour, local, last_day) {
+    if (!hour || hour == 'anytime') return { allowed: true, day: null };
+    if (!match(hour, /^([0-9]|1[0-9]|2[0-3])$/)) return { allowed: false, day: null };
+    let day = sprintf('%04d-%02d-%02d', local.year, local.mon, local.mday);
+    return { allowed: local.hour == int(hour) && (last_day == null || last_day < day), day };
+};
 export function latency_improves(active, candidate, config) {
     return active != null && candidate != null &&
         active - candidate >= max(config.improvement_ms ?? 50, active * (config.improvement_percent ?? 20) / 100);
