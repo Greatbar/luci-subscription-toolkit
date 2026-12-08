@@ -12,7 +12,7 @@ const fs = require('node:fs');
  let serversModuleLoaded=false;
  page.on('pageerror',e=>errors.push(e.message));
  page.on('response',response=>{
-   if(new URL(response.url()).pathname.endsWith('/view/podkop-tools/servers-v10.js')&&response.ok())serversModuleLoaded=true;
+   if(new URL(response.url()).pathname.endsWith('/view/podkop-tools/servers-v11.js')&&response.ok())serversModuleLoaded=true;
  });
  page.on('request',r=>{
    if(!r.url().includes('/ubus'))return;

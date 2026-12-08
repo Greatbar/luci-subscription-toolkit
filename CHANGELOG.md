@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0-r1 — 2026-12-08 (Experimental)
+
+- Add optional speed-aware automatic selection. Compare fresh HTTPS latency and
+  throughput by estimating the time to transfer 1 MiB.
+- Limit the speed comparison to the active server and one eligible candidate,
+  with up to 4 MiB per server and one pair per 30 minutes. Use applied settings
+  and show why an automatic speed comparison was skipped or failed.
+- Support multiple subscriptions, group servers by source and sort their cards
+  by latency or speed. Batch tests can target a subscription.
+- Keep excluded servers available for manual selection and measurements, and
+  support compatible VLESS WebSocket profiles.
+
 ## 0.3.3-r1 — 2026-11-29 (Experimental)
 
 - Keep the server and period selectors open during background refresh. Align
