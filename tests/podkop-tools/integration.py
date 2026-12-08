@@ -185,6 +185,167 @@ activate_verified(accepted,current,target,'outage',pending);
 def pid():return dex('pgrep','-f',r'^/usr/bin/sing-box run -c /etc/sing-box/config.json').stdout.strip()
 def fingerprint():return dex('sha256sum','/etc/config/podkop','/etc/sing-box/config.json').stdout
 
+def performance_scenarios(endpoint):
+    backend = '/usr/libexec/podkop-tools/backend.uc'
+    budget = '/tmp/podkop-tools/auto-speed.json'
+    trace = '/tmp/fixture-performance-trace'
+    fail = '/tmp/fixture-performance-failure'
+    control_fail = '/tmp/fixture-performance-control-failure'
+    draft_requested = '/tmp/fixture-performance-draft-requested'
+    close_result = '/tmp/fixture-performance-close'
+    settings_change = '/tmp/fixture-performance-settings-change'
+    original = dex('cat', backend).stdout
+    # Keep real VLESS transport, the HTTPS response checks, speed sampling and
+    # selector writes. Remove timing noise from the local network fixture.
+    compared = original.replace('let command = ARGV[0]', r'''
+// The container sees the host's load average, including unrelated test jobs.
+if (type(speed_probe_ready) == 'function') speed_probe_ready = function() { return true; };
+let actual_strict_measure = strict_measure;
+strict_measure = function(node, seconds, endpoint) {
+    let result = actual_strict_measure(node, seconds, endpoint);
+    if (result?.ok) result.delay = node.name == 'Латвия' ? 200 : 300;
+    return result;
+};
+let actual_get_through = get_through;
+get_through = function(outbound, url, file, seconds, cap) {
+    let response = actual_get_through(outbound, url, file, seconds, cap);
+    if (outbound.server_port == 14501 && index(url, '/health') >= 0 &&
+        fs.stat('/tmp/fixture-performance-control-failure')) response.metrics.http_code = 503;
+    if (index(url, '/performance?') < 0) return response;
+    if (index(url, 'draft=1') >= 0) fs.writefile('/tmp/fixture-performance-draft-requested', '1');
+    fs.writefile('/tmp/fixture-performance-trace', (fs.readfile('/tmp/fixture-performance-trace') ?? '') +
+        sprintf('%d %d\n', outbound.server_port, cap));
+    if (outbound.server_port == 14501 && fs.stat('/tmp/fixture-performance-failure'))
+        response.metrics.http_code = 503;
+    if (response.code == 0 && +response.metrics.http_code == 200) {
+        let rate = outbound.server_port == 14502 ? 10 : fs.stat('/tmp/fixture-performance-close') ? 11.5 : 150;
+        response.metrics.time_total = +response.metrics.time_starttransfer +
+            +response.metrics.size_download * 8.0 / (rate * 1000000.0);
+        if (outbound.server_port == 14501 && fs.stat('/tmp/fixture-performance-settings-change')) {
+            // Same timing as an operator saving settings while the download runs.
+            must(['uci', 'set', 'podkop_tools.main.improvement_percent=99'], 'fixture_uci_failed');
+            must(['uci', 'commit', 'podkop_tools'], 'fixture_uci_failed');
+        }
+    }
+    return response;
+};
+let command = ARGV[0]''', 1)
+    assert compared != original
+    by_name = {node['name']: node['id'] for node in public()['nodes']}
+    active, candidate = by_name['Латвия'], by_name['Швеция']
+    uci('podkop_tools.main.automatic_excluded_ids', by_name['Германия'])
+    uci('podkop_tools.main.auto_speed_enabled', 1)
+    uci('podkop_tools.main.speed_bytes', 8388608)
+    uci('podkop_tools.main.improvement_percent', 20)
+    task('select', active)
+    task('best-latency-set', '1')
+    before, old_pid = fingerprint(), pid()
+    journal = '/etc/podkop-tools/selection.json'
+    selection = json.loads(dex('cat', journal).stdout)
+    selection['last_switch'] -= 601
+    write(journal, json.dumps(selection))
+
+    def next_health():
+        path = '/tmp/podkop-tools/health-v2.json'
+        observation = json.loads(dex('cat', path).stdout)
+        observation['at'] -= 60
+        observation['mono'] -= 60
+        write(path, json.dumps(observation))
+        assert task('health')['ok']
+
+    def allow_next_comparison():
+        cooldown = json.loads(dex('cat', budget).stdout)
+        cooldown['at'] -= 1801
+        write(budget, json.dumps(cooldown))
+
+    def bandwidth_attempt_at():
+        payload = dex('cat', budget, check=False)
+        return json.loads(payload.stdout).get('at') if payload.returncode == 0 else None
+
+    try:
+        write(backend, compared)
+        uci('podkop_tools.main.speed_url', endpoint.replace('https://', 'http://', 1) + '/performance?bytes={bytes}')
+        assert task('health')['ok']
+        status = public()
+        record('auto_speed_invalid_endpoint_keeps_healthy_control_observation',
+               status['state'] == 'control_checked' and status['control']['ok'] and status['selected_id'] == active and
+               status.get('auto_speed', {}).get('reason') == 'invalid_settings' and
+               dex('test', '-s', '/tmp/podkop-tools/health-v2.json', check=False).returncode == 0 and
+               dex('test', '!', '-e', trace, check=False).returncode == 0 and fingerprint() == before and pid() == old_pid)
+        uci('podkop_tools.main.speed_url', endpoint + '/performance?bytes={bytes}')
+        write(control_fail, '1')
+        next_health()
+        status = public()
+        record('auto_speed_rejected_https_preserves_available_bandwidth_budget',
+               status['control']['ok'] and status['selected_id'] == active and
+               status.get('auto_speed', {}).get('reason') == 'candidate_https_failed' and
+               bandwidth_attempt_at() is None and dex('test', '!', '-e', trace, check=False).returncode == 0 and
+               fingerprint() == before and pid() == old_pid)
+        dex('rm', '-f', control_fail)
+        write(fail, '1')
+        dex('uci', 'set', 'podkop_tools.main.speed_url=' + endpoint + '/performance?draft=1&bytes={bytes}')
+        dex('uci', 'set', 'podkop_tools.main.enabled=0')
+        try:
+            next_health()
+            changes = dex('uci', 'changes', 'podkop_tools').stdout
+            record('auto_speed_uses_committed_endpoint_with_uci_draft_pending',
+                   bandwidth_attempt_at() is not None and dex('test', '-s', trace, check=False).returncode == 0 and
+                   dex('test', '!', '-e', draft_requested, check=False).returncode == 0 and
+                   'draft=1' in changes and "podkop_tools.main.enabled='0'" in changes)
+            record('auto_speed_status_shows_applied_schedule_despite_disabled_draft', public()['enabled'] is True)
+        finally:
+            dex('uci', 'revert', 'podkop_tools.main.speed_url')
+            dex('uci', 'revert', 'podkop_tools.main.enabled')
+        status = public()
+        record('auto_speed_unavailable_sample_preserves_active', status['selected_id'] == active and
+               status.get('auto_speed', {}).get('reason') == 'candidate_speed_failed' and
+               fingerprint() == before and pid() == old_pid)
+        first_downloads = dex('cat', trace, check=False).stdout
+        record('auto_speed_checks_a_single_eligible_candidate_with_capped_downloads',
+               '14501 4194304' in first_downloads.splitlines() and len(first_downloads.splitlines()) <= 2 and
+               all(line in ('14501 4194304', '14502 4194304') for line in first_downloads.splitlines()))
+        dex('rm', '-f', fail)
+        next_health()
+        record('auto_speed_does_not_repeat_downloads_during_budget_window',
+               dex('cat', trace).stdout == first_downloads and public()['selected_id'] == active)
+        allow_next_comparison()
+        previous_attempt = bandwidth_attempt_at()
+        write(control_fail, '1')
+        next_health()
+        record('auto_speed_rejected_https_does_not_reset_previous_bandwidth_timestamp',
+               bandwidth_attempt_at() == previous_attempt and dex('cat', trace).stdout == first_downloads and
+               public().get('auto_speed', {}).get('reason') == 'candidate_https_failed')
+        dex('rm', '-f', control_fail)
+        write(close_result, '1')
+        next_health()
+        close_downloads = dex('cat', trace).stdout[len(first_downloads):].splitlines()
+        record('auto_speed_small_improvement_does_not_switch',
+               sorted(close_downloads) == ['14501 4194304', '14502 4194304'] and
+               public()['selected_id'] == active and fingerprint() == before and pid() == old_pid)
+        dex('rm', '-f', close_result)
+        allow_next_comparison()
+        write(settings_change, '1')
+        try:
+            next_health()
+            status = public()
+            record('auto_speed_cancels_switch_when_operator_commits_new_threshold_during_download',
+                   dex('uci', 'get', 'podkop_tools.main.improvement_percent').stdout.strip() == '99' and
+                   status['state'] == 'control_checked' and status['control']['ok'] and status['selected_id'] == active and
+                   status.get('auto_speed', {}).get('reason') == 'settings_changed' and
+                   fingerprint() == before and pid() == old_pid)
+        finally:
+            dex('rm', '-f', settings_change)
+            uci('podkop_tools.main.improvement_percent', 20)
+        allow_next_comparison()
+        next_health()
+        status = public()
+        record('auto_speed_prefers_300ms_150Mbps_to_200ms_10Mbps_without_reload',
+               status['selected_id'] == candidate and status['preferred_id'] == candidate and
+               status['selection_origin'] == 'best_latency' and status['last_switch_reason'] == 'best_latency' and
+               fingerprint() == before and pid() == old_pid)
+    finally:
+        write(backend, original)
+
 def recovery_scenarios(state,start_exit,endpoint):
     """Real VLESS port failures; only observation timestamps are advanced in tmpfs.
 
@@ -692,6 +853,8 @@ def main():
                 return
             size=int(self.path.split('bytes=')[-1]);self.send_response(200);self.send_header('Content-Length',str(size));self.end_headers()
             try:
+                if path == '/performance':
+                    self.wfile.write(os.urandom(size));return
                 # Deliberately slow enough to hit the TIME cap with a valid sample.
                 for _ in range(size//16384):
                     time.sleep(.03125);self.wfile.write(os.urandom(16384));self.wfile.flush()
@@ -811,6 +974,9 @@ def main():
             return
         if '--rotation' in sys.argv:
             recovery_scenarios(state,start_exit,endpoint)
+            return
+        if '--performance' in sys.argv:
+            performance_scenarios(endpoint)
             return
         def set_source(url):
             r=subprocess.run(['docker','exec','-i',MAIN,'/usr/libexec/rpcd/podkop-tools','call','source'],input=json.dumps({'url':url}),capture_output=True,text=True)

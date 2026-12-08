@@ -91,6 +91,26 @@ export function latency_improves(active, candidate, config) {
     return active != null && candidate != null &&
         active - candidate >= max(config.improvement_ms ?? 50, active * (config.improvement_percent ?? 20) / 100);
 };
+function transfer_time(measurement) {
+    if (!nonnegative_measurement(measurement?.delay) || !nonnegative_measurement(measurement?.mbps) ||
+        measurement.mbps == 0) return null;
+    // HTTPS delay plus the estimated download time of one MiB, in milliseconds.
+    let estimate = measurement.delay + 1024 * 1024 * 8 / (measurement.mbps * 1000);
+    return nonnegative_measurement(estimate) ? estimate : null;
+}
+export function performance_better(active, candidate, config) {
+    let current = transfer_time(active), next = transfer_time(candidate);
+    return current != null && next != null && next < current && latency_improves(current, next, config);
+};
+export function performance_target(nodes, active, cursor) {
+    let count = length(nodes);
+    if (!count) return null;
+    let position = cursor % count;
+    // Keep the cursor in the full list even as the active server changes.
+    if (nodes[position].id == active) position = (position + 1) % count;
+    let node = nodes[position];
+    return node.id == active ? null : { node, cursor: (position + 1) % count };
+};
 export function latency_target(nodes, active, metrics, deferred, cursor, config) {
     let candidates = filter(nodes, n => n.id != active && !deferred[n.id]);
     let best = rank_by_latency(candidates, metrics)[0], current = metrics[active]?.delay;

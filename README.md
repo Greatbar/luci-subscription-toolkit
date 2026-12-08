@@ -161,9 +161,17 @@ confirmation probe.
 
 The dashboard's automatic server selection is optional. It compares recent
 HTTPS latency on the same endpoint and can use a saved speed measurement as a
-tiebreaker. Switching can change the public IP address and country. Turning the
-checkbox off keeps the current server. Emergency recovery and deferred
-subscription updates are configured separately.
+tiebreaker. Enable **Учитывать скорость при автовыборе** in Settings to use
+fresh latency and throughput to estimate the transfer time for 1 MiB. The
+router checks the active server and one eligible candidate at a time. Every
+30 minutes at most, the pair of speed checks uses up to 4 MiB per server.
+If a candidate fails the HTTPS control check, the router checks another
+candidate on the next eligible tick while keeping the download allowance.
+Automatic checks use applied settings. The dashboard shows why a speed
+comparison could not run. Both measurements must succeed and the candidate
+must meet the configured improvement thresholds. Switching can change the
+public IP address and country.
+Emergency recovery and deferred subscription updates are configured separately.
 
 From a root shell, pass the exact `pending_version` from `task status` as the
 argument to `task apply-verified`. The command fetches and checks the approved

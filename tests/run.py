@@ -11,7 +11,7 @@ def run(*args,**kw): return subprocess.run(args,check=True,**kw)
 def docker(*args,**kw):return run('docker',*args,**kw)
 def exec_(*args):return docker('exec',MAIN,*args)
 def main():
-    p=argparse.ArgumentParser();p.add_argument('suite',choices=['unit','sections','uptime','integration','sources','recovery','rotation','ownership','readiness','browser','all']);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('suite',choices=['unit','sections','uptime','integration','sources','recovery','rotation','performance','ownership','readiness','browser','all']);a=p.parse_args()
     run('node',str(ROOT/'tests/podkop-tools/luci.cjs'))
     run('node',str(ROOT/'tests/podkop-tools/policy-ui.cjs'))
     run('python3','-B',str(ROOT/'tests/podkop-tools/generator.py'))
@@ -43,9 +43,9 @@ def main():
         lab.cp(ROOT/'tests/podkop-tools/provider.uc','/tmp/provider.uc')
         exec_('ucode','/tmp/provider.uc','/tmp/provider.json','/tmp/outbounds.json','/tmp/provider-check.json')
         exec_('sing-box','check','-c','/tmp/provider-check.json')
-        suites=['uptime','integration','sources','recovery','rotation','ownership','sections','readiness','baseline','browser'] if a.suite=='all' else ([] if a.suite=='unit' else ['baseline',a.suite] if a.suite in ('browser','readiness') else [a.suite])
+        suites=['uptime','integration','sources','recovery','rotation','performance','ownership','sections','readiness','baseline','browser'] if a.suite=='all' else ([] if a.suite=='unit' else ['baseline',a.suite] if a.suite in ('browser','readiness') else [a.suite])
         for suite in suites:
-            if suite in ('uptime','integration','sources','recovery','rotation','ownership','sections','baseline'):
+            if suite in ('uptime','integration','sources','recovery','rotation','performance','ownership','sections','baseline'):
                 cert=lab.LAB/'fixture.crt';key=lab.LAB/'fixture.key'
                 run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),'-days','1','-subj','/CN=subscription-toolkit-fixture','-addext','subjectAltName=IP:127.0.0.1',stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);key.chmod(0o600)
                 image=json.loads((ROOT/'tools/sources.lock.json').read_text())['python_fixture']['image']

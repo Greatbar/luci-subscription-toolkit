@@ -2,7 +2,7 @@
 import * as fs from 'fs';
 import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
-import { ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import { ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
 import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
@@ -50,13 +50,19 @@ function atomic_copy(source, target) {
     if (data == null || fs.writefile(target + '.podkop-tools-new', data) == null ||
         !fs.chmod(target + '.podkop-tools-new', 0600) || !fs.rename(target + '.podkop-tools-new', target)) die('apply_failed');
 }
-function cfg(key, fallback) { return ctx.get('podkop_tools', 'main', key) ?? fallback; }
-function best_latency_enabled() {
+function cfg(key, fallback, settings) { return (settings ?? ctx).get('podkop_tools', 'main', key) ?? fallback; }
+function committed_settings() {
+    let settings = cursor();
+    return settings.load(SETTINGS) == true ? settings : null;
+}
+function best_latency_enabled(settings) {
     let saved = fs.readfile(BEST_LATENCY_SETTING, 8);
     if (saved != null) return saved == 'true';
     // The former committed UCI flag is the default until the dashboard first saves a choice.
-    let committed = cursor();
-    return committed.load(SETTINGS) == true && committed.get('podkop_tools', 'main', 'best_latency_enabled') == '1';
+    return (settings ?? committed_settings())?.get('podkop_tools', 'main', 'best_latency_enabled') == '1';
+}
+function auto_speed_enabled(settings) {
+    return settings?.get('podkop_tools', 'main', 'auto_speed_enabled') == '1';
 }
 function priorities() { let p=ctx.get('podkop_tools','main','priority_ids') ?? []; return type(p)=='array'?p:[p]; }
 function automatic_exclusions(config, accepted, latest) {
@@ -75,8 +81,8 @@ function automatic_exclusions(config, accepted, latest) {
     return { ids, ru };
 }
 
-function number(key, fallback, min, max) {
-    let n = int(cfg(key, '' + fallback));
+function number(key, fallback, min, max, settings) {
+    let n = int(cfg(key, '' + fallback, settings));
     if (n == null || n < min || n > max) die('invalid_settings');
     return n;
 }
@@ -647,11 +653,11 @@ function selector_runtime() {
     // The listener socket is replaced on a sing-box restart, even in the same kernel boot.
     return length(listeners) ? trim(fs.readfile('/proc/sys/kernel/random/boot_id')) + ':' + join(',', sort(listeners)) : null;
 }
-function select_node(state, id, reason, previous_id) {
+function select_node(state, id, reason, previous_id, settings) {
     require_operation('switch');
     let position = index(map(state.nodes, n => n.id), id);
     if (position < 0) die('unknown_node');
-    let target = state.nodes[position], exclusions = automatic_exclusions(cursor());
+    let target = state.nodes[position], exclusions = automatic_exclusions(settings ?? cursor());
     let meta = load(BASE + '/selection.json', { preferred_id: state.selected_id, selected_id: state.selected_id, version: 1 });
     let manual_restore = reason == 'restored_manual' && explicit_manual_selection(meta, id);
     if (reason != 'selected' && reason != 'rolled_back' && id != previous_id &&
@@ -679,7 +685,7 @@ function select_node(state, id, reason, previous_id) {
         record_uptime(state.nodes[position], switched_at, null);
     status_update({ state: reason, selected_id: id, control: null });
 }
-function selection_state(state, boot) {
+function selection_state(state, boot, settings) {
     let instance = selector_runtime(), actual = actual_selection(state), old = load(BASE + '/selection.json', {});
     if (selector_runtime() != instance) die('selection_changed');
     if (old.intent?.profile && old.intent.profile != hash(canonical(filter(state.nodes,n=>n.id==old.intent.to)[0]?.outbound))) delete old.intent;
@@ -689,7 +695,7 @@ function selection_state(state, boot) {
     let selector = filter(runtime().outbounds ?? [], out => out.tag == 'main-out')[0];
     let default_position = index(selector?.outbounds ?? [], selector?.default);
     let native_default = state.nodes[max(default_position, 0)]?.id;
-    let exclusions = automatic_exclusions(cursor());
+    let exclusions = automatic_exclusions(settings ?? cursor());
     let allowed = allowed_runtime_selection(state.nodes, actual, old, exclusions, same_runtime, native_default);
     if (!allowed) die('no_automatic_server');
     if (allowed != actual) {
@@ -698,10 +704,10 @@ function selection_state(state, boot) {
         let target = filter(state.nodes, node => node.id == allowed)[0];
         let manual_restore = explicit_manual_selection(old, allowed) && !automatic_allowed(target, exclusions);
         if (!manual_restore && allowed != old.selected_id && allowed != old.preferred_id)
-            allowed = healthy_fallback(state.nodes, actual);
+            allowed = healthy_fallback(state.nodes, actual, settings != null ? exclusions : null);
         if (!allowed) die('no_automatic_server');
         if (actual_selection(state) != actual || selector_runtime() != instance) die('selection_changed');
-        select_node(state, allowed, manual_restore ? 'restored_manual' : 'restored_eligible', actual);
+        select_node(state, allowed, manual_restore ? 'restored_manual' : 'restored_eligible', actual, settings);
         return load(BASE + '/selection.json', {});
     }
     let current = selection_event(old, actual, time(), !same_runtime);
@@ -1048,9 +1054,9 @@ function apply_verified(approved_version) {
     status_update({ apply_trigger: 'manual_verified' });
     apply_candidate(candidate, false);
 }
-function policy_config() {
+function policy_config(settings) {
     return { failure_seconds: number('failure_seconds',120,1,86400), failure_count: number('failure_count',3,1,100),
-        best_latency: best_latency_enabled(),
+        best_latency: best_latency_enabled(settings),
         latency_threshold_ms: number('latency_threshold_ms',1000,1,60000), latency_duration_seconds: number('latency_duration_seconds',300,1,86400),
         improvement_percent: number('improvement_percent',20,0,100), improvement_ms: number('improvement_ms',50,0,60000),
         cooldown_seconds: number('cooldown_seconds',600,0,86400) };
@@ -1086,17 +1092,17 @@ function observed(state,node,now,records,config,preferred) {
     if(!old || observation.at!=old.at)record_history(node.id,sample.ok,sample.delay,null);
     return observation;
 }
-function activate_verified(state,selected,chosen,reason,pending) {
-    let exclusions = automatic_exclusions(cursor(), state.nodes, expire_pending()?.nodes);
+function activate_verified(state,selected,chosen,reason,pending,settings) {
+    let exclusions = automatic_exclusions(settings ?? cursor(), state.nodes, expire_pending()?.nodes);
     if (!automatic_allowed(chosen, exclusions)) die('selection_changed');
     if(actual_selection(state)!=selected)die('selection_changed');
-    let meta=selection_state(state);
+    let meta=selection_state(state, false, settings);
     if(meta.selected_id!=selected)die('selection_changed');
     // The short search deadline must never kill a started durable transaction.
     execution_deadline=null;
     let applied=filter(state.nodes,n=>n.id==chosen.id && canonical(n.outbound)==canonical(chosen.outbound))[0];
     if (applied) {
-        select_node(state, chosen.id, reason, selected);
+        select_node(state, chosen.id, reason, selected, settings);
         record_uptime(chosen, time(), true);
     }
     else {
@@ -1130,6 +1136,82 @@ function strict_measure(node, seconds, endpoint) {
     execution_deadline=outer;return result;
 }
 function strict_probe(node, seconds) { return strict_measure(node,seconds).ok; }
+function speed_probe_ready() {
+    let memory = match(fs.readfile('/proc/meminfo'), /MemAvailable:[[:space:]]+([0-9]+)/);
+    let loadavg = +split(fs.readfile('/proc/loadavg'), ' ')[0];
+    return memory && +memory[1] >= 32768 && loadavg <= 4;
+}
+function speed_endpoint(cap) {
+    return replace(cfg('speed_url', 'https://speed.cloudflare.com/__down?bytes={bytes}'), '{bytes}', '' + cap);
+}
+function measure_speed(node, endpoint, seconds, cap) {
+    try {
+        let response = get_through(node.outbound, endpoint, '/dev/null', seconds, cap);
+        return sample(response.metrics, response.code, cap, 262144, 0.5);
+    } catch (e) { stop_probe(); return { error: 'speed_failed' }; }
+}
+function auto_speed_issue(reason, detail) {
+    try {
+        status_update({ auto_speed: reason == null ? null : { reason, detail, at: time() } });
+    } catch (e) {
+        // Optional diagnostics must not discard a successful control check.
+    }
+}
+function compare_auto_speed(state, active, eligible, config, settings_contents) {
+    if (fs.readfile(SETTINGS) != settings_contents) return auto_speed_issue('settings_changed');
+    let path = TMP + '/auto-speed.json', started = monotime(), progress;
+    try { progress = load(path, {}); }
+    catch (e) { return auto_speed_issue('state_unavailable'); }
+    if (type(progress) != 'object' ||
+        (progress.cursor != null && (type(progress.cursor) != 'int' || progress.cursor < 0)) ||
+        (progress.at != null && index(['int', 'double'], type(progress.at)) < 0))
+        return auto_speed_issue('state_unavailable');
+    if (progress.at != null && started - progress.at < 1800) return;
+    let slot = performance_target(eligible, active.id, progress.cursor ?? 0);
+    if (!slot) return auto_speed_issue('no_candidate');
+    if (!speed_probe_ready()) return auto_speed_issue('router_busy');
+    let candidate = slot.node, cap, seconds, url, control;
+    try {
+        cap = min(number('speed_bytes', 4194304, 262144, 16777216), 4194304);
+        seconds = min(number('speed_seconds', 6, 2, 15), 6);
+        url = speed_endpoint(cap);
+        control = health_endpoint();
+        check_url(url);
+        check_url(control);
+    } catch (e) { return auto_speed_issue('invalid_settings'); }
+    // HTTPS control uses only a small response. Advance past a failed candidate
+    // without charging the separate download budget.
+    progress.cursor = slot.cursor;
+    try { save(path, progress); }
+    catch (e) { return auto_speed_issue('state_unavailable'); }
+    execution_deadline = started + 30;
+    let next = strict_measure(candidate, 5, control);
+    if (!next.ok) return auto_speed_issue('candidate_https_failed');
+    let current = strict_measure(active, 5, control);
+    if (!current.ok) return auto_speed_issue('active_https_failed');
+    // Once downloads start, failures are subject to the same traffic limit.
+    progress.at = monotime();
+    try { save(path, progress); }
+    catch (e) { return auto_speed_issue('state_unavailable'); }
+    // Sequential downloads measure each server without the other sharing its link.
+    let active_speed = measure_speed(active, url, seconds, cap);
+    if (active_speed.error) return auto_speed_issue('active_speed_failed', active_speed.error);
+    let candidate_speed = measure_speed(candidate, url, seconds, cap);
+    if (candidate_speed.error) return auto_speed_issue('candidate_speed_failed', candidate_speed.error);
+    let settings = committed_settings();
+    if (!auto_speed_enabled(settings) || !best_latency_enabled(settings) ||
+        cfg('enabled', '0', settings) != '1' || fs.readfile(SETTINGS) != settings_contents)
+        return auto_speed_issue('settings_changed');
+    if (performance_better({ delay: current.delay, mbps: active_speed.mbps },
+        { delay: next.delay, mbps: candidate_speed.mbps }, config)) {
+        try { activate_verified(state, active.id, candidate, 'best_latency', null, settings); }
+        catch (e) {
+            if (e.message == 'selection_changed') return auto_speed_issue('selection_changed');
+            die(e.message);
+        }
+    }
+    auto_speed_issue(null);
+}
 function compare_best_latency(state, active, health_state, now, config, eligible) {
     let endpoint = health_endpoint(), tests = latency_tests();
     let metrics = best_latency_metrics(state.nodes, health_state.records, tests, now, 'isolated', endpoint);
@@ -1173,7 +1255,7 @@ function compare_best_latency(state, active, health_state, now, config, eligible
     if (a?.ok && b?.ok && b.delay < a.delay && latency_improves(a.delay, b.delay, config))
         activate_verified(state, active.id, target, 'best_latency');
 }
-function recover_active(state,selected) {
+function recover_active(state,selected,settings) {
     let position = index(map(state.nodes, n => n.id), selected);
     let node = state.nodes[position], signature = hash(canonical(node.outbound));
     let progress=load(TMP+'/recovery-v2.json',{}), now=time();
@@ -1201,7 +1283,7 @@ function recover_active(state,selected) {
         progress.stage='fetch';record_history(selected,null,null,'outage');
         save(TMP+'/recovery-v2.json',progress);
     }
-    let meta=selection_state(state);
+    let meta=selection_state(state, false, settings);
     if (failed_at != null && meta.selected_id == selected) record_uptime(node, failed_at, false);
     if(progress.stage=='fetch') {
         let outer=execution_deadline;
@@ -1235,10 +1317,12 @@ function recover_active(state,selected) {
         if(ok){
             if(actual_selection(state)!=selected)die('selection_changed');
             // A late external choice cancels the recovery rather than being overwritten.
-            let current=selection_state(state);
+            let current=selection_state(state, false, settings);
             if(current.preferred_id!=meta.preferred_id)die('selection_changed');
             let from_pending=length(filter(incoming,n=>n.id==candidate.id && canonical(n.outbound)==canonical(candidate.outbound)));
-            activate_verified(state,selected,candidate,'outage',from_pending?pending:null);return;
+            let latest = settings != null ? committed_settings() : null;
+            if (settings != null && latest == null) die('selection_changed');
+            activate_verified(state,selected,candidate,'outage',from_pending?pending:null,latest);return;
         }
     }
     if(exhausted){progress.seen={};progress.cursor=0;progress.stage='reserves';}
@@ -1253,10 +1337,11 @@ function recover_active(state,selected) {
     save(TMP+'/recovery-v2.json',progress);
     status_update({state:'recovery_no_verified_candidate',recovery_fetch_error:progress.fetch_error});
 }
-function check_active() {
+function check_active(speed_settings_contents) {
+    let settings = speed_settings_contents != null ? ctx : null;
     let pending = expire_pending();
-    let state=state_seed(), meta=selection_state(state), selected=meta.selected_id;
-    let config=policy_config(), recovery_enabled=cfg('priority_recovery','1')=='1';
+    let state=state_seed(), meta=selection_state(state, false, settings), selected=meta.selected_id;
+    let config=policy_config(settings), recovery_enabled=cfg('priority_recovery','1')=='1';
     let now=time(), tick_mono=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
     state.selected_id=selected;
     let health_state=load(TMP+'/health-v2.json',{boot,records:{},cursor:0});
@@ -1264,7 +1349,7 @@ function check_active() {
     let clock_changed=clock_delta>5 || clock_delta < -5;
     if(health_state.boot!=boot || clock_changed){health_state={boot,records:{},cursor:0};fs.unlink(TMP+'/recovery-v2.json');}
     let progress=load(TMP+'/recovery-v2.json');
-    if(progress && progress.selected_id==selected && recovery_enabled){recover_active(state,selected);return;}
+    if(progress && progress.selected_id==selected && recovery_enabled){recover_active(state,selected,settings);return;}
     if(health_state.at!=null && now>=health_state.at && now-health_state.at<45)return;
     let active=filter(state.nodes,n=>n.id==selected)[0];
     let current=observed(state,active,now,health_state.records,config,meta.preferred_id);
@@ -1293,9 +1378,13 @@ function check_active() {
     health_state.at=now;health_state.mono=tick_mono;save(TMP+'/health-v2.json',health_state);
     status_update({state:'control_checked',error:null,control:{selected_id:selected,ok:current?.ok,at:now,failures:current?.failures ?? 0,basis:'HTTPS_CONTROL_ENDPOINT',delay:current?.delay}});
     if(!recovery_enabled && !config.best_latency)return;
-    if(current?.confirmed && recovery_enabled){recover_active(state,selected);return;}
+    if(current?.confirmed && recovery_enabled){recover_active(state,selected,settings);return;}
     if(!current?.ok || !nonemergency_allowed(meta,now,config))return;
-    if (config.best_latency) { compare_best_latency(state, active, health_state, now, config, eligible); return; }
+    if (config.best_latency) {
+        if (settings != null) compare_auto_speed(state, active, eligible, config, speed_settings_contents);
+        else compare_best_latency(state, active, health_state, now, config, eligible);
+        return;
+    }
     let target=null, reason=null;
     let preferred=health_state.records[meta.preferred_id];
     if(selected!=meta.preferred_id && length(filter(eligible,n=>n.id==meta.preferred_id)) && cfg('failback_enabled','1')=='1' && preferred?.ok &&
@@ -1335,21 +1424,14 @@ function speed(id) {
     let node = filter(state.nodes, n => n.id == id)[0]; if (!node) die('unknown_node');
     let results = load(TMP + '/tests.json', {}), previous = results[id]?.speed_started_at ?? results[id]?.at ?? 0;
     if (time() - previous < 60) die('speed_cooldown');
-    let memory = fs.readfile('/proc/meminfo'), available = match(memory, /MemAvailable:[[:space:]]+([0-9]+)/);
-    let loadavg = +split(fs.readfile('/proc/loadavg'), ' ')[0];
-    if (!available || +available[1] < 32768 || loadavg > 4) die('router_busy');
+    if (!speed_probe_ready()) die('router_busy');
     let cap = number('speed_bytes', 4194304, 262144, 16777216), seconds = number('speed_seconds', 6, 2, 15);
-    let endpoint = cfg('speed_url', 'https://speed.cloudflare.com/__down?bytes={bytes}');
-    endpoint = replace(endpoint, '{bytes}', '' + cap); check_url(endpoint);
+    let endpoint = speed_endpoint(cap); check_url(endpoint);
     // Rate-limit repeat attempts of this stable ID, including failed probes.
     // The task mutex serializes different IDs through probe cleanup.
     let old = results[id] ?? {};
     old.speed_started_at = time(); results[id] = old; save(TMP + '/tests.json', results);
-    let result;
-    try {
-        let response = get_through(node.outbound, endpoint, '/dev/null', seconds, cap);
-        result = sample(response.metrics, response.code, cap, 262144, 0.5);
-    } catch (e) { stop_probe(); result = { error: 'speed_failed' }; }
+    let result = measure_speed(node, endpoint, seconds, cap);
     result.at = time(); result.profile_signature = canonical(node.outbound);
     for (let field in ['mbps', 'bytes', 'seconds', 'limit', 'short_sample', 'error']) delete old[field];
     for (let k, v in result) old[k] = v;
@@ -1470,7 +1552,7 @@ function batch(request) {
     if (!memory || +memory[1] < 32768 || +split(fs.readfile('/proc/loadavg'), ' ')[0] > 4) die('router_busy');
     let contract = seen.service ? service_contract() : null;
     let health_url = health_endpoint(); check_url(health_url);
-    let speed_url = replace(cfg('speed_url', 'https://speed.cloudflare.com/__down?bytes={bytes}'), '{bytes}', '' + cap);
+    let speed_url = speed_endpoint(cap);
     if (seen.speed) check_url(speed_url);
     let configuration_hash = seen.service ? filehash('/etc/config/podkop') : null;
     let tests = load(TMP + '/tests.json', {}), jobs = [], speed_jobs = [], completed = {}, errors = {};
@@ -1545,7 +1627,6 @@ function public_status() {
     status.compatible = status.compatibility.capabilities.selector.available;
     if (status.error == 'incompatible') delete status.error;
     status.subscription_configured = length(subscription_urls(ctx)) > 0;
-    status.speed_bytes = number('speed_bytes', 4194304, 262144, 16777216);
     let service_url = cfg('service_url', 'https://web.telegram.org/k/');
     status.service_name = match(service_url, /^https:\/\/web\.telegram\.org\//) ? 'Telegram Web' : match(service_url, /^https:\/\/([^\/]+)/)?.[1] ?? 'Проверка HTTPS';
     let token = ARGV[1] ?? '';
@@ -1561,9 +1642,20 @@ function public_status() {
     status.selection_origin = selection.origin ?? 'unmigrated';
     status.last_switch_reason = selection.reason;
     status.recovery = load(TMP + '/recovery-v2.json', {});
-    status.policy = { latency_enabled: cfg('latency_enabled','0') == '1', best_latency_enabled: best_latency_enabled(),
-        cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds',600,60,86400) };
-    status.enabled = cfg('enabled', '0') == '1'; status.selected_id = state.selected_id; status.last_apply = state.last_apply;
+    let settings = committed_settings(), best_latency = best_latency_enabled(settings), auto_speed = auto_speed_enabled(settings);
+    let compare_speed = best_latency && auto_speed, policy_settings = compare_speed ? settings : ctx;
+    status.policy = { latency_enabled: cfg('latency_enabled', '0', policy_settings) == '1', best_latency_enabled: best_latency,
+        auto_speed_enabled: auto_speed,
+        cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds', 600, 0, 86400, policy_settings) };
+    try { status.speed_bytes = number('speed_bytes', 4194304, 262144, 16777216); }
+    catch (e) {
+        if (!compare_speed || e.message != 'invalid_settings') die(e.message);
+        // Keep the auto-speed diagnosis readable even if a download limit is invalid.
+        status.speed_bytes = 4194304;
+    }
+    status.enabled = cfg('enabled', '0', policy_settings) == '1';
+    status.selected_id = state.selected_id; status.last_apply = state.last_apply;
+    if (!compare_speed || !status.enabled) status.auto_speed = null;
     status.pending = pending != null; status.count = length(state.nodes ?? []); status.pending_count = length(pending?.nodes ?? []);
     status.pending_version = pending?.source_hash;
     status.pending_stale = pending != null && !current_pending(pending);
@@ -1657,6 +1749,17 @@ try {
         try { batch_request = json(id); } catch (e) { die('invalid_settings'); }
         if (type(batch_request?.token) != 'string' || !match(batch_request.token, /^[a-f0-9]{64}$/)) die('invalid_settings');
     }
+    let speed_settings_contents = null;
+    if (command == 'health') {
+        let contents = fs.readfile(SETTINGS);
+        let settings = committed_settings();
+        // One applied config for probe endpoints, limits, thresholds and exclusions.
+        // The cursor still loads other UCI packages from their normal locations.
+        if (auto_speed_enabled(settings) && best_latency_enabled(settings)) {
+            ctx = settings;
+            speed_settings_contents = contents ?? '';
+        }
+    }
     if (index(['check', 'health', 'due'], command) >= 0 && cfg('enabled', '0') != '1') { print('{"ok":true,"disabled":true}\n'); exit(0); }
     if (index(['migrate', 'apply-verified', 'apply-prepared'], command) >= 0 && fs.stat(BASE + '/transaction.json')) die('recovery_required');
     if (fs.stat(BASE + '/transaction.json') && index(['source', 'fetch', 'check'], command) < 0) {
@@ -1688,7 +1791,7 @@ try {
     else if (command == 'migrate') migrate_state();
     else if (command == 'seed') state_seed();
     else if (command == 'fetch' || command == 'check') fetch();
-    else if (command == 'health') check_active();
+    else if (command == 'health') check_active(speed_settings_contents);
     else if (command == 'apply') apply_pending(true, id);
     else if (command == 'apply-prepared') apply_prepared(id);
     else if (command == 'apply-verified') apply_verified(id);

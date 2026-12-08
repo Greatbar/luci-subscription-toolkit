@@ -54,6 +54,31 @@ function harness() {
   assert.ok(text(diagnostics).includes('Проверка связи по HTTPS Успешно'));
   assert.ok(!text(probeTree).includes('Неудачные пробы'));
   assert.ok(!text(probeTree).includes('По задержке Выключено'));
+  const speedStatus = () => walk(probeTree).find(n => n.attrs.id === 'stk-auto-speed-status');
+  Object.assign(probeHarness.state, { enabled: true,
+    auto_speed: { reason: 'active_speed_failed', detail: 'insufficient_sample', at: 1700000000 } });
+  Object.assign(probeHarness.state.policy, { best_latency_enabled: true, auto_speed_enabled: true });
+  probeView.redraw(probeHarness.state);
+  assert.ok(text(speedStatus()).includes('скорость активного сервера'), 'shows the affected server in the auto-selection status');
+  assert.ok(text(speedStatus()).includes('Недостаточно данных для замера'));
+  const speedCheckbox = walk(probeTree).find(n => n.attrs.id === 'stk-auto-selection');
+  assert.equal(speedCheckbox.attrs['aria-describedby'], speedStatus().attrs.id);
+  const currentDiagnostics = walk(probeTree).find(n => n.tag === 'details' && text(n.children[0]) === 'Диагностика');
+  assert.ok(text(currentDiagnostics).includes('Проверка связи по HTTPS Успешно'));
+  for (const [object, flag] of [[probeHarness.state, 'enabled'], [probeHarness.state.policy, 'best_latency_enabled'],
+    [probeHarness.state.policy, 'auto_speed_enabled']]) {
+    object[flag] = false;
+    probeView.redraw(probeHarness.state);
+    assert.equal(speedStatus(), undefined, flag + ' hides the automatic speed status when disabled');
+    object[flag] = true;
+  }
+  probeHarness.state.auto_speed = { reason: 'candidate_speed_failed', detail: '<unrecognized status>' };
+  probeView.redraw(probeHarness.state);
+  assert.ok(text(speedStatus()).includes('скорость кандидата'));
+  assert.ok(!text(speedStatus()).includes('<unrecognized status>'));
+  probeHarness.state.auto_speed = null;
+  probeView.redraw(probeHarness.state);
+  assert.equal(speedStatus(), undefined, 'a successful comparison clears the old reason');
   assert.equal(h.requests.filter(r => r.method === 'statistics').length, 0);
   const panel = walk(tree).find(n => n.tag === 'details' && text(n.children[0]) === 'Статистика HTTPS');
   assert.ok(panel);
@@ -121,6 +146,16 @@ function harness() {
   assert.equal(excludeRussia?.type, 1, 'country exclusion can be enabled explicitly');
   assert.equal(excludeRussia?.default, '0', 'existing settings remain opt-in');
   assert.equal(h.options.find(o => o.name === 'latency_enabled').default, '0');
+  const automaticSpeed = h.options.find(o => o.name === 'auto_speed_enabled');
+  assert.equal(automaticSpeed?.type, 1, 'settings expose speed-aware automatic selection');
+  assert.equal(automaticSpeed?.default, '0', 'scheduled speed tests require opt-in');
+  const speedEndpoint = h.options.find(o => o.name === 'speed_url');
+  assert.equal(speedEndpoint.validate('main', ''), true, 'an empty URL uses the default endpoint');
+  assert.equal(speedEndpoint.validate('main', 'https://fixture.local/download?bytes={bytes}'), true);
+  assert.equal(speedEndpoint.validate('main', 'https://fixture.local/download/4MiB'), true);
+  for (const url of ['http://fixture.local/download', 'https://name@fixture.local/download', 'https://fixture.local/right path']) {
+    assert.notEqual(speedEndpoint.validate('main', url), true);
+  }
   assert.ok(!h.options.some(o => o.name === 'best_latency_enabled'), 'only the dashboard can change automatic server selection');
   assert.equal(h.options.find(o => o.name === 'failback_enabled').default, '1');
   assert.ok(!h.options.some(o => o.name === 'fallback_id'));

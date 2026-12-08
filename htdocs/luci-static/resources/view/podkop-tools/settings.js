@@ -11,6 +11,7 @@ const sourceGet = rpc.declare({ object: 'podkop-tools', method: 'source_get', ex
 const source = rpc.declare({ object: 'podkop-tools', method: 'source', params: ['urls'], expect: {} });
 const schedule = rpc.declare({ object: 'podkop-tools', method: 'schedule', expect: {} });
 const sourceLines = value => String(value || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+const httpsEndpoint = value => /^https:\/\/[^\s@/]+\//.test(value) && !/[\x00-\x20\x7f]/.test(value);
 function serverChoices(option, nodes, label) {
     nodes.forEach((node, index) => option.value(node.id, label(node, index)));
     const known = new Set(nodes.map(node => node.id)), load = option.load;
@@ -83,6 +84,9 @@ return view.extend({
         o = s.option(form.Flag, 'exclude_ru_automatic', 'Пропускать RU-серверы при автовыборе',
             'Действует для серверов с меткой [RU] или флагом 🇷🇺 в подписке. Ручной выбор в Toolkit остаётся доступен.');
         o.default = '0'; o.rmempty = false;
+        o = s.option(form.Flag, 'auto_speed_enabled', 'Учитывать скорость при автовыборе',
+            'Требует включить автовыбор на странице серверов. Toolkit сравнивает расчётное время загрузки 1 МиБ у активного сервера и одного кандидата. На замеры уходит до 8 МиБ раз в 30 минут.');
+        o.default = '0'; o.rmempty = false;
         const numeric = (key, label, value, range, description) => {
             const field = s.option(form.Value, key, label, description);
             field.datatype = range; field.default = value; field.rmempty = false;
@@ -113,12 +117,14 @@ return view.extend({
         s.option(form.Value, 'health_url', 'Endpoint проверки доступности', 'HTTPS; успешный ответ должен быть HTTP 204.');
         o = s.option(form.Value, 'service_url', 'HTTPS endpoint сервиса', 'Лимит 512 КиБ / 8 с. Без редиректов; только выбранный VLESS. HTTP не проверяет сообщения или звонки.');
         o.default = 'https://web.telegram.org/k/';
-        o.validate = (section, value) => /^https:\/\/[^\s@/]+\//.test(value) && !/[\x00-\x20\x7f]/.test(value) ? true : 'Нужен HTTPS URL';
+        o.validate = (section, value) => httpsEndpoint(value) ? true : 'Нужен HTTPS URL';
         o = s.option(form.Value, 'service_status', 'Ожидаемый HTTP статус'); o.datatype = 'range(200,299)'; o.default = '200';
         o = s.option(form.Value, 'service_content_type', 'Ожидаемый Content-Type'); o.default = 'text/html';
         o = s.option(form.DynamicList, 'service_markers', 'Обязательные фрагменты ответа', 'Все фрагменты должны присутствовать. Для другого endpoint задайте его собственный контракт.');
         o.default = ['<title>Telegram Web</title>', 'content="https://web.telegram.org/k/"', '<script type="module"']; o.rmempty = false;
-        s.option(form.Value, 'speed_url', 'Endpoint скорости', 'HTTPS, несжимаемые данные, без редиректов. {bytes} заменяется лимитом объёма.');
+        o = s.option(form.Value, 'speed_url', 'Endpoint скорости',
+            'HTTPS, несжимаемые данные, без редиректов. {bytes} заменяется лимитом объёма. При автовыборе ответ без {bytes} должен укладываться в лимит замера, максимум 4 МиБ.');
+        o.validate = (section, value) => !value || httpsEndpoint(value) ? true : 'Нужен HTTPS URL';
         o = s.option(form.Value, 'speed_bytes', 'Лимит загрузки, байт'); o.datatype = 'range(262144,16777216)';
         o = s.option(form.Value, 'speed_seconds', 'Лимит времени загрузки, с'); o.datatype = 'range(2,15)';
         return m.render();

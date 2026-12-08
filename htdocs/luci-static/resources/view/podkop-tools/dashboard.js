@@ -111,7 +111,7 @@ function policyLabel(value) {
     return ({manual:'Выбор пользователя', selected:'Выбор пользователя', external:'Выбор в Podkop', migrated:'Принят при обновлении',
         active_unavailable:'Нет ответа активного сервера', boot_adopted_unknown:'Принят при загрузке', outage:'Восстановление после отказа', failback:'Возврат на основной',
         restored_eligible:'Восстановлен разрешённый сервер', restored_manual:'Восстановлен ручной выбор',
-        profile_update:'Обновление адреса сервера', latency:'Высокая задержка', best_latency:'Автовыбор по задержке', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
+        profile_update:'Обновление адреса сервера', latency:'Высокая задержка', best_latency:'Автоматический выбор сервера', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
         confirm:'Подтверждение отказа', fetch:'Обновление подписки', same:'Проверка нового адреса', reserves:'Проверка резервов',
         node_removed:'Сервер удалён из подписки'})[value] || '—';
 }
@@ -193,6 +193,26 @@ const measurementErrors = {
 function diagnosticError(code) {
     if (Object.hasOwn(compatibilityReasons, code)) return compatibilityReasons[code];
     return Object.hasOwn(measurementErrors, code) ? measurementErrors[code] : code;
+}
+const autoSpeedReasons = {
+    invalid_settings: 'Проверьте HTTPS URL и лимиты замера скорости в настройках.',
+    state_unavailable: 'Не удалось прочитать или сохранить данные автовыбора.',
+    router_busy: 'Роутер занят, замер скорости отложен.',
+    no_candidate: 'Нет другого сервера, разрешённого для автовыбора.',
+    candidate_https_failed: 'Кандидат не прошёл контрольную HTTPS-проверку.',
+    active_https_failed: 'Активный сервер не прошёл контрольную HTTPS-проверку для замера скорости.',
+    active_speed_failed: 'Не удалось измерить скорость активного сервера.',
+    candidate_speed_failed: 'Не удалось измерить скорость кандидата.',
+    settings_changed: 'Настройки изменились во время проверки. Результат замера не использован.',
+    selection_changed: 'Выбор сервера изменился во время проверки. Результат замера не использован.'
+};
+function autoSpeedStatus(s) {
+    if (s.enabled !== true || s.policy?.best_latency_enabled !== true || s.policy?.auto_speed_enabled !== true) return null;
+    const { reason, detail } = s.auto_speed ?? {};
+    if (typeof reason !== 'string' || !Object.hasOwn(autoSpeedReasons, reason)) return null;
+    const message = autoSpeedReasons[reason];
+    return typeof detail === 'string' && detail !== 'speed_failed' && Object.hasOwn(measurementErrors, detail)
+        ? message + ' ' + measurementErrors[detail] + '.' : message;
 }
 const statistics = rpc.declare({ object: 'podkop-tools', method: 'statistics', params: ['id', 'period'], expect: {} });
 const periods = { '24h': 24, '7d': 168, '30d': 720 };
@@ -379,9 +399,12 @@ return view.extend({
         }
     },
     showBestLatencyHelp: function() {
+        const criteria = this.state.policy?.auto_speed_enabled
+            ? 'Toolkit проверяет по очереди доступные серверы и сравнивает их с активным по расчётному времени загрузки 1 МиБ. В расчёт входят задержка и скорость. Замеры расходуют до 8 МиБ раз в 30 минут.'
+            : 'Toolkit может перейти на сервер с заметно меньшей задержкой после проверки доступности. Чтобы учитывать и скорость, включите эту опцию в настройках.';
         ui.showModal('Автоматический выбор сервера', [
-            E('p', {}, 'Toolkit может перейти на сервер с заметно меньшей задержкой после проверки доступности. При переключении могут измениться внешний IP и страна.'),
-            E('p', {}, 'Снимите галочку, чтобы сохранить текущий сервер и отключить подбор по задержке. Аварийное переключение, возврат на предпочтительный сервер, переключение при высокой задержке и обновление подписки регулируются отдельно.'),
+            E('p', {}, criteria + ' При переключении могут измениться внешний IP и страна.'),
+            E('p', {}, 'Снимите галочку, чтобы отключить автовыбор. Аварийное переключение, возврат на предпочтительный сервер, переключение при высокой задержке и обновление подписки регулируются отдельно.'),
             E('div', { 'class': 'stk-buttons right' }, [button('Закрыть', ui.hideModal)])
         ]);
     },
@@ -544,6 +567,7 @@ return view.extend({
     content: function(s) {
         const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
         const unavailable = capability => disabled || capabilityBlocked(s, capability);
+        const autoSpeedIssue = autoSpeedStatus(s);
         const nodes = s.nodes || [], active = nodes.find(n => n.selected), preferred = nodes.find(n => n.id === s.preferred_id), serviceName = s.service_name || 'Telegram Web';
         const preferredNote = preferred ? {manual: 'Выбран вручную', best_latency: 'Выбран автоматически'}[s.selection_origin] : null;
         const activeNote = active && preferred && active.id !== preferred.id ? policyLabel(s.last_switch_reason) : null;
@@ -758,10 +782,12 @@ return view.extend({
                 ]),
                 ...(typeof s.policy?.best_latency_enabled === 'boolean' ? [E('div', { 'class': 'stk-buttons stk-auto-selection' }, [
                     E('label', {}, [E('input', { id: 'stk-auto-selection', type: 'checkbox', checked: s.policy.best_latency_enabled ? true : null,
+                        'aria-describedby': autoSpeedIssue ? 'stk-auto-speed-status' : null,
                         disabled: disabled ? true : null, change: event => this.setBestLatency(event.target.checked) }), 'Автоматический выбор сервера']),
                     E('button', { type: 'button', 'class': 'cbi-button stk-auto-help',
                         'aria-label': 'Как работает автоматический выбор сервера', click: () => this.showBestLatencyHelp() }, '?')
                 ])] : []),
+                ...(autoSpeedIssue ? [E('p', { id: 'stk-auto-speed-status', role: 'status' }, autoSpeedIssue)] : []),
                 E('section', { 'class': 'stk-test-panel', 'aria-labelledby': 'stk-test-title' }, [
                     E('h4', { id: 'stk-test-title' }, 'Замеры'),
                     E('div', { 'class': 'stk-controls stk-test-bar', role: 'group', 'aria-label': 'Параметры проверки' }, [

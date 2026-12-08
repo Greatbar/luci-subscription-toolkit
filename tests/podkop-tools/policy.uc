@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 import { automatic_candidates, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import * as policy from '/usr/libexec/podkop-tools/policy.uc';
 let n=0;
 function check(ok,label){if(!ok)die(label);n++;}
 let nodes=[{id:'a'},{id:'b'},{id:'c'},{id:'d'}];
@@ -68,6 +69,25 @@ check(!nonemergency_allowed({last_switch:0,transitions:[100,200,300]},1000,{}),'
 check(latency_better(1500,800,{}) && !latency_better(1500,1400,{}),'fresh_comparison_margin');
 check(latency_improves(1500,1100,{}) && !latency_better(1500,1100,{}), 'improvement_without_absolute_ceiling');
 check(!latency_improves(200,160,{}) && !latency_improves(1000,850,{}) && !latency_improves(null,5,{}), 'both_margins_required');
+check(type(policy.performance_better) == 'function' &&
+    policy.performance_better({ delay: 200, mbps: 10 }, { delay: 300, mbps: 150 }, {}),
+    'much_faster_transfer_can_justify_higher_latency');
+check(!policy.performance_better({ delay: 200, mbps: 100 }, { delay: 300, mbps: 150 }, {}),
+    'higher_speed_can_lose_to_latency');
+check(!policy.performance_better({ delay: 200, mbps: 10 }, { delay: 210, mbps: 11 }, {}),
+    'modest_performance_change_keeps_current_server');
+check(!policy.performance_better({ delay: 200, mbps: 10 }, { delay: 300, mbps: 0 }, {}) &&
+    !policy.performance_better({ delay: 200, mbps: 10 }, { delay: 300 }, {}) &&
+    !policy.performance_better({ delay: 200, mbps: 10 }, { delay: -1, mbps: 150 }, {}),
+    'invalid_performance_samples_cannot_switch_servers');
+check(!policy.performance_better({ delay: 200, mbps: 100 }, { delay: 200, mbps: 100 },
+    { improvement_percent: 0, improvement_ms: 0 }), 'equal_performance_does_not_switch_at_zero_thresholds');
+let first_pair = policy.performance_target(nodes, 'd', 0);
+let next_pair = policy.performance_target(nodes, 'a', first_pair.cursor);
+check(first_pair.node.id == 'a' && next_pair.node.id == 'b', 'performance_rotation_survives_active_server_changes');
+check(policy.performance_target(nodes, 'b', 1).node.id == 'c' &&
+    !policy.performance_target([{ id: 'a' }], 'a', 0),
+    'performance_candidates_skip_active_server');
 check(remaining(15,12,5,1)==2 && remaining(15,15,5,0)==0,'deadline_clamps_each_operation');
 let s=selection_event({preferred_id:'a',selected_id:'b',intent:{from:'b',to:'c',reason:'outage'}},'c',100);
 check(s.preferred_id=='a' && s.selected_id=='c' && s.reason=='outage','own_switch_not_manual');
