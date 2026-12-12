@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.6.0-r2 (Experimental)
+
+- Verify filtered source membership before measuring, retain skipped speed retries and synchronize browser marks across tabs.
+- Bind manual confirmation to the displayed changes and show ambiguous profile matches separately without activating them.
+- Clear provisional speed wins on reset, end stale holds after external switches and record the live selection on rollback.
+- Mark incomplete traffic periods after clock corrections and keep the search input when visible rows stay unchanged.
+
+## 0.6.0-r1 (Experimental)
+
+- Add selected checks, failed-only retries, a shortlist for speed testing and browser-local favorites, aliases and group exclusions.
+- Add a compact table, active row pinning, two-server comparison, search, filters and last-success timestamps.
+- Add temporary holds with emergency recovery, recent transitions, subscription previews and change history.
+- Add on-demand memory readings, UTC traffic counters, local diagnostic export, confirmed reset and orphan cancellation cleanup.
+
+## 0.5.0-r7 — 2026-12-12 (Experimental)
+
+- Refill available latency and service workers while slower requests finish. Recheck memory and pending control work before each refill. Keep speed probes sequential.
+
+## 0.5.0-r6 — 2026-12-12 (Experimental)
+
+- Add an optional direct-only speed test with explicit consent for 4 MiB and, after a fast first transfer, up to 28 MiB more. Show each transfer separately.
+- Check listener conflicts in a single pass before starting a group of isolated probes.
+- Poll compact latency progress earlier on the first update.
+
+## 0.5.0-r5 — 2026-12-12 (Experimental)
+
+- Limit concurrent latency and service probes by available memory and queue size. Keep speed requests sequential.
+- Clear old probe errors when a retry succeeds in a cancelled or timed-out batch.
+- Preserve exact half-second body transfers at the sample threshold and reject invalid curl metrics.
+- Flag incomplete download series and rates differing by a factor of two or more. Show the number of usable time-limited transfers.
+
+## 0.5.0-r4 — 2026-12-12 (Experimental)
+
+- Save the preferred server only after the selector confirms the change. A rejected request no longer triggers a later failback or restores an excluded server on restart.
+- Stop on HTTP 200 responses over 2 MiB, revoke pending confirmation and show the size limit in LuCI.
+- Refresh isolated measurements and short-sample confirmation after a Bootstrap DNS address or port change. Keep independent Clash latency observations.
+
+## 0.5.0-r3 — 2026-12-12 (Experimental)
+
+- Report oversized subscriptions and avoid downloading them repeatedly through fallback routes.
+- Require the full configured latency improvement. Retain the cooldown and switch count after interrupted selection.
+- Update job progress without rebuilding all server cards on each poll.
+- Read both BusyBox and iputils ping summaries, excluding duplicate replies.
+- Limit the local Selector request during status polling to two seconds. Keep control and switch deadlines unchanged.
+- Track inode changes when refreshing cached dependency checks.
+
+## 0.5.0-r2 — 2026-12-12 (Experimental)
+
+- Add an optional single longer download per route with an 8 MiB ceiling within the existing byte budget.
+- Report aggregate throughput alongside the median and indicate short series.
+- Use the same response draining pipeline for both download paths.
+
+## 0.5.0-r1 — 2026-12-12 (Experimental)
+
+- Recheck MAIN during recovery, keep failback independent of the planned selection
+  window, and reject oversized recovery candidates before staging.
+- Add an opt-in direct and active-profile comparison with median download rates,
+  optional HTTPS upload, ICMP loss, jitter and latency under load.
+- Separate manual HTTPS GET latency from scheduled control checks. Expire stale
+  metrics and distinguish transport failures, HTTP errors and skipped probes.
+- Keep cancellation available after a lost RPC reply. Reduce polling work and
+  batch writes, bound receipts and yield to scheduled updates.
+- Require confirmation for short automatic speed comparisons. Preserve restored
+  history when the clock is behind on boot. Index profiles during reconciliation.
+
 ## 0.4.0-r2 — 2026-12-08 (Experimental)
 
 - Add an optional router-local hour for planned automatic server selection.

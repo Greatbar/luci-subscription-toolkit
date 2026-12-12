@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 import { automatic_candidates, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, latency_better, latency_improves, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
 import * as policy from '/usr/libexec/podkop-tools/policy.uc';
+import * as journal from '/usr/libexec/podkop-tools/journal.uc';
 let n=0;
 function check(ok,label){if(!ok)die(label);n++;}
 let nodes=[{id:'a'},{id:'b'},{id:'c'},{id:'d'}];
@@ -79,6 +80,11 @@ check(policy.auto_selection_window('0', {...night, hour:0}, null).allowed &&
 check(latency_better(1500,800,{}) && !latency_better(1500,1400,{}),'fresh_comparison_margin');
 check(latency_improves(1500,1100,{}) && !latency_better(1500,1100,{}), 'improvement_without_absolute_ceiling');
 check(!latency_improves(200,160,{}) && !latency_improves(1000,850,{}) && !latency_improves(null,5,{}), 'both_margins_required');
+check(!latency_improves(251,201,{}) && latency_improves(250,200,{}), 'fractional_percent_margin_not_rounded_down');
+check(!latency_better(200, 200, {improvement_ms:0, improvement_percent:0}),
+    'equal_recheck_cannot_trigger_latency_switch');
+check(!latency_better(1500, -1, {}) && !latency_better(1500, null, {}),
+    'unavailable_recheck_cannot_trigger_latency_switch');
 check(type(policy.performance_better) == 'function' &&
     policy.performance_better({ delay: 200, mbps: 10 }, { delay: 300, mbps: 150 }, {}),
     'much_faster_transfer_can_justify_higher_latency');
@@ -105,6 +111,40 @@ s=selection_event(s,'d',160);check(s.preferred_id=='d' && s.origin=='external','
 s=selection_event({preferred_id:'a',selected_id:'b'},'c',200,true);
 check(s.preferred_id=='c' && s.origin=='boot_adopted_unknown','boot_does_not_overwrite_live');
 s=selection_event({preferred_id:'a',selected_id:'b',intent:{from:'b',to:'c',reason:'outage'}},'b',300,true);check(!s.intent && s.preferred_id=='a','unapplied_intent_cleared');
+// The selector may accept or reject a manual request before a receipt is saved.
+let manual_intent = { selected_id:'eu', preferred_id:'ca', origin:'best_latency', last_switch:100,
+    intent:{from:'eu', to:'renewed-ru', reason:'selected'} };
+for (let boot in [false, true]) {
+    let denied = selection_event(manual_intent, 'eu', 300, boot);
+    check(!denied.intent && denied.selected_id=='eu' && denied.preferred_id=='ca' &&
+        denied.origin=='best_latency' && denied.last_switch==100, 'rejected_manual_pick_keeps_previous_preference');
+    let confirmed = selection_event(manual_intent, 'renewed-ru', 300, boot);
+    check(!confirmed.intent && confirmed.selected_id=='renewed-ru' && confirmed.preferred_id=='renewed-ru' &&
+        confirmed.origin=='manual' && confirmed.reason=='selected', 'confirmed_manual_pick_sets_preference');
+    check(allowed_runtime_selection(countries,'eu',confirmed,guard,false,'eu')=='renewed-ru',
+        'confirmed_manual_pick_restores_excluded_server_after_restart');
+}
+s = selection_event({...manual_intent, intent:{from:'eu',to:'eu',reason:'selected'}},'eu',300);
+check(!s.intent && s.preferred_id=='eu' && s.origin=='manual',
+    'explicitly_selecting_current_reserve_makes_it_preferred');
+check(allowed_runtime_selection(countries,'eu',manual_intent,guard,false,'eu')=='eu',
+    'cold_start_does_not_replay_unconfirmed_manual_pick_of_excluded_server');
+check(allowed_runtime_selection(countries,'eu',{...manual_intent,preferred_id:'renewed-ru'},guard,false,'eu')=='eu',
+    'pending_pick_cannot_turn_an_automatic_preference_into_a_manual_restore');
+let accepted_default = {...last_manual, intent:{from:'renewed-ru',to:'eu',reason:'selected'}};
+check(allowed_runtime_selection(countries,'eu',accepted_default,guard,false,'eu')=='eu',
+    'observed_manual_target_takes_precedence_over_previous_excluded_choice');
+s = selection_event(accepted_default,'eu',300,true);
+check(!s.intent && s.selected_id=='eu' && s.preferred_id=='eu' && s.origin=='manual',
+    'confirmed_manual_default_replaces_excluded_choice');
+let restore_intent = { selected_id:'renewed-ru', preferred_id:'other-ru', origin:'best_latency',
+    intent:{from:'renewed-ru',to:'eu',reason:'restored_eligible',replace_preference:true} };
+s = selection_event(restore_intent,'eu',300,true);
+check(!s.intent && s.selected_id=='eu' && s.preferred_id=='eu' && s.origin=='restored_eligible',
+    'confirmed_eligible_restore_replaces_excluded_preference');
+s = selection_event(restore_intent,'renewed-ru',300,true);
+check(!s.intent && s.selected_id=='renewed-ru' && s.preferred_id=='other-ru' && s.origin=='best_latency',
+    'rejected_eligible_restore_preserves_original_preference');
 let auto_intent = { preferred_id: 'a', selected_id: 'a', origin: 'manual', intent: { from: 'a', to: 'b', reason: 'best_latency' } };
 s = selection_event(auto_intent, 'b', 360);
 check(s.selected_id == 'b' && s.preferred_id == 'b' && s.origin == 'best_latency' && s.reason == 'best_latency' && !s.intent,
@@ -119,4 +159,57 @@ check(s.auto_select_day == '2026-12-08' &&
     'confirmed_nightly_switch_survives_reconciliation_and_external_selection');
 check(selection_event(scheduled_intent, 'a', 360, true).auto_select_day == '2026-12-08',
     'nightly_switch_reservation_survives_uncertain_api_result');
+// The selector accepted the switch but the process exited before saving its receipt.
+let interrupted = { ...auto_intent, last_switch: 1300, transitions: [200, 700, 1300],
+    intent: { ...auto_intent.intent, at: 1999 } };
+for (let boot in [false, true]) {
+    let restored = selection_event(interrupted, 'b', 2000, boot);
+    check(restored.last_switch == 2000 && !nonemergency_allowed(restored, 2599, {}),
+        'confirmed_intent_starts_cooldown');
+    check(join(',', restored.transitions) == '700,1300,2000' &&
+        !nonemergency_allowed(restored, 2001, {cooldown_seconds:0}), 'confirmed_intent_counts_once_in_window');
+    let repeated = selection_event(restored, 'b', 2100, boot);
+    check(repeated.last_switch == 2000 && length(repeated.transitions) == 3 &&
+        nonemergency_allowed(repeated, 2600, {}), 'reconciliation_is_idempotent');
+    let rejected = selection_event(interrupted, 'a', 2000, boot);
+    check(rejected.last_switch == 1300 && nonemergency_allowed(rejected, 2000, {}),
+        'unapplied_switch_spends_no_new_transition');
+}
+for (let reason in ['outage', 'recovered_from_saved_snapshot', 'selected']) {
+    let event = selection_event({ ...interrupted, intent: { ...interrupted.intent, reason } }, 'b', 2000);
+    check(event.last_switch == 2000 && join(',',event.transitions) == '700,1300',
+        'manual_or_emergency_switch_does_not_consume_planned_quota');
+}
+let outside = selection_event(interrupted, 'd', 2000);
+check(outside.origin == 'external' && outside.last_switch == 2000 && !length(outside.transitions),
+    'unrelated_live_choice_remains_external');
+let pin = { id: 'a', deadline: 300 };
+check(journal.active_hold(pin, 'a', 299, 8700)?.until == 8701, 'hold_uses_remaining_uptime');
+check(!journal.active_hold(pin, 'b', 299, 5000) && !journal.active_hold(pin, 'a', 300, 5000),
+    'hold_ends_on_change_or_deadline');
+check(!journal.active_hold(null, 'a', 1, 1) && !journal.active_hold({id:'a',deadline:86400},'a',1,1),
+    'no_residual_hold_after_reboot_or_invalid_deadline');
+let accepted = [
+    { id: 'a', name: 'same', outbound: { server: 'secret' } },
+    { id: 'b', name: 'same', outbound: {} },
+    { id: 'c', name: 'old', outbound: {} },
+    { id: 'd', name: 'untouched', outbound: { tls: {enabled:true, server_name:''} } }
+];
+let next = [
+    { id: 'd', name: 'untouched', outbound: {tls: {enabled:true}} },
+    { id: 'b', name: 'same', outbound: {port:123} },
+    { id: 'c', name: 'new', outbound: {} },
+    { id: 'e', name: 'same', outbound: {} }
+];
+let delta = journal.changes(accepted, next, 'a');
+check(join(',', delta.added)=='same' && join(',', delta.removed)=='same' && delta.held_removed,
+    'same_label_different_ids_and_held_profile_removed');
+check(join(',', delta.changed)=='same,old → new' && index(sprintf('%J', delta), 'secret') < 0,
+    'history_compares_profiles_and_does_not_store_connections');
+check(!journal.changes(accepted, [accepted[3], accepted[2], accepted[1], accepted[0]], 'a'),
+    'order_is_not_subscription_content');
+let logbook = {};
+for (let i=0; i<36; i++) logbook=journal.append(logbook, {at:i, from:'a', to:'b'}, {at:i, ...delta});
+check(length(logbook.switches)==32 && length(logbook.changes)==8 &&
+    logbook.switches[0].at==35 && logbook.changes[7].at==28, 'bounded_recent_first_history');
 print(sprintf('%J\n',{passed:n}));

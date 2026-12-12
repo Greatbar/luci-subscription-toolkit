@@ -5,18 +5,23 @@ set -eu
 umask 077
 job=/tmp/podkop-tools/job
 exec 8>"$job/queue.lock"
-read -r total < "$job/queue.total"
 read -r deadline < "$job/deadline"
 read -r token < "$job/batch-token"
 cancel=/tmp/podkop-tools/cancel-$token
 while :; do
     [ ! -f "$cancel" ] || break
+    flock 8
     read -r uptime rest < /proc/uptime
     [ "${uptime%%.*}" -lt "$deadline" ] || break
-    flock 8
-    read -r next < "$job/queue.next"
+    # The parent can publish a longer window between claims.
+    read -r total < "$job/queue.total"
+    read -r next closed < "$job/queue.next"
+    [ -z "$closed" ] || break
     if [ "$next" -ge "$total" ] || [ -f "$cancel" ]; then
+        # No worker may claim a late refill after its peers have retired.
+        printf '%s closed\n' "$next" > "$job/queue.next"
         flock -u 8
+        echo drained
         break
     fi
     printf '%s\n' "$((next + 1))" > "$job/queue.next"

@@ -36,6 +36,13 @@ with (b/'exclusive').open('a') as f:
    if time.monotonic()>deadline:self.fail('timed out waiting for '+str(path))
    time.sleep(.02)
  def receipts(self,family):return [json.loads(p.read_text()) for p in (self.base/'scheduler').glob(family+'-*.json')]
+ def test_health_requests_checkpoint_in_long_batch(self):
+  job=self.base/'job';job.mkdir();(job/'batch-token').write_text('b'*64)
+  with (self.base/'job.lock').open('w') as mutex:
+   fcntl.flock(mutex,fcntl.LOCK_EX)
+   self.assertEqual(self.done(self.start('health'),1)['error'],'busy')
+   self.assertTrue((job/'health.request').exists())
+   self.assertFalse((self.base/'calls').exists())
  def schedule(self,hour='3',enabled='1'):
   bindir=self.root/'bin';bindir.mkdir(exist_ok=True)
   uci=bindir/'uci';uci.write_text('''#!/bin/sh

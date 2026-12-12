@@ -23,6 +23,13 @@ let rotated = { ...first, outbound: { ...first.outbound, server: incoming[1].out
 assert(reconcile(scoped, [rotated], hash)[0].id == scoped[0].id, 'same_provider_rotation_keeps_id');
 assert(reconcile(scoped, [{ ...rotated, source_key: 'second' }], hash)[0].id != scoped[0].id,
     'matching_names_from_different_providers_do_not_reuse_id');
+let twins = map(slice(previous,0,2), n => ({...n, name:'Alpha', source_key:'one'}));
+let moved = map(twins, (n,i) => ({ name:'Alpha', source_key:'one', outbound:{...n.outbound,server:'moved-'+i+'.example'} }));
+rejected(() => reconcile(twins,moved,hash), 'ambiguous_identity');
+let preview = model.preview_nodes([...twins,previous[2]],[...moved,incoming[2]]);
+assert(preview[0].id != twins[0].id && preview[1].id != twins[1].id &&
+    preview[0].id != preview[1].id && preview[2].id == previous[2].id, 'ambiguous_preview_keeps_only_unambiguous_ids');
+assert(!match(preview[0].id, /^[a-f0-9]{64}$/), 'preview_only_ids_cannot_be_applied');
 let legacy_profile = previous[0];
 let adopted = plan([legacy_profile], [{ ...first, name: legacy_profile.name }], legacy_profile.id, hash);
 assert(adopted.sources_changed && !adopted.runtime_changed && !adopted.labels_changed,
@@ -87,6 +94,26 @@ assert(length(reversed_json.nodes) == 1 && reversed_json.nodes[0].name == ru_dup
 let raw_link = proxy_uri({name:'URI profile',outbound:{type:'vless',server:incoming[0].outbound.server,server_port:443,
     uuid:parsed.nodes[0].outbound.uuid,tls:{enabled:true,utls:{enabled:true,fingerprint:'chrome'}},
     transport:{type:'ws',path:'/socket'}}});
+// The raw source and unique connection limits protect different resources.
+let large = [], links = [];
+for (let i = 0; i < 500; i++) {
+    let entry = json(sprintf('%J', profile));
+    entry.outbounds[0].settings.vnext[0].port = 10000 + i;
+    push(large, entry);
+    push(links, replace(raw_link, ':443?', ':' + (10000 + i) + '?'));
+    if (i == 127) {
+        assert(length(parse_provider(sprintf('%J', [...large, ...large])).nodes) == 128, 'duplicates_within_input_limit');
+        assert(length(parse_provider(join('\n', links)).nodes) == 128, 'links_at_server_limit');
+    }
+    if (i == 128 || i == 199 || i == 499) {
+        let code = i > 255 ? 'subscription_input_limit' : 'subscription_server_limit';
+        rejected(() => parse_provider(sprintf('%J', large)), code);
+        rejected(() => parse_provider(join('\n', links)), code);
+        rejected(() => parse_provider(b64enc(join('\n', links))), code);
+    }
+}
+assert(length(parse_provider("# ignored\n  " + raw_link + "\n").nodes) == 1, 'comments_and_whitespace');
+rejected(() => parse_provider(join("\n", map(large, () => "<html>"))), 'invalid_json');
 let other_link = replace(raw_link, '#', '&fm=masked#');
 let uri_result = parse_provider(b64enc(raw_link + '\r\n' + other_link + '\n'));
 assert(length(uri_result.nodes) == 1 && uri_result.nodes[0].name == 'URI profile' &&
@@ -185,6 +212,14 @@ let encrypted = parse_provider(sprintf('%J', [profile, ws]));
 assert(length(encrypted.nodes) == 1 && encrypted.skipped[0] == 'unsupported_vless_encryption', 'ws_encryption_is_still_required');
 let metrics = { http_code: 200, size_download: 1048576, time_starttransfer: 1, time_total: 3 };
 assert(sample(metrics, 28, 4194304, 262144, 0.5).mbps > 4, 'time_bound_partial_valid');
+let edge = { ...metrics, time_total: 1.4, time_starttransfer: 0.9 };
+let exact = sample(edge, 28, 4194304, 262144, 0.5);
+assert(exact.seconds == 0.5 && exact.mbps == 16.777216 && !exact.short_sample, 'exact_half_second_after_first_byte');
+assert(sample({...edge,time_total:1.399999}, 28, 4194304, 262144, 0.5).error == 'insufficient_sample',
+    'one_microsecond_too_short');
+for (let bad in [{time_starttransfer:null}, {time_starttransfer:-1}, {time_total:'broken'},
+    {size_download:+'broken'}, {size_download:500000.5}])
+    assert(sample({...metrics,...bad}, 0, 4194304, 262144, 0.5).error == 'invalid_sample', 'reject_invalid_curl_metrics');
 metrics.size_download = 100;
 assert(sample(metrics, 28, 4194304, 262144, 0.5).error == 'insufficient_sample', 'minimum_bytes');
 metrics.size_download = 1048576; metrics.time_total = 1.1;
@@ -212,4 +247,10 @@ for (let step=0;step<=48;step++) {
 }
 assert(model.deferred_gate(null,{started_at:now-25*3600},now,6*3600,24*3600).trigger=='series_deadline','expired_candidate_still_demands_refetch');
 assert(!model.deferred_gate(null,null,now,6*3600,24*3600).ready,'no_changes_no_apply');
+for (let item in [[6,'dns_failed'],[7,'connect_failed'],[28,'transfer_timeout'],[35,'tls_failed'],[60,'tls_failed'],[56,'transfer_failed']]) {
+    let failed = sample({ http_code: 0, size_download: 0, time_total: 1, time_starttransfer: 0 }, item[0], 4194304, 262144, 0.5);
+    assert(failed.error == item[1] && failed.curl_code == item[0] && failed.http_status == 0, 'transport_error_without_HTTP_' + item[0]);
+}
+let denied = sample({ http_code: 429 }, 0, 4194304, 262144, 0.5);
+assert(denied.error == 'unexpected_http_status' && denied.http_status == 429, 'preserve_http_status');
 print(sprintf('%J\n', { passed: count }));

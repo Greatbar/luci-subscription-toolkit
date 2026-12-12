@@ -86,7 +86,9 @@ function trim_meta(m, now, reserve) {
     // The index is bounded to 720 compact hour/size entries; no shard scan on a tick.
     let ordered = sort(keys(m.sizes), (a, b) => int(a) - int(b));
     for (let n in ordered) {
-        if ((int(n) >= current - 719 && int(n) <= current) && m.bytes + reserve <= LIMIT - META_RESERVE) continue;
+        // On boot, restored observations can be ahead of the unsynchronised clock.
+        // Query already hides future hours. Keep them within the normal size limit.
+        if (int(n) >= current - 719 && m.bytes + reserve <= LIMIT - META_RESERVE) continue;
         fs.unlink(DIR + '/' + n + '.json'); m.bytes -= m.sizes[n]; delete m.sizes[n]; changed = true;
     }
     if (changed) { m.truncated = true; m.dirty = true; }
@@ -111,6 +113,14 @@ function history_record(id, now, ok, delay, reason) {
         let m = meta();
         if ((!fs.lstat(DIR + '/meta') && length(fs.lsdir(DIR) ?? [])) || m.broken || type(m.bytes) != 'int' || m.bytes < 0 || type(m.sizes) != 'object' || length(keys(m.sizes)) > 720 || !valid_dictionary(m.ids) || !valid_order(m.order, m.ids)) { f.close(); return false; }
         if (m.hour != int(time() / 3600)) trim_meta(m, int(time()), 0);
+        if (length(keys(m.sizes)) >= 720 && m.sizes['' + int(now / 3600)] == null) {
+            // Evict the oldest shard only for newer data. Never overwrite an
+            // entire restored window with pre-NTP observations.
+            let first = sort(keys(m.sizes), (a,b) => int(a)-int(b))[0];
+            if (int(first) > int(now / 3600)) { f.close(); return false; }
+            fs.unlink(DIR + '/' + first + '.json');
+            m.bytes -= m.sizes[first]; delete m.sizes[first]; m.truncated = true;
+        }
         let slot = index(m.ids, id);
         if (slot < 0) {
             slot = index(m.ids, null);

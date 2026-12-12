@@ -8,7 +8,10 @@
       "ubus": {
         "podkop-tools": [
           "status",
+          "progress",
           "statistics",
+          "history",
+          "maintenance",
           "uptime"
         ]
       }
@@ -20,6 +23,8 @@
       "ubus": {
         "podkop-tools": [
           "best_latency_set",
+          "hold",
+          "reset_tests",
           "seed",
           "fetch",
           "apply",
@@ -29,6 +34,8 @@
           "latency",
           "service",
           "batch",
+          "quality",
+          "quality_direct",
           "cancel",
           "schedule",
           "source",

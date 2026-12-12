@@ -11,7 +11,12 @@ function E(tag, attrs={}, children=[]) {
 function walk(n) { return !n || typeof n !== 'object' ? [] : [n,...n.children.flatMap(walk)]; }
 function text(n) { return n == null ? '' : typeof n !== 'object' ? String(n) : n.children.map(text).join(' '); }
 function button(n,label) { return walk(n).find(n=>n.tag==='button' && text(n)===label); }
-function env(write=true) {
+function openInfo(card) {
+  const panel=walk(card).find(n=>n.tag==='details');
+  panel.attrs.toggle({target:{open:true}});
+  return panel;
+}
+function env(write=true,localStorage) {
   const requests=[], polls=[], modal={}, options=[];const hooks={};
   let clock=1000000;
   const state={policy:{best_latency_enabled:false},speed_bytes:4194304,speed_next_at:0,count:2,pending:true,pending_version:'c'.repeat(64),pending_confirmable:true,pending_verified_at:1000,pending_count:3,nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
@@ -19,6 +24,9 @@ function env(write=true) {
   const rpc={declare:spec=>async (...args)=>{const request={method:spec.method,args};if(spec.nobatch)request.nobatch=true;requests.push(request);if(hooks.time)hooks.time(spec.method,clock);if(hooks.request)hooks.request(spec.method,args);
     if(['latency','service','speed'].includes(spec.method)) {state.measurement={sequence:(state.measurement?.sequence||0)+1,id:args[0],kind:spec.method,ok:args[0]!==state.failId||!!state.failKind&&spec.method!==state.failKind,error:'router_busy'};if(spec.method==='speed'){state.speed_next_at=clock/1000+60;state.nodes.find(n=>n.id===args[0]).test.speed_next_at=state.speed_next_at;}}
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
+    if(spec.method==='history')return hooks.history?.() ?? {ok:true,preview_version:state.pending_version,
+      preview:{added:['Новый узел'],removed:['Старый узел'],changed:[]}};
+    if(spec.method==='progress'&&hooks.progress)return hooks.progress(...args);
     if(spec.method==='status'&&hooks.status)return hooks.status(...args);
     if(spec.method==='uptime'&&hooks.uptime)return hooks.uptime(...args);
     if(spec.method==='source_get')return hooks.sourceResult ?? {url:hooks.sourceUrl};
@@ -30,7 +38,7 @@ function env(write=true) {
     return spec.method==='status'?state:{ok:true,queued:true};}};
   const form={NamedSection:0,Flag:1,Value:2,ListValue:3,DynamicList:4,TextValue:5,
     Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},load(){return hooks.uci?.[name];},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
-  const args={E,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];if(hooks.content)hooks.content(n);}},rpc,poll:{add:f=>polls.push(f)},
+  const args={E,localStorage,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];if(hooks.content)hooks.content(n);}},rpc,poll:{add:f=>polls.push(f)},
     ui:{showModal:(title,children)=>{modal.tree=E('div',{},children);},hideModal:()=>{modal.tree=null;},addNotification(_,node){modal.notification=text(node);}},
     setTimeout:(resolve,ms)=>{clock+=ms;resolve();},Date:class extends Date {static now(){return clock;}},L:{hasViewPermission:()=>write},document:{addEventListener(){}},form};
   function load(name){return new Function(...Object.keys(args),fs.readFileSync(path.join(root,name+'.js'),'utf8'))(...Object.values(args));}
@@ -55,6 +63,20 @@ function env(write=true) {
   const start=button(root,'Запустить проверку');assert.equal(start.disabled,false);
   scope.attrs.change({target:{value:'active'}});assert.equal(start.disabled,true,'the active scope requires an active server');
   scope.attrs.change({target:{value:'all'}});assert.equal(start.disabled,false,'changing scope works without a new status');
+  // The status can advance while a native picker keeps the old cost on screen.
+  const deferred=env(), budgetView=deferred.load('dashboard'), budgetRoot=budgetView.render(await budgetView.load());
+  budgetView.tests={speed:true};budgetView.redraw();
+  budgetRoot.ownerDocument={activeElement:picker};budgetRoot.contains=el=>el===picker;
+  deferred.state.speed_bytes=16777216;
+  deferred.state.nodes.push({id:'c'.repeat(64),name:'Третий',test:{}});
+  await deferred.polls[0]();
+  budgetRoot.ownerDocument.activeElement=null;
+  assert.match(text(budgetRoot), /всего до 8 МиБ/);
+  await button(budgetRoot,'Запустить проверку').attrs.click();
+  assert.ok(!deferred.requests.some(r=>r.method==='batch'),'a stale budget cannot authorize a larger download');
+  assert.match(text(budgetRoot), /всего до 48 МиБ/);
+  await button(budgetRoot,'Запустить проверку').attrs.click();
+  assert.equal(deferred.requests.filter(r=>r.method==='batch').length,1);
   const automatic=env(), autoView=automatic.load('dashboard'), autoTree=autoView.render(await autoView.load());
   const autoCheckbox=tree=>walk(tree).find(n=>n.tag==='label'&&text(n).trim()==='Автоматический выбор сервера')?.children[0];
   assert.ok(autoCheckbox(autoTree),'the server dashboard has a checkbox for automatic selection');
@@ -86,11 +108,39 @@ function env(write=true) {
   assert.match(cards[0].attrs.class,/\bstk-server-active\b/);
   assert.ok(text(cards[0]).includes('Задержка  45 мс'));
   assert.ok(walk(tree).find(n=>n.tag==='input'&&n.attrs.type==='checkbox'&&n.attrs.checked));
+  assert.ok(!text(cards[1]).includes('Не удалось измерить скорость'),'technical details are built lazily');
+  openInfo(cards[1]);
   assert.ok(text(tree).includes('4,5 Мбит/с')); assert.ok(text(tree).includes('Швеция'));assert.ok(text(tree).includes('Не удалось измерить скорость'));
   assert.ok(text(tree).includes('<img src=x onerror=alert(1)>'));assert.ok(!JSON.stringify(tree).includes('innerHTML'));
   await button(tree,'Проверить подписку').attrs.click();assert.equal(h.requests.filter(r=>r.method!=='status').at(-1).method,'fetch');
+  const searchEnv=env(),searchView=searchEnv.load('dashboard');
+  searchEnv.state.nodes.forEach(node=>node.name+=' #');
+  const searchTree=searchView.render(await searchView.load());
+  const input=walk(searchTree).find(n=>n.attrs.id==='stk-search');
+  const allOption=()=>walk(searchTree).find(n=>n.tag==='option'&&n.attrs.value==='all');
+  for(const query of ['#','']) {
+    input.attrs.input({target:{value:query}});
+    assert.ok(walk(searchTree).includes(input),'equal search results preserve the input and cards');
+    assert.equal(text(allOption()),query?'По фильтру':'Все серверы');
+    assert.equal(button(searchTree,'Сбросить фильтры').hidden,!query);
+  }
+  assert.equal(searchEnv.requests.length,1);
+  const mismatch=env(), mv=mismatch.load('dashboard');
+  mv.render(await mv.load());
+  mismatch.hooks.history=()=>({ok:true,preview_version:'f'.repeat(64),preview:{added:['Другая версия']}});
+  await mv.confirmApply();
+  assert.ok(!mismatch.modal.tree && /изменилась/i.test(mismatch.modal.notification),'never confirm a mismatched preview');
+  mismatch.hooks.history=()=>({ok:false});
+  await mv.confirmApply();
+  assert.ok(!mismatch.modal.tree && /состав/i.test(mismatch.modal.notification));
+  mismatch.hooks.history=()=>({ok:true,conflict:{added:['Одинаковое'],removed:['Одинаковое'],changed:[]}});
+  await mv.inspect(true);
+  assert.match(text(mismatch.modal.tree),/неоднозначно.*Добавлены.*Одинаковое.*Удалены.*Одинаковое/i);
+  assert.equal(button(mismatch.modal.tree,'Применить'),undefined);
   const beforeConfirm=h.requests.length;
-  await button(tree,'Применить изменения').attrs.click();assert.ok(h.modal.tree);assert.equal(h.requests.length,beforeConfirm,'fresh candidate needs no further download');
+  await button(tree,'Применить изменения').attrs.click();assert.ok(h.modal.tree);
+  assert.deepEqual(h.requests.slice(beforeConfirm).map(r=>r.method),['history'],'preview uses the local candidate without downloading');
+  assert.match(text(h.modal.tree),/Добавлены.*Новый узел.*Удалены.*Старый узел/);
   assert.ok(!text(h.modal.tree).includes(h.state.pending_version));
   assert.ok(text(h.modal.tree).includes('Серверов 3')&&text(h.modal.tree).includes(new Date(1000000).toLocaleString('ru-RU')));
   h.state.pending_version='d'.repeat(64);await h.polls[0]();
@@ -117,7 +167,9 @@ function env(write=true) {
   h.hooks.request=kind=>{if(kind==='fetch')Object.assign(h.state,{pending_stale:false,pending_confirmable:true,pending_version:refreshed,pending_count:4,pending_verified_at:1100});};
   const beforeRefresh=h.requests.length;
   await button(tree,'Применить изменения').attrs.click();
-  assert.deepEqual(h.requests.slice(beforeRefresh).filter(r=>r.method!=='status').map(r=>r.method),['fetch']);
+  assert.deepEqual(h.requests.slice(beforeRefresh).filter(r=>r.method!=='status').map(r=>r.method),['fetch','history']);
+  assert.match(text(h.modal.tree),/версия подписки изменилась/i);
+  assert.match(text(h.modal.tree),/Новый узел/);
   assert.ok(text(h.modal.tree).includes('Серверов 4')&&text(h.modal.tree).includes(new Date(1100000).toLocaleString('ru-RU')));
   h.hooks.request=(kind,args)=>{if(kind==='apply_prepared'){
     assert.notEqual(args[1],applyRequestId);
@@ -168,10 +220,25 @@ function env(write=true) {
   h.state.pending_confirmable=false;
   h.hooks.request=kind=>{if(kind==='fetch')h.state.fetch_error='subscription_unavailable_or_invalid';};
   await button(tree,'Применить изменения').attrs.click();assert.equal(h.modal.tree,null);assert.match(h.modal.notification,/скачать|загрузить/i);
+  for (const [error,description] of [['subscription_server_limit',/128 уникальных серверов/],
+                                     ['subscription_input_limit',/256 исходных записей/],
+                                     ['body_too_large',/2 МиБ/]]) {
+    h.hooks.request=kind=>{if(kind==='fetch')h.state.fetch_error=error;};
+    await button(tree,'Применить изменения').attrs.click();
+    assert.equal(h.modal.tree,null);
+    assert.match(h.modal.notification,description);
+    assert.match(text(tree),description);
+  }
   h.hooks.request=kind=>{if(kind==='fetch')Object.assign(h.state,{fetch_error:null,pending:false});};
   await button(tree,'Применить изменения').attrs.click();assert.equal(h.modal.tree,null);assert.match(h.modal.notification,/нет изменений/i);
   h.state.pending=false;await h.polls[0]();
   assert.ok(!text(tree).includes('Подписка изменилась во время проверки'),'hide the notice after the candidate disappears');
+  h.hooks.request=kind=>{if(kind==='fetch')h.state.fetch_error='body_too_large';};
+  await button(tree,'Проверить подписку').attrs.click();
+  const summary=()=>text(walk(tree).find(n=>n.attrs?.['aria-label']==='Сводка'));
+  assert.match(summary(),/Ошибка загрузки.*2 МиБ/);
+  assert.doesNotMatch(summary(),/Нет изменений/);
+  h.state.fetch_error=null;await h.polls[0]();
   delete h.hooks.request;
   // A whole list uses one backend request and keeps independent metrics.
   h.requests.length=0;h.state.failId='a'.repeat(64);
@@ -180,6 +247,7 @@ function env(write=true) {
   assert.equal(batches.length,1,'one batch RPC per list');
   assert.deepEqual(batches[0].args.slice(0,2),[h.state.nodes.map(n=>n.id),['latency','service']]);
   assert.ok(text(tree).includes('Telegram Web'));assert.ok(text(tree).includes('Проверено 2 из 2'));
+  openInfo(walk(tree).find(n=>n.tag==='article'));
   assert.ok(text(tree).includes('Роутер выполняет другое задание'));assert.ok(text(tree).includes('4,5 Мбит/с'));
   assert.ok(!h.requests.some(r=>['select','apply','fetch','seed','latency','service'].includes(r.method)));
   h.state.failId=null;
@@ -218,11 +286,14 @@ function env(write=true) {
   assert.ok(text(qt).includes('380 мс'));
   assert.ok(!walk(qt).some(n=>n.tag==='progress'));
   assert.equal(quick.modal.tree,undefined);
-  // A click starts one speed batch with the refreshed traffic cap.
+  // Never increase the traffic cap beyond the amount displayed before a click.
   v.tests={speed:true};h.requests.length=0;
   h.hooks.request=kind=>{if(kind==='status')h.state.speed_bytes=5000000;};
   await button(tree,'Запустить проверку').attrs.click();
   assert.equal(h.modal.tree,null);
+  assert.equal(h.requests.filter(r=>r.method==='batch').length,0);
+  assert.match(text(tree), /Лимит трафика увеличился/);
+  await button(tree,'Запустить проверку').attrs.click();
   assert.equal(h.requests.filter(r=>r.method==='batch').length,1);
   assert.equal(h.requests.find(r=>r.method==='batch').args[2],5000000);
   // Missing cap still blocks speed at dispatch.
@@ -238,8 +309,8 @@ function env(write=true) {
   assert.ok(text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('короткая выборка'));
   h.state.nodes[0].test.speed_stale=true;h.state.nodes[0].test.latency_stale=true;h.state.nodes[0].test.latency_at=1;
   await h.polls[0]();assert.ok(!text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('Устарела'));
-  h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?'].includes(text(n))).every(n=>n.disabled));
-  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?'].includes(text(n))).every(n=>n.disabled));
+  h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
+  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
   assert.equal(autoCheckbox(rt).disabled,true,'read-only users cannot change the selection mode');
   const reports=[];
   ro.hooks.uptime=(start,end)=>new Promise((resolve,reject)=>reports.push({start,end,resolve,reject}));
@@ -301,6 +372,283 @@ function env(write=true) {
   assert.equal(cancel.requests.filter(r=>r.method==='cancel').length,1);
   assert.equal(cancel.requests.filter(r=>r.method==='batch').length,1);
   assert.ok(cv.progress.message.includes('остановлена'));
+  // The token still controls a running batch after a transient RPC failure.
+  const interrupted=env(), iv=interrupted.load('dashboard'), it=iv.render(await iv.load());
+  let misses=0;
+  interrupted.hooks.status=token=>{
+    if(!token)return interrupted.state;
+    if(++misses===1)throw new Error('timeout');
+    if(misses===2)return {};
+    if(misses===3){
+      assert.ok(button(it,'Остановить'),'stop control survives lost status');
+      button(it,'Остановить').attrs.click();
+      interrupted.state.batch.state='running';
+    } else interrupted.state.batch.state='cancelled';
+    return interrupted.state;
+  };
+  await button(it,'Запустить проверку').attrs.click();
+  const dispatched=interrupted.requests.filter(r=>r.method==='batch');
+  assert.equal(dispatched.length,1);
+  assert.deepEqual(interrupted.requests.filter(r=>r.method==='cancel').map(r=>r.args),[[dispatched[0].args[3]]],
+    'transient failure must preserve cancellation for the original token');
+  assert.match(text(it),/остановлена/);
+  const lostReply=env(), launchReplyView=lostReply.load('dashboard');launchReplyView.render(await launchReplyView.load());
+  lostReply.hooks.request=(kind,args)=>{
+    if(kind==='batch'){
+      lostReply.state.batch={token:args[3],state:'finished',done:2,total:2};
+      throw new Error('RPC connection lostReply');
+    }
+  };
+  await launchReplyView.runTests(lostReply.state.nodes.map(n=>n.id),['latency']);
+  assert.equal(lostReply.requests.filter(r=>r.method==='batch').length,1);
+  assert.match(launchReplyView.progress.message,/завершена/);
+  // Compact polling must not rebuild every server card for a progress counter.
+  const compact=env(), compactView=compact.load('dashboard');
+  compact.state.progress_supported=true;
+  const compactTree=compactView.render(await compactView.load());
+  let runs=0, firstCard, midway, repeated;
+  compact.hooks.progress=token=>{
+    runs++;
+    const card=walk(compactTree).find(n=>n.tag==='article');
+    if(runs===1)firstCard=card;
+    if(runs===2)midway={card,label:text(compactTree),bar:walk(compactTree).find(n=>n.tag==='progress')};
+    if(runs===3)repeated=walk(compactTree).find(n=>n.tag==='progress');
+    return {batch:{token,state:runs<3?'running':'finished',done:runs<3?1:2,total:2}};
+  };
+  await compactView.runTests(compact.state.nodes.map(n=>n.id),['speed']);
+  assert.match(midway.label,/Проверено 1 из 2/);
+  assert.equal(midway.bar.attrs.value,1);
+  assert.equal(midway.card,firstCard,'compact speed updates preserve server cards');
+  assert.equal(repeated,midway.bar,'an identical receipt leaves the progress bar untouched');
+  assert.match(text(compactTree),/Проверено 2 из 2/);
+  // A latency result may arrive before the first server finishes its other tests.
+  const live=env(), liveView=live.load('dashboard');
+  live.state.progress_supported=true;
+  const liveTree=liveView.render(await liveView.load()), seen=[];
+  const pollTimes=[];
+  live.hooks.time=(kind,at)=>{if(kind==='progress')pollTimes.push(at);};
+  live.hooks.progress=token=>{
+    seen.push(walk(liveTree).find(n=>n.tag==='article'));
+    const latency=seen.length>1 ? {[live.state.nodes[0].id]:123} : {};
+    return {batch:{token,state:seen.length<4?'running':'finished',done:0,total:2,latency}};
+  };
+  await liveView.runTests(live.state.nodes.map(n=>n.id),['latency','service']);
+  assert.deepEqual(pollTimes.map(t=>t-pollTimes[0]),[0,600,1000,2000],'extra compact latency poll before the normal cadence');
+  assert.match(text(seen[1]),/Проверяется/);
+  assert.match(text(seen[2]),/123 мс/);
+  assert.equal(seen[3],seen[2],'identical compact latency results do not replace the cards');
+  const receipts=env(), receiptsView=receipts.load('dashboard'), receiptsTree=receiptsView.render(await receiptsView.load());
+  receipts.state.progress_supported=true;
+  receipts.hooks.progress=token=>({batch:{token,state:'finished',done:2,total:2}});
+  receipts.hooks.status=token=>{
+    if(token)Object.assign(receipts.state.batch,{successful:0,skipped:2,failed:0,remaining:0,
+      errors:Object.fromEntries(receipts.state.nodes.map(n=>[n.id,{speed:'speed_cooldown'}]))});
+    return receipts.state;
+  };
+  await receiptsView.runTests(receipts.state.nodes.map(n=>n.id),['speed']);
+  const receiptCalls=receipts.requests.filter(r=>r.method==='progress'||r.method==='status'&&r.args[0]);
+  assert.deepEqual(receiptCalls.map(r=>r.method),['progress','status'],'a full refresh follows a terminal receipt');
+  assert.match(text(receiptsTree),/Пропущено: 2/);
+  assert.doesNotMatch(text(receiptsTree),/Проверено 2 из 2/,'skipped probes cannot be reported as measured');
+  const previous=walk(receiptsTree).find(n=>n.tag==='article');
+  assert.match(text(previous),/Пропущен.*4,5 Мбит\/с/,'previous speed is not a new sample');
+  receipts.hooks.status=token=>{
+    if(token)Object.assign(receipts.state.batch,{successful:1,skipped:0,failed:1,remaining:2,state:'failed',error:'batch_timeout'});
+    return receipts.state;
+  };
+  await receiptsView.runTests(receipts.state.nodes.map(n=>n.id),['latency','service']);
+  assert.match(text(receiptsTree),/Успешно: 1.*Ошибок: 1.*Не запущено: 2/);
+  assert.doesNotMatch(text(receiptsTree),/batch_timeout/);
+  const retry=env(), retryView=retry.load('dashboard'), retryTree=retryView.render(await retryView.load());
+  const retryIds=retry.state.nodes.map(n=>n.id), firstId=retryIds[0];
+  retry.hooks.status=token=>{
+    if(token)retry.state.batch.errors={[firstId]:{latency:'transfer_timeout'}};
+    return retry.state;
+  };
+  await retryView.runTests(retryIds,['latency']);
+  openInfo(walk(retryTree).find(n=>n.tag==='article'));
+  assert.match(text(retryTree),/Истекло время ожидания данных/);
+  retry.hooks.status=token=>{
+    if(token){
+      Object.assign(retry.state.nodes[0].test,{latency:55,latency_http_status:204});
+      Object.assign(retry.state.batch,{state:'failed',error:'batch_timeout',done:1,successful:1,
+        remaining:1,latency:{[firstId]:55},errors:{}});
+    }
+    return retry.state;
+  };
+  await retryView.runTests(retryIds,['latency']);
+  assert.match(text(retryTree),/55 мс.*HTTP 204/);
+  assert.doesNotMatch(text(retryTree),/Истекло время ожидания данных/,'new success in a partial batch replaces the old failure');
+  const details=env(),dv=details.load('dashboard');
+  const sample=details.state.nodes[0].test;
+  Object.assign(sample,{latency_method:'isolated',latency_at:300,at:400,speed_stale:true,speed_expired:true,
+    service:{ok:false,error:'tls_failed',curl_code:35,http_status:0,at:500}});
+  details.state.control={ok:true,at:600,delay:127};
+  details.state.policy.auto_select_hour='4';
+  const detailsTree=dv.render(await dv.load());
+  const info=walk(detailsTree).find(n=>n.tag==='article');
+  openInfo(info);
+  const stamp=seconds=>new Date(seconds*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+  for(const time of [300,400,500])assert.ok(text(info).includes(stamp(time)), 'each test has its own timestamp');
+  assert.match(text(info),/HTTPS GET/); assert.match(text(info),/TLS/); assert.match(text(info),/curl 35/);
+  assert.doesNotMatch(text(info),/HTTP 0/);
+  assert.match(text(info),/4,5 Мбит\/с.*устарел/);
+  assert.ok(text(detailsTree).includes('127 мс')&&text(detailsTree).includes(stamp(600)));
+  assert.doesNotMatch(text(info),/127 мс/,'control observation must stay separate');
+  button(detailsTree,'?').attrs.click();
+  assert.match(text(details.modal.tree),/04:00–04:59/);
+  const quality=env(), q=quality.load('dashboard');
+  quality.state.speed_bytes=16777216;
+  quality.state.quality_upload_enabled=true;
+  const qualityTree=q.render(await q.load());
+  walk(qualityTree).find(n=>n.attrs.id==='stk-search').attrs.input({target:{value:'no matching servers'}});
+  assert.match(text(qualityTree),/К проверке 0 из 2/,'server filter excludes all batch targets');
+  const startQuality=()=>button(qualityTree,'Сравнить каналы').attrs.click();
+  startQuality();
+  assert.match(text(quality.modal.tree),/24 МиБ/);assert.match(text(quality.modal.tree),/2 МиБ/);
+  assert.equal(quality.requests.filter(r=>r.method==='quality').length,0,'opening the panel does not start a transfer');
+  button(quality.modal.tree,'Отмена').attrs.click();
+  assert.equal(quality.modal.tree,null);
+  startQuality();
+  quality.state.nodes[0].selected=false;quality.state.nodes[1].selected=true;
+  await button(quality.modal.tree,'Начать диагностику').attrs.click();
+  assert.equal(quality.requests.filter(r=>r.method==='quality').length,0,'a new active server needs new consent');
+  startQuality();
+  assert.doesNotMatch(text(quality.modal.tree),/длинная загрузка/,'legacy backend');
+  const uploadChoice=walk(quality.modal.tree).find(n=>n.attrs.type==='checkbox');
+  assert.ok(!uploadChoice.attrs.checked,'upload is opt-in');
+  uploadChoice.checked=true;
+  quality.hooks.request=(kind,args)=>{
+    if(kind==='quality'){
+      const data={at:700,ping:{avg_ms:32,jitter_ms:3,loss_pct:0,loaded_ms:86,loaded_samples:2},
+        direct:{delay_ms:81,mbps:72,samples:3,min_mbps:62,max_mbps:74,short_samples:1,upload_mbps:9},
+        proxy:{delay_ms:145,samples:0,error:'connect_failed',upload_error:'upload_failed'}};
+      quality.state.batch={kind,token:args[1],state:'finished',done:1,total:1,quality:data};
+      quality.state.quality=data;
+    }
+  };
+  await button(quality.modal.tree,'Начать диагностику').attrs.click();
+  const qualityRPC=quality.requests.filter(r=>r.method==='quality');
+  assert.equal(qualityRPC.length,1);assert.match(qualityRPC[0].args[1],/^[a-f0-9]{64}$/);
+  assert.deepEqual(qualityRPC[0].args,[quality.state.nodes[1].id,quality.state.batch.token,16777216,true]);
+  assert.match(text(qualityTree),/72 Мбит\/с/);assert.match(text(qualityTree),/9 Мбит\/с/);
+  assert.match(text(qualityTree),/86 мс/);assert.match(text(qualityTree),/0 %/);assert.match(text(qualityTree),/3 мс/);
+  assert.doesNotMatch(text(qualityTree),/connect_failed|upload_failed|NaN/);
+  assert.doesNotMatch(text(qualityTree),/Серия неполная|По одному замеру|различалась вдвое|с тайм-аутом/);
+  quality.state.quality.proxy={samples:2,planned:3,mbps:12,min_mbps:8,max_mbps:16,wide_spread:true,
+    time_limited_samples:1,error:'transfer_timeout'};
+  await quality.polls[0]();
+  assert.match(text(qualityTree),/8–16 Мбит\/с.*2 из 3.*Учтено загрузок с тайм-аутом 1/);
+  assert.match(text(qualityTree),/Серия неполная.*Скорость различалась вдвое или больше/);
+  assert.doesNotMatch(text(qualityTree),/По одному замеру/);
+  quality.state.quality.proxy={samples:1,planned:3,mbps:8,aggregate_mbps:8,wide_spread:false,
+    time_limited_samples:0,error:'connect_failed'};
+  await quality.polls[0]();
+  assert.match(text(qualityTree),/Загрузка 8 Мбит\/с.*1 из 3.*Серия неполная.*По одному замеру нельзя оценить разброс/);
+  assert.doesNotMatch(text(qualityTree),/различалась вдвое|с тайм-аутом|По сумме байтов/);
+  quality.state.quality.stale=true; await quality.polls[0]();
+  assert.doesNotMatch(text(qualityTree),/72 Мбит\/с/,'old result cannot be attributed to another profile');
+  assert.ok(button(rt,'Сравнить каналы').disabled);
+  quality.state.quality_long_supported=true;
+  const longChoice=()=>walk(quality.modal.tree).find(n=>n.tag==='label'&&text(n).includes('Одна длинная')).children[0];
+  const chooseLong=()=>{
+    const choice=longChoice();
+    assert.ok(!choice.checked,'long transfers require fresh consent');
+    choice.checked=true;choice.attrs.change({target:choice});
+  };
+  startQuality();
+  assert.match(text(quality.modal.tree),/три загрузки по 4 МиБ/);
+  chooseLong();
+  assert.match(text(quality.modal.tree),/одну загрузку до 8 МиБ/);
+  assert.match(text(quality.modal.tree),/16 МиБ/);
+  quality.state.quality_long_supported=false;
+  await button(quality.modal.tree,'Начать диагностику').attrs.click();
+  assert.equal(quality.requests.filter(r=>r.method==='quality').length,1,'never silently revert the plan');
+  quality.state.quality_long_supported=true;
+  quality.state.speed_bytes=1048576;
+  startQuality();chooseLong();
+  assert.match(text(quality.modal.tree),/одну загрузку до 3 МиБ/);
+  assert.match(text(quality.modal.tree),/6 МиБ/);
+  quality.state.speed_bytes=4194304;
+  await button(quality.modal.tree,'Начать диагностику').attrs.click();
+  assert.equal(quality.requests.filter(r=>r.method==='quality').length,1,'changed cap must block dispatch');
+  quality.hooks.request=(kind,args)=>{
+    if(kind!=='quality')return;
+    const direct=args[4] ? {mbps:280,samples:1,planned:1,short_samples:1,aggregate_mbps:280,total_bytes:8388608,body_seconds:0.24}
+      : {mbps:182.6,samples:3,planned:3,short_samples:3,aggregate_mbps:153.4,total_bytes:12582912,body_seconds:0.656};
+    const data={at:701,extended:args[4],direct,proxy:{error:'connect_failed',samples:0},ping:{loaded_samples:1}};
+    quality.state.batch={kind,token:args[1],state:'finished',done:1,total:1,quality:data};
+    quality.state.quality=data;
+  };
+  startQuality();chooseLong();
+  await button(quality.modal.tree,'Начать диагностику').attrs.click();
+  assert.deepEqual(quality.requests.filter(r=>r.method==='quality').at(-1).args.slice(2),[4194304,false,true]);
+  assert.match(text(qualityTree),/280 Мбит\/с/);
+  assert.match(text(qualityTree),/1 из 1/);
+  assert.match(text(qualityTree),/По одному замеру нельзя оценить разброс/);
+  assert.doesNotMatch(text(qualityTree),/Серия неполная/);
+  assert.doesNotMatch(text(qualityTree),/медиана|из 3|сумм/);
+  assert.match(text(qualityTree),/короче 0,5 с/);
+  startQuality();
+  assert.ok(!longChoice().checked);
+  await button(quality.modal.tree,'Начать диагностику').attrs.click();
+  assert.deepEqual(quality.requests.filter(r=>r.method==='quality').at(-1).args.slice(2),[4194304,false,false]);
+  assert.match(text(qualityTree),/медиана.*182,6 Мбит\/с.*153,4 Мбит\/с/);
+  assert.match(text(qualityTree),/короче 0,5 с/);
+  assert.match(text(qualityTree),/3 из 3/);
+  const directButton='Проверить напрямую';
+  assert.ok(!button(qualityTree,directButton),'legacy backend has no direct probe');
+  const raw=env(), directView=raw.load('dashboard');
+  raw.state.quality_direct_supported=true;
+  const directTree=directView.render(await directView.load());
+  walk(directTree).find(n=>n.attrs.id==='stk-search').attrs.input({target:{value:'no matching servers'}});
+  assert.match(text(directTree),/К проверке 0 из 2/,'filter excludes active from batch scope only');
+  const openDirect=()=>button(directTree,directButton).attrs.click();
+  const confirmDirect=()=>button(raw.modal.tree,'Начать замер').attrs.click();
+  const launches=()=>raw.requests.filter(r=>r.method==='quality_direct'||r.method==='quality');
+  openDirect();
+  assert.match(text(raw.modal.tree),/4 МиБ.*0,5 с.*28 МиБ.*32 МиБ/);
+  assert.equal(launches().length,0);
+  button(raw.modal.tree,'Отмена').attrs.click();
+  assert.equal(launches().length,0);
+  for(const field of ['quality_direct_supported','speed_bytes','selection']){
+    openDirect();
+    if(field==='selection')raw.state.nodes.forEach(n=>n.selected=!n.selected);
+    else raw.state[field]=field==='speed_bytes'?8388608:false;
+    await confirmDirect();
+    assert.equal(launches().length,0,'changed '+field+' blocks direct transfer');
+    raw.state.quality_direct_supported=true;raw.state.speed_bytes=4194304;
+    raw.state.nodes.forEach((n,i)=>n.selected=i===0);
+    await raw.polls[0]();
+  }
+  const firstAttempt={bytes:4194304,seconds:0.1,mbps:335.54,short_sample:true,limit:'bytes'};
+  raw.hooks.request=(kind,args)=>{
+    if(kind!=='quality_direct')return;
+    const data={at:702,direct_only:true,id:args[0],direct:{samples:2,attempts:[firstAttempt,
+      {bytes:29360128,seconds:0.3,mbps:782.94,short_sample:true,limit:'bytes'}],aggregate_mbps:671.09,wide_spread:true}};
+    raw.state.batch={kind:'quality',token:args[1],state:'finished',done:1,total:1,quality:data};
+    raw.state.quality=data;
+    throw new Error('lost reply');
+  };
+  openDirect();await confirmDirect();
+  assert.equal(launches().length,1,'no retry after lost reply');
+  assert.equal(launches()[0].method,'quality_direct');
+  assert.deepEqual(launches()[0].args,[raw.state.nodes[0].id,raw.state.batch.token,4194304,33554432]);
+  assert.match(text(directTree),/335,5 Мбит\/с.*4 МиБ за 100 мс.*782,9 Мбит\/с.*28 МиБ за 300 мс/);
+  assert.match(text(directTree),/671,1 Мбит\/с/);
+  assert.match(text(directTree),/короче 0,5 с/);
+  assert.match(text(directTree),/вдвое или больше/);
+  raw.state.quality.direct={samples:1,attempts:[firstAttempt,{error:'transfer_timeout'}],error:'transfer_timeout'};
+  await raw.polls[0]();
+  assert.match(text(directTree),/335,5 Мбит\/с.*Истекло время ожидания данных/);
+  assert.doesNotMatch(text(directTree),/671,1 Мбит|transfer_timeout|NaN/);
+  raw.state.quality.direct={samples:1,attempts:[{bytes:3145728,seconds:6,mbps:4.19,limit:'time'}]};
+  await raw.polls[0]();
+  assert.match(text(directTree),/3 МиБ за 6.?000 мс.*тайм-аут/);
+  assert.doesNotMatch(text(directTree),/Загрузка 2|короче 0,5 с/);
+  raw.state.quality.direct={error:'probe_start_failed'};
+  await raw.polls[0]();
+  assert.match(text(directTree),/Не удалось запустить проверку/);
   // Compatibility is per operation: an unknown version or unavailable generator
   // must not disable subscription fetch, Selector switching or measurements.
   const compatibility=env(), compatibilityView=compatibility.load('dashboard');
@@ -401,6 +749,8 @@ function env(write=true) {
     select.attrs.change({target:{value}});
   };
   chooseSort('latency');
+  assert.equal(cardNames()[0],'№2 Лучший сервер','active pin wins until disabled');
+  walk(sorterTree).find(n=>n.attrs.id==='stk-pin').attrs.change({target:{checked:false}});
   assert.deepEqual(cardNames(),['№3 Лучший сервер','№2 Лучший сервер','Устаревший','№1 Лучший сервер'],
     'duplicate server labels retain their MAIN numbers when sorted within groups');
   chooseSort('speed');
@@ -437,6 +787,255 @@ function env(write=true) {
   mirror.state.nodes=[b,shared];b.source_group=1;
   await mirror.polls[0]();
   assert.ok(button(mirrorTree,'Запустить проверку').disabled,'a shared mirror never validates a recycled source number');
+  // Browser-local preferences and selection survive redraws, unlike transient DOM checkboxes.
+  const savedMarks=new Map(), storage={getItem:k=>savedMarks.get(k),setItem:(k,v)=>savedMarks.set(k,v)};
+  const list=env(true,storage);
+  const local=(letter,name,latency,test={})=>({id:letter.repeat(64),name,source_group:1,
+    test:{latency_method:'isolated',latency,latency_at:900,latency_stale:false,...test}});
+  const alpha={...local('1','[SE] Альфа',60),selected:true};
+  const beta={...local('2','🇱🇻 Бета',20,{short_sample:true,mbps:480,at:990}),source_group:2};
+  const activeError=local('3','[DE] Гамма',null,{latency_error:'tls_failed',latency_ok_at:700});
+  const inactive=local('4','Дельта',1,{latency_stale:true,latency_expired:true});
+  const clash=local('5','Эпсилон',2,{latency_method:'clash'});
+  const spare=local('6','[SE] Зета',36),skip=local('7','[SE] Тета',3);
+  list.state.nodes=[inactive,beta,activeError,alpha,clash,spare,skip];
+  const lv=list.load('dashboard'), lt=lv.render(await lv.load());
+  const byClass=(tree,key)=>walk(tree).filter(n=>n.attrs?.class?.split(' ').includes('stk-'+key));
+  const selectControl=(key,value)=>walk(lt).find(n=>n.attrs.id==='stk-'+key).attrs.change({target:{value}});
+  const check=(node,checked)=>node.attrs.change({target:{checked}});
+  const forServer=(key,name)=>byClass(lt,key).find(n=>n.attrs['aria-label'].includes(name));
+  const pick=name=>check(forServer('pick',name),true);
+  const card=name=>byClass(lt,'server').find(n=>text(n).includes(name));
+  const batchesOf=run=>run.requests.filter(r=>r.method==='batch').map(r=>r.args.slice(0,3));
+  // The source filter and the scope picker use the same ordinal. Neither may
+  // silently follow a different set of IDs when subscription order changes.
+  for (const partial of [false,true]) {
+    const filter=env(), view=filter.load('dashboard');
+    filter.state.nodes=[alpha,beta,spare];
+    const tree=view.render(await view.load());
+    const choose=()=>walk(tree).find(n=>n.attrs.id==='stk-source-filter').attrs.change({target:{value:'1'}});
+    view.tests={speed:true};choose();
+    const launch=button(tree,'Запустить проверку');
+    assert.match(text(tree),/всего до 8 МиБ/);
+    filter.state.nodes=partial?[alpha,beta,skip]:[...filter.state.nodes].map(n=>({...n,source_group:3-n.source_group}));
+    await filter.polls[0]();
+    assert.ok(button(tree,'Запустить проверку').disabled,'recycled source filter requires reselection');
+    assert.ok(button(tree,'Выбрать тройку').disabled);
+    await launch.attrs.click();
+    assert.equal(batchesOf(filter).length,0);
+    choose();
+    await button(tree,'Запустить проверку').attrs.click();
+    assert.deepEqual(batchesOf(filter)[0][0],partial?[alpha.id,skip.id]:[beta.id]);
+  }
+  {
+    const h=env(), view=h.load('dashboard');
+    h.state.nodes=[alpha,beta,spare];
+    const tree=view.render(await view.load());
+    const source=()=>walk(tree).find(n=>n.attrs.id==='stk-test-scope');
+    source().attrs.change({target:{value:'source-1'}});
+    h.state.nodes=[alpha,beta,skip];
+    await h.polls[0]();
+    assert.ok(button(tree,'Выбрать тройку').disabled,'changed membership disables shortlist too');
+    source().attrs.change({target:{value:'source-1'}});
+    assert.ok(!button(tree,'Выбрать тройку').disabled);
+    button(tree,'Выбрать тройку').attrs.click();
+    assert.deepEqual([...view.picks],[skip.id,alpha.id],'shortlist respects the chosen subscription');
+  }
+  // Two open tabs can edit different fields of the same mark before either
+  // receives the other's storage event. The final preflight also rereads marks.
+  {
+    const events=new EventTarget(),saved=new Map(),api={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)};
+    const tabs=env(true,api), first=tabs.load('dashboard'),second=tabs.load('dashboard');
+    const originalWindow=globalThis.window;
+    globalThis.window=events;
+    try {
+      first.render(await first.load());
+      const tree=second.render(await second.load());
+      const [one,two]=tabs.state.nodes;
+      first.setMark(one,'exclude',true);
+      second.setMark(one,'favorite',true);
+      second.setMark(two,'alias','Вторая вкладка');
+      const reopened=tabs.load('dashboard');
+      reopened.render(await reopened.load());
+      assert.equal(reopened.marks.get(one.id).exclude,true,'star must not erase a concurrent exclusion');
+      assert.equal(reopened.marks.get(one.id).favorite,true);
+      first.setMark(two,'exclude',true);
+      assert.equal(first.serverName(two),'Вторая вкладка');
+      await button(tree,'Запустить проверку').attrs.click();
+      assert.equal(batchesOf(tabs).length,0,'exclusion before dispatch requires a new review');
+      assert.ok(button(tree,'Запустить проверку').disabled);
+      first.setMark(one,'exclude',false);
+      events.dispatchEvent(Object.assign(new Event('storage'),{key:[...saved.keys()][0]}));
+      assert.match(text(tree),/К проверке 1 из 2/);
+      await button(tree,'Запустить проверку').attrs.click();
+      assert.deepEqual(batchesOf(tabs)[0][0],[one.id]);
+    } finally {
+      if(originalWindow===undefined)delete globalThis.window;
+      else globalThis.window=originalWindow;
+    }
+  }
+  assert.equal(byClass(lt,'server').length,7);
+  assert.match(text(byClass(lt,'server')[0]),/Альфа/,'pin also brings the active subscription first');
+  assert.match(text(card('Гамма')),/Замер не удался.*Успех · 5 мин назад/);
+  assert.match(text(card('Бета')),/короткая выборка.*Успех · только что/);
+  forServer('star','Бета').attrs.click();
+  const betaPanel=openInfo(card('Бета'));
+  byClass(betaPanel,'alias')[0].attrs.click();
+  walk(list.modal.tree).find(n=>n.tag==='input').value='  <b>Другой</b>  ';
+  button(list.modal.tree,'Сохранить название').attrs.click();
+  assert.ok(walk(lt).some(n=>n.tag==='h5'&&text(n)==='<b>Другой</b>'&&n.textNodes));
+  assert.match(text(card('Другой')),/В подписке · 🇱🇻 Бета/);
+  check(byClass(openInfo(card('Тета')),'exclude')[0],true);
+  const restoredList=list.load('dashboard'),fresh=restoredList.render(await restoredList.load());
+  assert.equal(byClass(fresh,'star').filter(n=>n.attrs['aria-pressed']==='true').length,1);
+  assert.match(text(fresh),/Другой/);
+  assert.match(text(fresh),/Вне групповых замеров/);
+  selectControl('source-filter','2');
+  assert.equal(byClass(lt,'server').length,2);
+  assert.match(text(card('Альфа')),/Вне фильтра/);
+  assert.match(text(lt),/К проверке 1 из 7/);
+  selectControl('source-filter','');
+  selectControl('country','LV');
+  assert.match(text(lt),/К проверке 1 из 7/);
+  selectControl('country','SE');
+  assert.match(text(lt),/К проверке 2 из 7/,'excluded profiles are omitted from bulk checks');
+  selectControl('country','');
+  selectControl('availability','error');
+  assert.match(text(lt),/К проверке 1 из 7/);
+  assert.ok(card('Гамма'));
+  selectControl('availability','unknown');
+  assert.ok(card('Дельта')&&!card('Гамма'));
+  selectControl('availability','');
+  const search=value=>walk(lt).find(n=>n.attrs.id==='stk-search').attrs.input({target:{value}});
+  search('ДРУГОЙ');assert.match(text(lt),/К проверке 1 из 7/);
+  search('Бета');assert.match(text(lt),/К проверке 1 из 7/);
+  search('');
+  pick('Гамма');pick('Другой');
+  selectControl('view','table');
+  assert.equal(byClass(lt,'list').length,2);
+  assert.match(text(byClass(lt,'compare')[0]),/короткая выборка/);
+  check(walk(lt).find(n=>n.attrs.id==='stk-favorites'),true);
+  assert.match(text(lt),/Отмечено 2 · вне фильтра 1/);
+  selectControl('server-sort','latency');
+  await list.polls[0]();
+  assert.equal(byClass(lt,'compare').length,1);
+  assert.equal(list.requests.filter(r=>r.method!=='status').length,0);
+  await button(lt,'Запустить проверку').attrs.click();
+  assert.deepEqual(batchesOf(list),[[[beta.id,activeError.id],['latency','service'],0]]);
+  button(lt,'Снять выбор').attrs.click();
+  await button(lt,'Запустить проверку').attrs.click();
+  assert.deepEqual(batchesOf(list).at(-1)[0],[beta.id],'pinned active outside the filter is not implicitly tested');
+  button(lt,'Сбросить фильтры').attrs.click();
+  button(lt,'Выбрать тройку').attrs.click();
+  assert.equal(batchesOf(list).length,2,'a proposed shortlist does not download anything');
+  assert.deepEqual(new Set(lv.picks),new Set([beta.id,spare.id,alpha.id]));
+  assert.match(text(lt),/всего до 12 МиБ/);
+  check(forServer('pick','Зета'),false);
+  assert.match(text(lt),/всего до 8 МиБ/);
+  await button(lt,'Запустить проверку').attrs.click();
+  assert.deepEqual(batchesOf(list).at(-1),[[beta.id,alpha.id],['speed'],4194304]);
+  selectControl('view','cards');
+  await button(card('Тета'),'Проверить').attrs.click();
+  assert.deepEqual(batchesOf(list).at(-1)[0],[skip.id],'individual checks remain available for excluded profiles');
+  list.state.nodes=list.state.nodes.filter(n=>n!==beta);
+  list.state.nodes.push(local('8',beta.name,40));
+  await list.polls[0]();
+  assert.equal(button(lt,'Запустить проверку').disabled,true,'a removed selection cannot silently shrink or switch scope');
+  assert.equal(lv.picks.size,0);
+  assert.ok(!text(lt).includes('Другой'),'name reuse does not transfer an alias');
+  assert.equal(byClass(lt,'star').filter(n=>n.attrs['aria-pressed']==='true').length,0);
+  // A sparse failure set must not cross-product successful tasks on retry.
+  const sparse=env(),sv=sparse.load('dashboard'),st=sv.render(await sv.load());
+  const [sa,sb]=sparse.state.nodes;
+  sparse.hooks.status=token=>{
+    if(token&&batchesOf(sparse).length===1) sparse.state.batch.errors={
+      [sa.id]:{speed:'speed_cooldown',service:'service_timeout'},[sb.id]:{latency:'tls_failed',speed:'speed_failed'}};
+    return sparse.state;
+  };
+  await sv.runTests([sa.id,sb.id],['latency','service','speed']);
+  button(st,'Повторить ошибки').attrs.click();
+  assert.match(text(sparse.modal.tree),/На скорость до 4 МиБ/);
+  assert.equal(batchesOf(sparse).length,1);
+  await button(sparse.modal.tree,'Начать повтор').attrs.click();
+  assert.deepEqual(batchesOf(sparse).slice(1),[[[sb.id],['latency'],0],[[sa.id],['service'],0],[[sb.id],['speed'],4194304]]);
+  assert.equal(button(st,'Повторить ошибки'),undefined);
+  {
+    const cooldown=env(), view=cooldown.load('dashboard'), tree=view.render(await view.load());
+    const [one,two]=cooldown.state.nodes;
+    cooldown.hooks.status=token=>{
+      if(token){
+        const n=batchesOf(cooldown).length;
+        if(n===1) cooldown.state.batch.errors={[one.id]:{speed:'speed_failed'},[two.id]:{speed:'speed_failed'}};
+        if(n===2) Object.assign(cooldown.state.batch,{successful:1,skipped:1,failed:0,errors:{[one.id]:{speed:'speed_cooldown'}}});
+        one.test.speed_next_at=n<3?1060:0;
+      }
+      return cooldown.state;
+    };
+    const repeat=async()=>{
+      button(tree,'Повторить ошибки').attrs.click();
+      await button(cooldown.modal.tree,'Начать повтор').attrs.click();
+    };
+    await view.runTests([one.id,two.id],['speed']);
+    await repeat();
+    assert.deepEqual(view.retryGroups,[{kind:'speed',ids:[one.id]}],'skipped retry keeps only the outstanding error');
+    assert.match(text(tree),/Пропущено: 1/);
+    assert.match(text(tree),/минут/);
+    one.test.speed_next_at=0;await cooldown.polls[0]();
+    assert.equal(batchesOf(cooldown).length,2,'no automatic download after cooldown');
+    await repeat();
+    assert.deepEqual(batchesOf(cooldown)[2][0],[one.id]);
+    assert.equal(button(tree,'Повторить ошибки'),undefined);
+  }
+  // Receipts can precede job.lock release. A short hold should not lose the next group.
+  const resume=env(),resumeView=resume.load('dashboard'),resumeTree=resumeView.render(await resumeView.load());
+  const pendingRetry=[{kind:'latency',ids:[resume.state.nodes[0].id]},{kind:'speed',ids:[resume.state.nodes[1].id]}];
+  resumeView.retryGroups=pendingRetry;resumeView.redraw();
+  let holdReads=0;
+  resume.hooks.status=token=>{
+    resume.state.busy=!token&&batchesOf(resume).length===1&&++holdReads<3;
+    return resume.state;
+  };
+  const again=async()=>{
+    button(resumeTree,'Повторить ошибки').attrs.click();
+    await button(resume.modal.tree,'Начать повтор').attrs.click();
+  };
+  await again();
+  assert.equal(holdReads,3);
+  assert.deepEqual(batchesOf(resume).map(row=>row[1]),[['latency'],['speed']]);
+  resumeView.retryGroups=pendingRetry;resumeView.redraw();resume.requests.length=0;
+  resume.hooks.status=token=>{
+    resume.state.busy=!token&&batchesOf(resume).length===1;
+    return resume.state;
+  };
+  await again();
+  assert.equal(batchesOf(resume).length,1);
+  assert.deepEqual(resumeView.retryGroups,pendingRetry.slice(1),'long busy lock preserves undispatched groups');
+  resume.state.busy=false;resumeView.retryGroups=pendingRetry;resumeView.redraw();resume.requests.length=0;
+  resume.hooks.status=token=>{
+    if(token) resume.state.speed_bytes=8388608;
+    return resume.state;
+  };
+  await again();
+  assert.equal(batchesOf(resume).length,1);
+  assert.deepEqual(resumeView.retryGroups,pendingRetry.slice(1),'speed cap change does not lose pending downloads');
+  resumeView.retryGroups=pendingRetry;resumeView.redraw();resume.requests.length=0;
+  resume.hooks.status=token=>{
+    if(token) resume.state.batch.state='cancelled';
+    return resume.state;
+  };
+  await again();
+  assert.equal(batchesOf(resume).length,1);
+  assert.deepEqual(resumeView.retryGroups,pendingRetry.slice(1),'cancellation never starts the next group');
+  const stale=env(), staleView=stale.load('dashboard');
+  const oldSample={latency_at:900,latency:5,latency_stale:true,at:900,mbps:10,speed_stale:true,service:{ok:true,at:900,stale:true}};
+  stale.state.nodes[0].test=oldSample;
+  const staleTree=staleView.render(await staleView.load());
+  const ages=()=>byClass(byClass(staleTree,'server')[0],'when').map(text);
+  assert.deepEqual(ages(),Array(3).fill('Успех · —'),'context changes hide past successes on a different profile');
+  oldSample.latency_expired=oldSample.speed_expired=oldSample.service.expired=true;
+  await stale.polls[0]();
+  assert.deepEqual(ages(),Array(3).fill('Успех · 1 мин назад'),'expired successes remain attributable to the same context');
+  console.log('PASS LuCI: private marks, filtered scope, shortlist, explicit picks, comparison, aliases, exclusions and selective retries');
   const readOnlySettings=ro.load('settings');readOnlySettings.render(await readOnlySettings.load());
   assert.ok(!ro.requests.some(request=>request.method==='source_get'));
   h.hooks.sourceUrl='https://provider.invalid/sub?token=PRIVATE';

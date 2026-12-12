@@ -71,4 +71,28 @@ assert(healthy_fallback([fixture_node, alternate], null, exclusions) == alternat
     'automatic_apply_skips_pending_copy_of_accepted_RU_profile');
 ctx = original_configuration;
 health = original_health;
+// Exercise fetch -> read-only conflict preview without touching production files.
+let duplicate_nodes = map(['a','b'], (label,i) => ({
+    ...fixture_node, id:label, name:'Alpha', outbound:{...fixture_node.outbound,server:label+'.example'}
+}));
+let mem = {}, now = time();
+save = function(path, value) { mem[path] = value; };
+load = (path, fallback) => mem[path] ?? fallback;
+require_operation = () => true;
+state_seed = () => mem[BASE + '/state.json'];
+actual_selection = () => 'a';
+mem[BASE + '/state.json'] = { nodes:duplicate_nodes, selected_id:'a' };
+download_subscription = () => ({
+    nodes:map(duplicate_nodes, n => ({name:n.name, outbound:{...n.outbound,server:'new-'+n.outbound.server}})),
+    verified_at:now, used:'direct', skipped:[], source_order:{}
+});
+fetch();
+assert(mem[TMP + '/status.json'].fetch_stage_error == 'ambiguous_identity' && !mem[BASE+'/pending.json'],
+    'ambiguous_fetch_never_stages');
+let view = journal_report();
+assert(!view.preview_version && !view.preview && length(view.conflict.added)==2 &&
+    length(view.conflict.removed)==2 && !length(view.conflict.changed) &&
+    index(canonical(view),'.example')<0, 'conflict_preview_lists_labels_only');
+mem[TMP + '/status.json'].last_success = now-1;
+assert(!journal_report().conflict,'unrelated_download_is_not_a_preview');
 print(sprintf('%J\n',{passed}));

@@ -18,16 +18,112 @@ def driver(body):
  return json.loads(r.stdout)
 def prime(selected):
  # Advance only observation clocks in synthetic tmpfs, never production time.
- driver("let st=state_seed(), id="+json.dumps(selected)+", node=filter(st.nodes,n=>n.id==id)[0], now=time();let key=hash(canonical(node.outbound));save(TMP+'/health-v2.json',{boot:trim(fs.readfile('/proc/sys/kernel/random/boot_id')),at:now-60,cursor:0,records:{[id]:{key,at:now-60,ok:false,failures:2,first_failed:now-121}}});print('{}');")
+ driver("let st=state_seed(), id="+json.dumps(selected)+", node=filter(st.nodes,n=>n.id==id)[0], now=time();let key=hash(canonical(node.outbound));save(TMP+'/health-v2.json',{endpoint:health_endpoint(),boot:trim(fs.readfile('/proc/sys/kernel/random/boot_id')),at:now-60,cursor:0,records:{[id]:{key,at:now-60,ok:false,failures:2,first_failed:now-121}}});print('{}');")
+def routing_contracts():
+ # Drive the backend in memory for cases that would require writing 129 real
+ # profiles, changing the router clock, or tuning delays on the public Internet.
+ result=driver("""
+ let checks={}, active=sprintf('%064x',1), slow=sprintf('%064x',2), fast=sprintf('%064x',3);
+ let nodes=[];
+ for (let i=1;i<=128;i++) push(nodes,{id:sprintf('%064x',i),name:'node'+i,outbound:{type:'vless',server_port:i}});
+ let extra={id:sprintf('%064x',129),name:'new',outbound:{type:'vless',server_port:129}};
+ let st={nodes,selected_id:active}, meta={preferred_id:active,selected_id:active,last_switch:0,transitions:[]};
+ let saved=0;
+ ctx={get:()=>[...nodes,extra]};compatible=()=>{};runtime=()=>({});api=()=>({all:[...nodes,extra]});
+ load=()=>null;save_state=()=>{saved++;};
+ try{state_seed();}catch(e){checks.seed=e.message;}
+ checks.seed_writes=saved;
+ ctx={get:()=>null};actual_selection=()=>active;selection_state=()=>meta;
+ expire_pending=()=>null;automatic_exclusions=()=>({});require_operation=()=>{};
+ filehash=()=>'';hash=value=>sprintf('%064x',json(value).server_port);
+ state_seed=()=>st;stage=()=>die('reached_stage');status_update=()=>{};
+ try {apply_candidate({nodes:[...nodes,extra],selected_id:active,before_selected:active});}
+ catch(e){checks.guard=e.message;}
+ let applied=0;
+ apply_candidate=c=>{applied=length(c.nodes);};
+ try{activate_verified(st,active,extra,'outage');}catch(e){checks.error=e.message;}
+ checks.overflow=applied;
+ st.nodes=slice(nodes,0,127);
+ activate_verified(st,active,extra,'outage');
+ checks.boundary=applied;
+ let winner=null,now=time(),refreshes=0;
+ st.nodes=slice(nodes,0,3);
+ let observed_state={boot:trim(fs.readfile('/proc/sys/kernel/random/boot_id')),at:now-60,cursor:0,
+     records:{[slow]:{ok:true,delay:1400,at:now},[fast]:{ok:true,delay:100,at:now}}};
+ let settings={latency_enabled:'1'}, best=false;
+ ctx={get:(c,s,k)=>settings[k]};observed_state.endpoint=health_endpoint();policy_config=()=>({best_latency:best});
+ load=(p,d)=>p==TMP+'/health-v2.json'?observed_state:p==TMP+'/reserve-fetch.json'?{at:now-901,selected_id:active}:d;
+ save=()=>{};record_uptime=()=>{};record_history=()=>{};fetch=()=>{refreshes++;};
+ observed=(s,node)=>({ok:true,high:node.id==active,delay:node.id==active?1500:1400});
+ delay_probe=(s,node)=>({ok:true,delay:node.id==active?1500:(node.id==slow?1400:100)});
+ strict_probe=()=>true;activate_verified=(s,id,n,reason)=>{winner=reason+'-'+n.name;};
+ timed_selection=()=>({allowed:!best});execution_deadline=monotime()+15;
+ check_active();checks.winner=winner;
+ // Rechecking a deceptively fast cached result must let the next tick
+ // examine another qualifying candidate if the first is now too slow.
+ observed_state.records[slow].delay=50;
+ observed_state.at=now-60;observed_state.mono=monotime()-60;winner=null;check_active();
+ observed_state.at=now-60;observed_state.mono=monotime()-60;check_active();checks.recheck_winner=winner;
+ best=true;winner=null;meta.preferred_id=fast;meta.reason='outage';
+ observed_state.at=now-60;observed_state.mono=monotime()-60;observed_state.preferred_at=now;
+ check_active();checks.refresh=refreshes;
+ print(sprintf('%J',checks));
+ """)
+ check('seed_rejects_129_profiles_without_saving',result.get('seed')=='subscription_server_limit' and result['seed_writes']==0)
+ check('reject_129_profiles_before_native_stage',result.get('guard')=='subscription_server_limit')
+ check('recovery_never_appends_129th_profile',result['overflow']==0 and result['boundary']==128)
+ check('first_slow_reserve_does_not_hide_eligible_fast_reserve',result['winner']=='latency-node3')
+ check('fresh_recheck_rejection_allows_next_eligible_reserve',result['recheck_winner']=='latency-node3')
+ check('reserve_refresh_runs_outside_selection_window',result['refresh']==1)
+
+def recovered_main(port,selected,start_exit):
+ # Only the accepted active profile comes back after the first failed sweep.
+ before=l.fingerprint();pid=l.pid()
+ start_exit([14509]);prime(selected)
+ l.task('health')
+ path='/tmp/podkop-tools/recovery-v2.json'
+ progress=read(path)
+ check('all_offline_retains_active_for_retry',progress['stage']=='reserves' and l.public()['selected_id']==selected)
+ prior_samples=l.task('statistics',selected,'24h')['totals']['attempts']
+ start_exit([port])
+ progress['attempt_mono']-=61
+ l.write(path,json.dumps(progress))
+ l.task('health')
+ status=l.public()
+ check('resumed_recovery_counts_restored_main',l.task('statistics',selected,'24h')['totals']['attempts']==prior_samples+1)
+ check('resumed_recovery_detects_restored_main',status['state']=='control_recovered' and not status.get('recovery') and
+       status['control']['ok'] and status['control']['failures']==0 and status['selected_id']==selected and
+       l.pid()==pid and l.fingerprint()==before)
+ start_exit([14501,14502,14503])
+
 def continuing_scan():
- result=driver("let clock=monotime(),events=[],st=state_seed(),selected=actual_selection(st),node=filter(st.nodes,n=>n.id==selected)[0];monotime=function(){return clock;};strict_probe=function(node,seconds){push(events,'probe');clock+=14;return false;};fetch=function(){push(events,'fetch');die('subscription_unavailable_or_invalid');};save(TMP+'/recovery-v2.json',{selected_id:selected,signature:hash(canonical(node.outbound)),stage:'reserves',cursor:0,seen:{},fetch_at:time()-301});recover_active(st,selected);let progress=load(TMP+'/recovery-v2.json');fs.unlink(TMP+'/recovery-v2.json');print(sprintf('%J',{events,cursor:progress.cursor,seen:length(keys(progress.seen))}));")
- check('continuing_scan_checks_reserve_before_due_fetch',result['events']==['probe','fetch'] and result['cursor']==1 and result['seen']==1)
+ result=driver("""
+ let clock=monotime(),events=[],st=state_seed(),selected=actual_selection(st),node=filter(st.nodes,n=>n.id==selected)[0];
+ monotime=()=>clock;
+ strict_probe=function(candidate,seconds){
+     let active=candidate.id==selected;
+     push(events,active?'active':'reserve');
+     clock+=active?5:14;
+     return false;
+ };
+ fetch=function(){push(events,'fetch');die('subscription_unavailable_or_invalid');};
+ save(TMP+'/recovery-v2.json',{selected_id:selected,signature:hash(canonical(node.outbound)),stage:'reserves',cursor:0,seen:{},fetch_at:time()-301});
+ recover_active(st,selected);
+ let progress=load(TMP+'/recovery-v2.json');
+ fs.unlink(TMP+'/recovery-v2.json');
+ print(sprintf('%J',{events,cursor:progress.cursor,seen:length(keys(progress.seen))}));
+ """)
+ check('continuing_scan_checks_active_and_reserve_before_due_fetch',
+       result['events']==['active','reserve','fetch'] and result['cursor']==1 and result['seen']==1)
 def custom(state,start_exit,endpoint):
  nodes=l.public()['nodes'];main=nodes[1]['id'];other=nodes[0]['id']
  check('local_probe_error_is_unknown',driver("get_through=function(out,url,path,seconds,cap){die('probe_start_failed');};print(sprintf('%J',{ok:strict_probe({outbound:{type:'direct'}},5)}));")['ok'] is None)
  result=driver("let probes=0;strict_probe=function(node,seconds){probes++;return false;};fetch=function(){die('subscription_unavailable_or_invalid');};let st=state_seed(),selected=actual_selection(st);recover_active(st,selected);let first=probes;recover_active(st,selected);fs.unlink(TMP+'/recovery-v2.json');print(sprintf('%J',{first,probes}));")
  check('emergency_attempts_rate_limited_not_server_choices',result['first']>0 and result['first']==result['probes'])
  continuing_scan()
+ routing_contracts()
+ l.task('select',main)
+ recovered_main(14502,main,start_exit)
  l.task('select',main);before=l.fingerprint();pid=l.pid();t=time.monotonic();l.task('health')
  check('ordinary_two_probes_no_reload',l.fingerprint()==before and l.pid()==pid and time.monotonic()-t<15)
  check('ordinary_records_two_samples',sum(len(read('/tmp/podkop-tools/history/'+f)) for f in l.dex('ls','/tmp/podkop-tools/history').stdout.split() if f.endswith('.json'))>=2)
@@ -43,13 +139,27 @@ def custom(state,start_exit,endpoint):
  l.uci('podkop_tools.main.health_url',endpoint+'/health')
  # The unavailable subscription must not consume the entire pass or prevent reserve use.
  state['mode']='hang';start_exit((14501,14503));prime(main)
+ assert l.task('hold',main,'12')['hold']['id']==main
  t=time.monotonic();l.task('health');elapsed=time.monotonic()-t
  check('unavailable_subscription_reaches_saved_reserve',l.public()['selected_id']!=main and elapsed<46 and l.pid()==pid)
+ journal=l.task('history')
+ check('outage_clears_hold_and_records_transition',not l.public().get('hold') and journal['switches'][0]['from']==main and journal['switches'][0]['to']==l.public()['selected_id'])
  check('failover_preserves_preferred',l.public()['preferred_id']==main)
  # External Podkop selection is adopted; restore must not put the old choice back.
  selected=l.public()['selected_id'];target=next(n for n in nodes if n['id']!=selected)
- driver("api('/proxies/main-out','PUT',{name:'main-"+str(nodes.index(target)+1)+"-out'});print('{}');")
+ external_switch="api('/proxies/main-out','PUT',{name:'main-"+str(nodes.index(target)+1)+"-out'});print('{}');"
+ l.task('hold',selected,'12')
+ driver(external_switch)
+ l.task('select',selected)
+ switches=l.task('history')['switches']
+ check('manual_return_after_external_choice_clears_old_hold',not l.public().get('hold') and
+       [(s['from'],s['to'],s['reason']) for s in switches[:2]]==
+       [(target['id'],selected,'selected'),(selected,target['id'],'external')])
+ driver(external_switch)
+ l.task('hold',target['id'],'1')
  l.task('restore');check('boot_adopts_unobserved_external_choice',l.public()['preferred_id']==target['id'] and l.public()['selected_id']==target['id'])
+ check('adopting_external_choice_preserves_new_hold',l.public()['hold']['id']==target['id'])
+ l.task('hold',target['id'],'0')
  # Own unacknowledged intent must never turn a reserve into preferred.
  driver("let m=load(BASE+'/selection.json');m.preferred_id="+json.dumps(main)+";m.selected_id="+json.dumps(main)+";m.intent={from:m.selected_id,to:"+json.dumps(target['id'])+",reason:'outage'};save(BASE+'/selection.json',m);print('{}');")
  l.task('restore');check('boot_completes_own_intent_without_new_preference',l.public()['preferred_id']==main)
@@ -66,8 +176,28 @@ def custom(state,start_exit,endpoint):
  driver("let st=state_seed();select_node(st,"+json.dumps(other)+",'outage');print('{}');")
  next(p for p in state['profiles'] if p['remarks']=='Латвия')['outbounds'][0]['settings']['vnext'][0]['port']=14505
  start_exit((14501,14503,14505));l.task('fetch')
- driver("let now=time(),p=load(BASE+'/pending.json'),n=filter(p.nodes,n=>n.id=="+json.dumps(main)+")[0],id=n.id,key=hash(canonical(n.outbound)),m=load(BASE+'/selection.json');m.last_switch=now-601;m.transitions=[];save(BASE+'/selection.json',m);save(TMP+'/health-v2.json',{boot:trim(fs.readfile('/proc/sys/kernel/random/boot_id')),at:now-60,preferred_at:now-301,cursor:0,records:{[id]:{key,at:now-300,ok:true,successes:2,success_since:now-601,failures:0}}});print('{}');")
+ driver("let now=time(),p=load(BASE+'/pending.json'),n=filter(p.nodes,n=>n.id=="+json.dumps(main)+")[0],id=n.id,key=hash(canonical(n.outbound)),m=load(BASE+'/selection.json');m.last_switch=now-601;m.transitions=[];save(BASE+'/selection.json',m);save(TMP+'/health-v2.json',{endpoint:health_endpoint(),boot:trim(fs.readfile('/proc/sys/kernel/random/boot_id')),at:now-60,preferred_at:now-301,cursor:0,records:{[id]:{key,at:now-300,ok:true,successes:2,success_since:now-601,failures:0}}});print('{}');")
+ # Failback after an outage is independent of scheduled improvements.
+ l.task('best-latency-set','1')
+ l.uci('podkop_tools.main.auto_select_hour',(int(l.dex('date','+%H').stdout)+12)%24)
  l.task('health')
+ # The seeded profile-only key predates resolver tracking. Two old
+ # successes must not validate the replacement via a new resolver.
+ for count in (1,2):
+  path='/tmp/podkop-tools/health-v2.json'
+  health=read(path)
+  sample=health['records'][main]
+  check('rotated_preferred_requires_new_success_'+str(count),
+        sample['ok'] and sample['successes']==count and l.public()['selected_id']==other)
+  # Age actual observations in tmpfs. The third real probe must restore
+  # the preferred server even outside the automatic selection window.
+  for field in ('at','mono','preferred_at'):health[field]-=300
+  sample['at']-=300
+  sample['success_since']-=300
+  l.write(path,json.dumps(health))
+  l.task('health')
+ l.task('best-latency-set','0')
+ l.uci('podkop_tools.main.auto_select_hour','anytime')
  check('rotated_preferred_recovers_after_stable_samples',l.public()['selected_id']==main and l.public()['preferred_id']==main and l.public()['last_switch_reason']=='failback')
  # Real generation must preserve DNS and DIRECT precedence, not just UCI text.
  l.dex('uci','set','podkop.steam_direct=section');l.dex('uci','set','podkop.steam_direct.connection_type=exclusion')
@@ -82,7 +212,13 @@ def custom(state,start_exit,endpoint):
  check('proxy_domain_semantics_preserved','discord.test' in l.dex('cat','/tmp/sing-box/rulesets/main-user-domains-ruleset.json').stdout)
  # A second provider update exercises staging/apply and native rollback with exclusions.
  next(p for p in state['profiles'] if p['remarks']=='Швеция')['outbounds'][0]['settings']['vnext'][0]['port']=14503
- l.task('fetch');l.task('apply');l.task('rollback')
+ l.task('fetch');l.task('apply')
+ restored=read('/etc/podkop-tools/rollback/state.json')['selected_id']
+ position,external=next((i,n['id']) for i,n in enumerate(l.public()['nodes'],1) if n['id']!=restored)
+ driver("api('/proxies/main-out','PUT',{name:'main-"+str(position)+"-out'});print('{}');")
+ l.task('rollback')
+ event=l.task('history')['switches'][0]
+ check('rollback_logs_live_selection',event['reason']=='rolled_back' and event['from']==external and event['to']==restored)
  rules=read('/etc/sing-box/config.json')['route']['rules'];check('apply_rollback_preserve_effective_exclusion',any(r.get('outbound')=='direct-out' and 'steam_direct' in str(r) for r in rules))
  # Back-to-back restores do not reload or change the adopted choice.
  before=l.fingerprint();pid=l.pid();l.task('restore');l.task('restore');check('boot_restore_never_reloads_healthy_runtime',before==l.fingerprint() and pid==l.pid())

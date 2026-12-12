@@ -3,10 +3,43 @@
 set -eu
 case "$1" in
 list)
-    printf '%s\n' '{"source":{"url":"","urls":[]},"source_get":{},"status":{"token":""},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{},"apply":{"version":""},"apply_prepared":{"version":"","token":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{}}'
+    printf '%s\n' '{"source":{"url":"","urls":[]},"source_get":{},"status":{"token":""},"progress":{"token":""},"quality_direct":{"id":"","token":"","speed_bytes":0,"direct_bytes":0},"quality":{"id":"","token":"","speed_bytes":0,"upload":false,"extended":false},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{},"apply":{"version":""},"apply_prepared":{"version":"","token":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{},"history":{},"maintenance":{},"hold":{"id":"","hours":0},"reset_tests":{"confirm":false}}'
     ;;
 call)
     case "$2" in
+        history|maintenance)
+            exec /usr/libexec/podkop-tools/task "$2" ;;
+        reset_tests)
+            # LuCI may supply session metadata alongside the declared argument.
+            jq -se 'length == 1 and .[0].confirm == true' >/dev/null 2>&1 || exit 2
+            exec /usr/libexec/podkop-tools/task reset-tests ;;
+        hold)
+            request=$(jq -ser '
+                select(length == 1) | .[0] |
+                select((.id | type == "string" and length == 64 and
+                    (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102))))
+                    and (.hours == 0 or .hours == 1 or .hours == 3 or .hours == 12)) |
+                [.id,.hours] | join(":")
+            ' 2>/dev/null) || exit 2
+            exec /usr/libexec/podkop-tools/task hold "${request%:*}" "${request##*:}" ;;
+        progress)
+            token=$(jq -er '.token | strings | select(length == 64)' 2>/dev/null)
+            case "$token" in *[!a-f0-9]*) exit 2;; esac
+            exec /usr/libexec/podkop-tools/task progress "$token" ;;
+        quality|quality_direct)
+            request=$(jq -cse --arg method "$2" '
+                def hex64: type == "string" and length == 64 and (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)));
+                select(length == 1) | .[0] |
+                select((has("extended")|not) or (.extended|type)=="boolean") |
+                if $method == "quality_direct" then
+                    select(.direct_bytes == 33554432 and (has("upload")|not) and (has("extended")|not)) |
+                    {id,token,speed_bytes,upload:false,extended:false,direct_bytes}
+                else
+                    select(has("direct_bytes")|not) | {id,token,speed_bytes,upload,extended:(.extended // false)}
+                end |
+                select((.id|hex64) and (.token|hex64) and (.upload|type)=="boolean" and (.speed_bytes|type)=="number")
+            ' 2>/dev/null) || exit 2
+            set -- quality "$request" ;;
         status)
             token=$(jq -r '.token // ""' 2>/dev/null)
             case "$token" in '' ) ;; *[!a-f0-9]* ) exit 2 ;; *) [ "${#token}" -eq 64 ] ;; esac

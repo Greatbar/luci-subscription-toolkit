@@ -30,8 +30,12 @@ export function explicit_manual_selection(journal, id) {
 export function allowed_runtime_selection(nodes, actual, journal, exclusions, same_runtime, native_default) {
     let current = filter(nodes, node => node.id == actual)[0];
     if (!current) return null;
-    let manual_id = explicit_manual_selection(journal, journal.intent?.to) ? journal.intent.to : journal.preferred_id;
-    if (!same_runtime && actual == native_default && explicit_manual_selection(journal, manual_id)) {
+    // Seeing the target confirms an interrupted request. An intent alone
+    // must never replay a failed PUT on a fresh selector.
+    if (actual == journal.intent?.to && journal.intent?.reason == 'selected') return actual;
+    let manual_id = journal.preferred_id;
+    if (!same_runtime && actual == native_default && manual_id == journal.selected_id &&
+        index(['manual', 'external'], journal.origin) >= 0) {
         let manual = filter(nodes, node => node.id == manual_id)[0];
         if (manual && !automatic_allowed(manual, exclusions)) return manual_id;
     }
@@ -42,9 +46,9 @@ export function allowed_runtime_selection(nodes, actual, journal, exclusions, sa
     let eligible = automatic_candidates(nodes, exclusions);
     return priority_order(eligible, journal.selected_id, [journal.preferred_id])[0]?.id ?? null;
 };
-function nonnegative_measurement(value) {
+export function nonnegative_measurement(value) {
     return (type(value) == 'int' || type(value) == 'double') && value >= 0 && value - value == 0;
-}
+};
 export function rank_by_latency(nodes, metrics) {
     let ranked = [];
     for (let i = 0; i < length(nodes); i++) {
@@ -94,8 +98,8 @@ export function auto_selection_window(hour, local, last_day) {
     return { allowed: local.hour == int(hour) && (last_day == null || last_day < day), day };
 };
 export function latency_improves(active, candidate, config) {
-    return active != null && candidate != null &&
-        active - candidate >= max(config.improvement_ms ?? 50, active * (config.improvement_percent ?? 20) / 100);
+    return nonnegative_measurement(active) && nonnegative_measurement(candidate) && candidate < active &&
+        active - candidate >= max(config.improvement_ms ?? 50, active * (config.improvement_percent ?? 20) / 100.0);
 };
 function transfer_time(measurement) {
     if (!nonnegative_measurement(measurement?.delay) || !nonnegative_measurement(measurement?.mbps) ||
@@ -138,9 +142,15 @@ export function selection_event(state,actual,now,boot) {
     if (s.intent && actual == s.intent.to) {
         s.selected_id = actual;
         s.reason = s.intent.reason;
-        if (s.reason == 'best_latency') {
+        // Account for a confirmed switch here, including when a later health
+        // or boot pass is the first to observe that the selector accepted it.
+        s.last_switch = now;
+        s.transitions = filter(s.transitions ?? [], t => t <= now && now - t < 1800);
+        if (s.intent.from != actual && index(['outage', 'recovered_from_saved_snapshot', 'selected'], s.reason) < 0)
+            push(s.transitions, now);
+        if (s.reason == 'best_latency' || s.reason == 'selected' || s.intent.replace_preference) {
             s.preferred_id = actual;
-            s.origin = s.reason;
+            s.origin = s.reason == 'selected' ? 'manual' : s.reason;
         }
         delete s.intent;
         return s;

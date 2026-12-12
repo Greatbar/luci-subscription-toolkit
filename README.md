@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.4.0-r2 (Experimental)
+# LuCI Subscription Toolkit — v0.6.0-r2 (Experimental)
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -27,6 +27,12 @@ v0.2.0: [policy, deadlines and history](docs/V0.2.0.md). [Changelog](CHANGELOG.m
 - Private subscription URL and state. Public RPC excludes URLs, server addresses,
   UUIDs and keys. The saved URL is visible to users who can edit Toolkit settings.
   The URL is stored outside the shared LuCI UCI queue.
+
+## Updating to r4
+
+Reload open LuCI tabs after installing the package. A tab still running r1 can show a single extended measurement as one of three samples. If a previous manual switch failed, check the preferred server and select the intended server again if necessary. Older isolated results lack the resolver settings and are marked stale until the next test. Changing the Bootstrap DNS address or port also requires fresh measurements.
+
+Each subscription source may return up to 2 MiB. A larger HTTP 200 response cancels the prepared update and stops further attempts for that source. The active configuration stays in place.
 
 ## Compatibility
 
@@ -85,8 +91,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.4.0-r2.apk`,
-`luci-subscription-toolkit-0.4.0-r2-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.6.0-r2.apk`,
+`luci-subscription-toolkit-0.6.0-r2-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -103,7 +109,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.4.0-r2.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.6.0-r2.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does
@@ -130,11 +136,33 @@ reboot can discard observations made since the last snapshot.
 
 ## Configure a subscription
 
+Each source can contain up to 256 input entries. The combined list can contain
+up to 128 distinct compatible servers. If either limit is exceeded, Toolkit
+stops the refresh, reports the limit, invalidates the pending version and keeps the active list.
+
 The Servers page refreshes public status without importing or applying changes.
 The check panel and the Check button on each server card run the selected
-diagnostics. Open Details on a server card to run a single test. The latency shortcut tests
-all accepted servers and displays results as they arrive. The general batch can
-also target just the active server. Stop cancels further dispatch and waits for
+diagnostics. Switch between cards and a compact table. Filter by subscription,
+name, alias, availability, country marker or favorites. The country marker comes
+from the flag or code in the server name. Pinning the active row affects display only.
+Favorites, aliases and group exclusions are local to the browser profile and
+keyed by server ID. Tabs share updates while local storage is available.
+Reselect the source if its members change. Individual checks and automatic routing remain independent.
+
+Select two servers to compare existing results. Explicit selections survive filtering.
+Review hidden and excluded rows and the traffic limit before starting. The top-three
+action selects up to three profiles with the lowest fresh isolated HTTPS latency
+and prepares a speed test. Start it explicitly. Retry sends only failed probe kinds
+to the affected servers. A speed retry skipped during cooldown remains available for manual retry.
+Last-success times are shown per metric.
+
+Free workers can start more light probes while
+slower requests are running. Before refilling the queue the router rechecks
+available memory and pending control or priority work. It allows up to eight workers at 64 MiB or more, four at
+40–64 MiB and two at 32–40 MiB. Below 32 MiB it rejects new batches and processes
+an existing light queue one request at a time. Speed probes remain sequential.
+A long queue of slow servers may reach the 210-second dispatch deadline.
+Stop cancels further dispatch and waits for
 active probes to clean up. A speed check starts with the current per-server traffic cap.
 Different servers run without a fixed pause; repeated speed probes of the same stable ID
 within 60 seconds are skipped with an explicit cooldown result. A busy backend
@@ -184,6 +212,25 @@ The URL lives in `/etc/config/podkop_tools_subscription` (0600); settings in
 in `/etc/podkop-tools` (0700/0600). These files and backups contain secrets and
 must not be attached to issues.
 
+## Temporary hold, history and maintenance
+
+Hold the current server for 1, 3 or 12 hours to pause planned changes and failback.
+Confirmed outages can still trigger recovery. Cancel the hold manually or let it
+expire. Switching servers or rebooting also ends the hold. History shows pending
+changes, up to 32 recent transitions and up to eight subscription updates.
+Ambiguous name matches block activation. History shows unmatched rows as removals
+and additions while the download is fresh. The confirmation dialog shows changes
+for the exact version submitted for manual activation.
+
+Open maintenance for a one-time process memory sample, daily and monthly
+diagnostic traffic in UTC and a preview of the local JSON export. Counters track
+measured HTTP payloads, excluding subscription downloads, headers and ICMP.
+Totals may lag an active test. Counters and the event log are held in RAM.
+A backward clock change across a UTC day or month marks affected counters as partial.
+Resetting measurements clears shared results and provisional speed wins after confirmation while
+preserving cooldowns, settings, counters and availability history. Orphaned
+cancel markers are removed under the next exclusive task lock.
+
 ## Updates and diagnosis
 
 The addon does not run `apk update/upgrade`, pin official packages or patch their
@@ -208,9 +255,64 @@ UCI flock are not serialized by its native lock.
 
 ## Measurement limits
 
-Throughput defaults to 4 MiB/6 seconds, capped at 16 MiB/15 seconds, one node per
-job and at most once a minute. It uses actual received bytes, excluding TTFB;
-minimum sample: 256 KiB and 0.5 seconds. Testing consumes bandwidth.
+Single and batch latency checks time an isolated HTTPS GET and require HTTP 204.
+The periodic Clash check is separate. Latency expires after 15 minutes, throughput
+and service checks after 30 minutes. Profile and test setting changes also invalidate
+the corresponding samples.
+
+A download defaults to 4 MiB and 6 seconds per server, capped at 16 MiB and 15 seconds.
+Rates exclude time to first byte. Samples require at least 256 KiB and 0.5 seconds,
+except that a complete download of the configured byte cap can finish earlier.
+When speed-aware selection sees a short sample, the same pair must win again under
+the same conditions at the next eligible comparison within 48 hours. The 30-minute
+interval still permits at most two pairs during a one-hour daily window.
+
+### Manual link comparison
+
+Open **Диагностика канала** and confirm the traffic budget. By default the router runs three
+direct downloads followed by three over the active profile using the same source.
+Each uses the lower of the configured limits and 4 MiB or 6 seconds. Allow up to
+24 MiB of download payload plus overhead. Only successful samples contribute to
+the median and range. The result depends on the router, path, source and concurrent
+traffic. The client Wi-Fi link is outside this measurement.
+
+For a series, the aggregate rate divides total successful payload bits by the sum
+of body transfer times, excluding time to first byte. LuCI flags incomplete series
+and a maximum at least twice the minimum. The ratio is a hint about the range
+of observed speeds. A timed-out HTTP 200 download contributes if at least
+256 KiB were received over at least 0.5 seconds of body transfer within the
+byte cap. LuCI shows how many such downloads contributed. Samples shorter than
+0.5 seconds can be sensitive to object size. If the URL supports `{bytes}`, you
+can opt in to a single longer download per route. It uses three times the usual
+object cap, capped at 8 MiB per route (16 MiB total), with the same per-request
+time limit. A single sample cannot show variation and may still
+be short. Automatic selection and server card measurements are unchanged.
+
+**Проверить напрямую** is available for a scalable `{bytes}` URL with a configured
+limit of at least 4 MiB. It requires separate confirmation for up to 32 MiB
+plus overhead. If the 4 MiB body takes under 0.5 seconds after the first byte, the router
+opens a new connection for up to 28 MiB more. Otherwise it stops. Each request
+uses the configured time limit capped at 6 seconds. The panel shows individual
+transfer rates and the aggregate based on body times. This test uses the direct
+outbound of a temporary sing-box instance, skips the active proxy, ICMP and
+upload, and observes the one-minute comparison cooldown. Automatic selection
+does not use this result.
+
+The router sends five ICMP requests to the configured IPv4 (default `1.1.1.1`).
+Jitter is the average absolute difference between consecutive reply times.
+Up to one reply during each direct download contributes to loaded latency.
+Short transfers or ICMP filtering can leave this measurement unavailable.
+
+Optional uploads require a trusted HTTPS receiver without redirects and separate
+consent for each run. Each path sends a 1 MiB random `application/octet-stream`
+POST and expects a 2xx response of up to 64 KiB. Throughput includes time waiting
+for the acknowledgement. Automatic checks never perform this POST.
+
+The router requires at least 32 MiB available RAM and one-minute load average
+at most 4. Cancellation stops new requests. A waiting scheduled update can
+interrupt the job at a chunk boundary. A pending control observation can run
+between groups of tests. Switching remains the responsibility of a scheduled pass.
+
 HTTP204 proves only control-endpoint reachability. Telegram Web checks do not
 prove MTProto, messaging or calls; UDP/Discord Voice are not tested.
 Public DNS/health/speed/service defaults are listed in the configuration; their

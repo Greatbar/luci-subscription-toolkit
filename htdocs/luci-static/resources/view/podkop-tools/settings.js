@@ -11,7 +11,11 @@ const sourceGet = rpc.declare({ object: 'podkop-tools', method: 'source_get', ex
 const source = rpc.declare({ object: 'podkop-tools', method: 'source', params: ['urls'], expect: {} });
 const schedule = rpc.declare({ object: 'podkop-tools', method: 'schedule', expect: {} });
 const sourceLines = value => String(value || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-const httpsEndpoint = value => /^https:\/\/[^\s@/]+\//.test(value) && !/[\x00-\x20\x7f]/.test(value);
+function httpsEndpoint(value) {
+    if (!/^https:\/\/[^\s@/?#\\]+\//.test(value) || /[\x00-\x20\x7f]/.test(value)) return false;
+    try { return !!new URL(value).hostname; } catch (_) { return false; }
+}
+const optionalEndpoint = (section, value) => !value || httpsEndpoint(value) ? true : 'Укажите HTTPS URL без логина и пароля';
 function serverChoices(option, nodes, label) {
     nodes.forEach((node, index) => option.value(node.id, label(node, index)));
     const known = new Set(nodes.map(node => node.id)), load = option.load;
@@ -88,7 +92,7 @@ return view.extend({
             'Требует включить автовыбор на странице серверов. Toolkit сравнивает расчётное время загрузки 1 МиБ у активного сервера и одного кандидата. На замеры уходит до 8 МиБ раз в 30 минут.');
         o.default = '0'; o.rmempty = false;
         o = s.option(form.ListValue, 'auto_select_hour', 'Окно планового автовыбора',
-            'В выбранный час допускается одно плановое переключение за календарные сутки. Час указан по времени роутера. Аварийное восстановление работает круглосуточно.');
+            'В выбранный час по времени роутера допускается одна попытка планового переключения в сутки. При учёте скорости за час можно запустить до двух пар замеров. Аварийное восстановление работает круглосуточно.');
         o.value('anytime', 'В любое время');
         for (let hour = 0; hour < 24; hour++) {
             const label = String(hour).padStart(2, '0');
@@ -122,7 +126,8 @@ return view.extend({
         numeric('failback_successes', 'Успешных проб перед возвратом', '3', 'range(1,100)').depends('failback_enabled', '1');
         o = s.option(form.Value, 'bootstrap_dns', 'Bootstrap DNS'); o.datatype = 'ip4addr';
         o = s.option(form.Value, 'bootstrap_port', 'Порт Bootstrap DNS'); o.datatype = 'port';
-        s.option(form.Value, 'health_url', 'Endpoint проверки доступности', 'HTTPS; успешный ответ должен быть HTTP 204.');
+        o = s.option(form.Value, 'health_url', 'URL проверки доступности', 'Сервер должен отвечать HTTP 204 на запросы HTTPS GET и HEAD.');
+        o.validate = optionalEndpoint;
         o = s.option(form.Value, 'service_url', 'HTTPS endpoint сервиса', 'Лимит 512 КиБ / 8 с. Без редиректов; только выбранный VLESS. HTTP не проверяет сообщения или звонки.');
         o.default = 'https://web.telegram.org/k/';
         o.validate = (section, value) => httpsEndpoint(value) ? true : 'Нужен HTTPS URL';
@@ -132,9 +137,14 @@ return view.extend({
         o.default = ['<title>Telegram Web</title>', 'content="https://web.telegram.org/k/"', '<script type="module"']; o.rmempty = false;
         o = s.option(form.Value, 'speed_url', 'Endpoint скорости',
             'HTTPS, несжимаемые данные, без редиректов. {bytes} заменяется лимитом объёма. При автовыборе ответ без {bytes} должен укладываться в лимит замера, максимум 4 МиБ.');
-        o.validate = (section, value) => !value || httpsEndpoint(value) ? true : 'Нужен HTTPS URL';
+        o.validate = optionalEndpoint;
         o = s.option(form.Value, 'speed_bytes', 'Лимит загрузки, байт'); o.datatype = 'range(262144,16777216)';
         o = s.option(form.Value, 'speed_seconds', 'Лимит времени загрузки, с'); o.datatype = 'range(2,15)';
+        o = s.option(form.Value, 'ping_ip', 'IPv4 для пинга', 'Для ручной диагностики канала. ICMP-пакеты отправляются с роутера напрямую.');
+        o.datatype = 'ip4addr'; o.default = '1.1.1.1';
+        o = s.option(form.Value, 'upload_url', 'URL для проверки отдачи',
+            'Необязательно. Укажите HTTPS-сервис, принимающий POST с тестовыми данными. Отправка до 1 МиБ на маршрут требует подтверждения при каждом запуске.');
+        o.validate = optionalEndpoint;
         return m.render();
     }
 });

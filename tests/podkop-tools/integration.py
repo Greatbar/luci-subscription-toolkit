@@ -53,6 +53,53 @@ def record(name,condition):
 def public():return task('status')
 
 def sources(state, endpoint, start_exit):
+    # A size error is final. No retries through the active or reserve servers.
+    original = state['profiles']
+    before, old_pid, active = fingerprint(), pid(), public()['selected_id']
+
+    def prepare_rename():
+        state['profiles'] = copy.deepcopy(original)
+        state['profiles'][0]['remarks'] = 'renamed'
+        task('fetch')
+        ready = public()
+        assert ready['pending_confirmable']
+        return ready['pending_version']
+
+    def reject_oversized(case, expected, version):
+        requests = sum(state['counts'].values())
+        result = task('fetch', check=False)
+        view = public()
+        blocked = task('apply-prepared', version, check=False)
+        record(f'oversized_{case}_single_request_preserves_MAIN',
+               result.get('error') == view.get('fetch_error') == expected and
+               not view['pending'] and not view['pending_confirmable'] and
+               blocked.get('error') == 'pending_changed' and
+               sum(state['counts'].values()) == requests + 1 and
+               view['selected_id'] == active and view['count'] == len(original) and
+               pid() == old_pid and fingerprint() == before and
+               dex('test', '!', '-e', '/tmp/podkop-tools/job/response', check=False).returncode == 0)
+
+    try:
+        for size in (129, 200, 500):
+            version = prepare_rename()
+            profiles = [copy.deepcopy(original[0]) for _ in range(size)]
+            for i, entry in enumerate(profiles):
+                entry['outbounds'][0]['settings']['vnext'][0]['port'] = 10000 + i
+            state['profiles'] = profiles
+            expected = 'subscription_input_limit' if size > 256 else 'subscription_server_limit'
+            reject_oversized(size, expected, version)
+
+        # A truncated prefix is still valid JSON. It must never be treated as a full download.
+        limit = 2 * 1024 * 1024
+        for case, advertise in [('content_length', True), ('stream', False)]:
+            state['subscription_size'] = (limit, advertise)
+            version = prepare_rename()
+            state['subscription_size'] = (limit + 1, advertise)
+            reject_oversized(case, 'body_too_large', version)
+    finally:
+        state.pop('subscription_size', None)
+        state['profiles'] = original
+
     def save_sources(payload):
         response=subprocess.run(['docker','exec','-i',MAIN,'/usr/libexec/rpcd/podkop-tools','call','source'],
                                 input=json.dumps(payload),capture_output=True,text=True)
@@ -339,12 +386,258 @@ let command = ARGV[0]''', 1)
         allow_next_comparison()
         next_health()
         status = public()
+        record('auto_speed_waits_for_a_second_short_comparison',
+               status['selected_id'] == active and status.get('auto_speed',{}).get('reason') == 'short_sample_pending')
+        # These fixture nodes and endpoints use IP literals. Changing only
+        # the resolver should reset confirmation without affecting transport.
+        original_port = dex('uci', 'get', 'podkop_tools.main.bootstrap_port').stdout.strip()
+        uci('podkop_tools.main.bootstrap_port', 5454 if original_port != '5454' else 5455)
+        allow_next_comparison()
+        next_health()
+        status = public()
+        record('auto_speed_requires_fresh_confirmation_after_dns_change',
+               status['selected_id'] == active and status.get('auto_speed',{}).get('reason') == 'short_sample_pending')
+        allow_next_comparison()
+        next_health()
+        status = public()
         record('auto_speed_prefers_300ms_150Mbps_to_200ms_10Mbps_without_reload',
                status['selected_id'] == candidate and status['preferred_id'] == candidate and
                status['selection_origin'] == 'best_latency' and status['last_switch_reason'] == 'best_latency' and
                fingerprint() == before and pid() == old_pid)
+        uci('podkop_tools.main.bootstrap_port', original_port)
     finally:
         write(backend, original)
+
+def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
+    before, initial_pid, status = fingerprint(), pid(), public()
+    active = status['selected_id']
+    other, down = [node for node in status['nodes'] if node['id'] != active]
+    cap = 524288
+    uci('podkop_tools.main.speed_bytes', cap)
+    uci('podkop_tools.main.ping_ip', '127.0.0.1')
+    uci('podkop_tools.main.upload_url', endpoint + '/upload')
+    uci('podkop_tools.main.service_url', endpoint + '/service')
+
+    def request(**overrides):
+        return dict({'token': os.urandom(32).hex(), 'id': active, 'speed_bytes': cap, 'upload': True}, **overrides)
+
+    def rpc(method, args):
+        response = dex('ubus', 'call', 'podkop-tools', method, json.dumps(args)).stdout
+        assert TOKEN not in response and endpoint not in response, 'private data in diagnostic RPC'
+        return json.loads(response)
+
+    marker = '/tmp/podkop-tools/cancel-' + os.urandom(32).hex()
+    write(marker, '')
+    write(marker + '.other', 'keep')
+    assert rpc('hold', {'id': active, 'hours': 1})['ok']
+    record('cleanup_only_orphan_token', dex('test','-e',marker,check=False).returncode != 0 and
+           dex('cat',marker + '.other').stdout == 'keep')
+    dex('rm','-f',marker + '.other')
+    pin = public()['hold']
+    record('hold_on_active', pin['id'] == active and 3500 < pin['until'] - time.time() <= 3602)
+    assert rpc('history', {})['hold']['id'] == active
+    write('/tmp/podkop-tools/hold.json', json.dumps(dict(id=active, deadline=0)))
+    record('expired_hold', not public().get('hold'))
+    assert rpc('hold', {'id': active, 'hours': 3})['ok']
+    assert rpc('hold', {'id': active, 'hours': 0})['ok'] and not public().get('hold')
+    for method, params in [('hold', dict(id=active, hours=2)), ('reset_tests', dict(confirm=False)),
+                           ('reset_tests', dict(confirm='true')), ('reset_tests', {})]:
+        rejected = subprocess.run(
+            ['docker','exec','-i',MAIN,'/usr/libexec/rpcd/podkop-tools','call',method],
+            input=json.dumps(params),text=True,capture_output=True)
+        assert rejected.returncode == 2
+
+    def wait_for(token, target):
+        deadline = time.monotonic() + 80
+        while time.monotonic() < deadline:
+            receipt = task('progress', token)['batch']
+            if receipt:
+                assert receipt['token'] == token
+                if receipt['state'] == target:
+                    if target == 'running' or dex('test', '-d', '/tmp/podkop-tools/lock', check=False).returncode:
+                        return receipt
+                elif receipt['state'] != 'running':
+                    raise AssertionError((target, receipt['state'], receipt.get('error')))
+            time.sleep(.25)
+        raise AssertionError(('diagnostic timeout', target))
+
+    def batch(ids, kinds):
+        token = os.urandom(32).hex()
+        task('batch', json.dumps(dict(ids=ids, kinds=kinds, token=token, speed_bytes=cap)))
+        return task('progress', token)['batch']
+
+    def counts(receipt):
+        return tuple(receipt[key] for key in ('successful', 'failed', 'skipped', 'remaining'))
+
+    state['downloads'], state['uploads'] = [], []
+    for key, invalid in [('active', request(id=other['id'])), ('limit', request(speed_bytes=cap * 2))]:
+        outcome = task('quality', json.dumps(invalid), check=False)
+        record('quality_rejects_changed_' + key, not outcome['ok'] and not state['downloads'] and not state['uploads'])
+
+    launch = request()
+    token = launch['token']
+    dex('uci','set','podkop_tools.main.upload_url=' + endpoint + '/draft')
+    assert rpc('quality', launch)['ok']
+    wait_for(token, 'running')
+    progress = rpc('progress', {'token': token})
+    record('quality_compact_progress', set(progress) == {'batch'} and progress['batch']['token'] == token)
+    scheduled = int(dex('date', '+%s').stdout)
+    busy = task('health', check=False)
+    record('scheduled_health_during_quality_is_serialized', busy.get('error') == 'busy')
+    receipt = wait_for(token, 'finished')
+    dex('uci','revert','podkop_tools.main.upload_url')
+    report = receipt['quality']
+    assert report['id'] == active and not report['extended']
+    record('quality_series_uses_all_valid_body_times',
+           all(report[path]['planned'] == 3 and report[path]['total_bytes'] == cap * 3 and
+               abs(report[path]['aggregate_mbps'] * report[path]['body_seconds'] - cap * 3 * 8 / 1e6) < 1e-5
+               for path in ('direct', 'proxy')))
+    record('quality_exposes_spread_and_timeout_counts',
+           all(report[path]['wide_spread'] == (report[path]['max_mbps'] >= 2 * report[path]['min_mbps']) and
+               report[path]['time_limited_samples'] == 0 for path in ('direct', 'proxy')))
+    record('quality_receipt_and_HTTPS_both_routes', receipt['kind'] == 'quality' and
+           all(report[path]['delay_ms'] >= 0 and report[path]['samples'] == 3 and
+               0 < report[path]['min_mbps'] <= report[path]['mbps'] <= report[path]['max_mbps'] and
+               report[path]['upload_mbps'] > 0 for path in ('direct', 'proxy')))
+    record('quality_download_and_upload_budgets',
+           state['downloads'] == [(direct_ip, cap)] * 3 + [(proxy_ip, cap)] * 3 and
+           state['uploads'] == [(direct_ip, 1048576), (proxy_ip, 1048576)])
+    ping = report['ping']
+    record('quality_idle_and_loaded_loopback_ping', ping['loss_pct'] == 0 and ping['avg_ms'] >= 0 and
+           ping['jitter_ms'] >= 0 and 1 <= ping['loaded_samples'] <= 3 and ping['loaded_ms'] >= 0)
+    status = public()
+    record('quality_services_health_request', status['control']['ok'] and status['control']['at'] >= scheduled)
+    record('quality_available_to_status', not status['quality']['stale'] and status['quality']['direct']['mbps'] == report['direct']['mbps'])
+    rejected = task('quality', json.dumps(request()), check=False)
+    record('quality_prevents_repeat_download', rejected.get('error') == 'speed_cooldown' and len(state['downloads']) == 6)
+
+    # Move only the test receipt clocks. Keep the actual limiter and job lock.
+    def advance_cooldown():
+        now = int(time.time()) - 61
+        for filename in ['tests.json', 'quality.json']:
+            path = '/tmp/podkop-tools/' + filename
+            saved = json.loads(dex('cat', path).stdout)
+            if filename == 'tests.json':
+                saved[active]['speed_started_at'] = now
+            else:
+                saved['started_at'] = now
+            write(path, json.dumps(saved))
+
+    advance_cooldown()
+    launch = request(upload=False)
+    assert rpc('quality', launch)['ok']
+    wait_for(launch['token'], 'running')
+    assert rpc('cancel', {'token': launch['token']})['ok']
+    wait_for(launch['token'], 'cancelled')
+    record('quality_cancel_stops_dispatch', len(state['uploads']) == 2 and len(state['downloads']) == 6)
+
+    advance_cooldown()
+    uci('podkop_tools.main.speed_url', endpoint + '/download?bytes=524288')
+    assert public()['quality_long_supported'] is False
+    rejected = task('quality',json.dumps(request(extended=True,upload=False)),check=False)
+    record('long_download_requires_scalable_endpoint',rejected.get('error') == 'invalid_settings' and len(state['downloads'])==6)
+    uci('podkop_tools.main.speed_url', endpoint + '/download?bytes={bytes}')
+    assert public()['quality_long_supported'] is True
+    launch = request(upload=False,extended=True)
+    assert rpc('quality', launch)['ok']
+    single = wait_for(launch['token'],'finished')['quality']
+    record('long_download_uses_same_budget_and_preserves_consent',
+           single['extended'] and len(state['downloads']) == 8 and
+           state['downloads'][6:] == [(direct_ip,cap*3),(proxy_ip,cap*3)] and len(state['uploads']) == 2 and
+           all(single[path]['planned'] == single[path]['samples'] == 1 and
+               single[path]['total_bytes'] == 3*cap and single[path]['body_seconds'] >= 0.5 and
+               abs(single[path]['aggregate_mbps'] - single[path]['mbps']) < 1e-5
+               for path in ('direct','proxy')) and public()['quality']['extended'])
+
+    # The larger direct budget is opt-in. The regular comparison keeps its own caps.
+    assert not public()['quality_direct_supported']
+    advance_cooldown()
+    direct_bytes = 32 * 1048576
+    quick = dict(id=active, token=os.urandom(32).hex(), speed_bytes=4194304, direct_bytes=direct_bytes)
+    uci('podkop_tools.main.speed_bytes',4194304)
+    uci('podkop_tools.main.speed_url', endpoint + '/direct-fast?bytes={bytes}')
+    assert public()['quality_direct_supported']
+    for changes in [dict(direct_bytes=direct_bytes-1),dict(upload=True),dict(extended=True)]:
+        invalid = dict(quick,upload=False,token=os.urandom(32).hex())
+        invalid.update(changes)
+        assert task('quality',json.dumps(invalid),check=False).get('error') == 'invalid_settings'
+    record('direct_rejects_changed_plan_before_traffic',len(state['downloads'])==8 and len(state['uploads'])==2)
+    assert rpc('quality_direct',quick)['ok']
+    data = wait_for(quick['token'],'finished')['quality']
+    direct = data['direct']
+    record('direct_fast_two_requests_and_no_upload',
+           data['direct_only'] and 'proxy' not in data and not data.get('ping') and direct['samples']==2 and
+           direct['total_bytes']==direct_bytes and direct['attempts'][0]['short_sample'] and
+           state['downloads'][8:]==[(direct_ip,4194304),(direct_ip,29360128)] and len(state['uploads'])==2)
+    status=public()
+    record('direct_no_proxy_sample_or_repeat',
+           status['quality']['direct_only'] and not status['quality']['stale'] and
+           next(n['test'] for n in status['nodes'] if n['id']==active)['speed_next_at']<=time.time() and
+           task('quality',json.dumps(dict(quick,token=os.urandom(32).hex(),upload=False)),check=False).get('error')=='speed_cooldown')
+    advance_cooldown()
+    uci('podkop_tools.main.speed_url',endpoint+'/direct-slow?bytes={bytes}')
+    assert public()['quality']['stale']
+    quick['token']=os.urandom(32).hex()
+    assert rpc('quality_direct',quick)['ok']
+    direct=wait_for(quick['token'],'finished')['quality']['direct']
+    record('direct_stops_after_sufficient_sample',
+           direct['samples']==1 and direct['body_seconds']>=0.5 and direct['total_bytes']==4194304 and
+           state['downloads'][10:]==[(direct_ip,4194304)] and len(state['uploads'])==2)
+    uci('podkop_tools.main.speed_bytes',cap)
+    uci('podkop_tools.main.speed_url',endpoint+'/download?bytes={bytes}')
+    # Close one exit while leaving the active server and a second profile live.
+    ports = [p['outbounds'][0]['settings']['vnext'][0]['port']
+             for p in state['profiles'] if p['remarks'] != down['name']]
+    start_exit(ports)
+    receipt = batch([other['id'], down['id']], ['latency'])
+    waiting = '/tmp/podkop-tools/waiting-due'
+    try:
+        # Simulate the scheduler marker of a still-live process in the namespace.
+        write(waiting, '1 ' + dex('cat','/proc/1/stat').stdout.split()[21] + '\n')
+        paused = batch([other['id']], ['latency'])
+        record('batch_yields_to_pending_due', paused['error'] == 'priority_waiting' and counts(paused) == (0,0,0,1))
+    finally:
+        dex('rm','-f',waiting)
+    record('batch_distinguishes_unreachable_profile', counts(receipt) == (1, 1, 0, 0))
+    record('batch_valid_service_and_speed', counts(batch([other['id']], ['speed', 'service'])) == (2, 0, 0, 0))
+    record('batch_cooldown_is_not_success', counts(batch([other['id']], ['speed'])) == (0, 0, 1, 0))
+
+    def sample():
+        return next(n['test'] for n in public()['nodes'] if n['id'] == other['id'])
+
+    measured = sample()
+    assert measured['mbps'] > 0 and measured['service']['ok'] and not measured['speed_stale'] and not measured['service']['stale']
+    uci('podkop_tools.main.speed_url', endpoint + '/performance?bytes={bytes}')
+    changed = sample()
+    assert public()['quality']['stale']
+    record('speed_change_invalidates_only_speed', changed['speed_stale'] and not changed['service']['stale'])
+    uci('podkop_tools.main.service_url', endpoint + '/service?new')
+    record('service_change_invalidates_old_success', sample()['service']['stale'])
+    uci('podkop_tools.main.health_url', endpoint + '/service')
+    assert not public().get('control')
+    task('latency', other['id'])
+    record('latency_single_requires_GET_204', bool(sample().get('latency_error')))
+    record('latency_batch_requires_GET_204', counts(batch([other['id']], ['latency'])) == (0, 1, 0, 0))
+    original = dex('cat','/etc/podkop-tools/state.json').stdout
+    edited = json.loads(original)
+    edited['nodes'][0]['outbound']['server_port'] += 1
+    try:
+        write('/etc/podkop-tools/state.json',json.dumps(edited))
+        record('latency_rejects_mismatched_state',task('latency',other['id'],check=False).get('error') == 'state_conflict')
+    finally:
+        write('/etc/podkop-tools/state.json',original)
+    resources = rpc('maintenance', {})
+    record('traffic_and_memory', resources['ok'] and resources['memory']['toolkit_kib'] > 0 and
+           resources['traffic']['day']['down'] >= 32 * 1048576 and resources['traffic']['day']['up'] >= 2 * 1048576)
+    assert rpc('reset_tests', dict(confirm=True))['ok']
+    cleared = sample()
+    record('reset_preserves_cooldown_and_traffic', not cleared.get('latency') and not cleared.get('mbps') and
+           not cleared.get('service') and not (public().get('quality') or {}).get('direct') and
+           rpc('maintenance', {})['traffic'] == resources['traffic'] and
+           counts(batch([other['id']], ['speed'])) == (0, 0, 1, 0))
+    record('diagnostics_preserve_MAIN_pid_and_selector', fingerprint() == before and pid() == initial_pid and
+           public()['selected_id'] == active and not public()['busy'])
+
 
 def recovery_scenarios(state,start_exit,endpoint):
     """Real VLESS port failures; only observation timestamps are advanced in tmpfs.
@@ -409,6 +702,8 @@ let command = ARGV[0]''',1)
         assert instrumented!=original
         before=fingerprint();old_pid=pid()
         health_endpoint=dex('uci','get','podkop_tools.main.health_url').stdout.strip()
+        bootstrap_dns=dex('uci','get','podkop_tools.main.bootstrap_dns').stdout.strip()
+        bootstrap_port=dex('uci','get','podkop_tools.main.bootstrap_port').stdout.strip()
         tests_path='/tmp/podkop-tools/tests.json'
         nodes=read('/etc/podkop-tools/state.json')['nodes']
         sweden=next(n['id'] for n in nodes if n['name']=='Швеция')
@@ -416,6 +711,7 @@ let command = ARGV[0]''',1)
         def seed_latency(names, old_endpoint=None):
             cached={node['id']:{'latency':measured[node['name']], 'latency_at':int(time.time()), 'latency_basis':'isolated',
                                 'latency_endpoint':old_endpoint if node['id']==sweden and old_endpoint else health_endpoint,
+                                'latency_dns':json.dumps([bootstrap_dns,bootstrap_port],separators=(',',':')),
                                 'latency_profile_signature':json.dumps(node['outbound'],sort_keys=True,separators=(',',':'))}
                     for node in nodes if node['name'] in names}
             write(tests_path,json.dumps(cached))
@@ -434,11 +730,36 @@ let command = ARGV[0]''',1)
                     fingerprint()==before and pid()==old_pid)
         task('best-latency-set','1')
         try:
+            denied=original.replace('let command = ARGV[0]', """
+let native_api = api;
+api = (path, method, payload, probe) => {
+    if (method == 'PUT') die('api_unavailable');
+    return native_api(path, method, payload, probe);
+};
+let command = ARGV[0]""",1)
+            assert denied != original and selected != sweden
+            write(backend,denied)
+            rejected=task('select',sweden,check=False)
+            status=public()
+            record('rejected_manual_switch_does_not_change_preferred_server',
+                   rejected.get('error')=='api_unavailable' and status['selected_id']==selected and
+                   status['preferred_id']==selected and not read('/etc/podkop-tools/selection.json').get('intent') and
+                   fingerprint()==before and pid()==old_pid)
+            journal=read('/etc/podkop-tools/selection.json')
+            journal.update(preferred_id=sweden,origin='manual',
+                           intent={'from':selected,'to':sweden,'reason':'selected'})
+            write('/etc/podkop-tools/selection.json',json.dumps(journal))
+            record('legacy_unconfirmed_preference_not_reported',public()['preferred_id']==selected)
             write(backend,instrumented)
             seed_latency(measured)
             task('health')
-            record('auto_latency_respects_manual_switch_cooldown',public()['selected_id']==selected and fingerprint()==before and pid()==old_pid)
+            record('auto_latency_respects_manual_switch_cooldown',public()['selected_id']==selected and
+                   public()['preferred_id']==selected and fingerprint()==before and pid()==old_pid)
             allow_auto_switch()
+            task('hold',selected,'1')
+            next_health()
+            record('planned_selection_paused', public()['selected_id']==selected and public()['hold']['id']==selected)
+            task('hold',selected,'0')
             write('/tmp/fixture-slow-sweden','1')
             next_health()
             record('auto_latency_rejects_cached_winner_if_new_probe_is_slow',public()['selected_id']==selected and fingerprint()==before)
@@ -461,7 +782,8 @@ let command = ARGV[0]''',1)
             trace=dex('cat','/tmp/fixture-latency-trace').stdout.splitlines()
             stale=next(n['test'] for n in public()['nodes'] if n['id']==sweden)
             record('auto_latency_ignores_measurements_from_previous_endpoint',
-                   auto_picked_germany() and trace==['Германия','Латвия'] and stale['latency_stale'] and 'latency_endpoint' not in stale)
+                   auto_picked_germany() and trace==['Германия','Латвия'] and stale['latency_stale'] and
+                   'latency_endpoint' not in stale and 'latency_dns' not in stale)
 
             task('select',selected);allow_auto_switch()
             dex('rm','-f','/tmp/podkop-tools/health-v2.json','/tmp/fixture-slow-sweden','/tmp/fixture-latency-trace')
@@ -810,6 +1132,16 @@ def main():
             if self.path.startswith('/hang'):time.sleep(20)
             try:self.send_response(204);self.end_headers()
             except (BrokenPipeError,ConnectionResetError,ssl.SSLError):pass
+        def do_POST(self):
+            if self.path != '/upload' or 'uploads' not in state:
+                self.send_error(404);return
+            size = int(self.headers.get('Content-Length', 0))
+            if size != 1048576 or self.headers.get('Content-Type') != 'application/octet-stream':
+                self.send_error(400);return
+            if len(self.rfile.read(size)) != size:
+                self.send_error(400);return
+            state['uploads'].append((self.client_address[0], size))
+            self.send_response(204);self.end_headers()
         def do_GET(self):
             state['counts'][self.client_address[0]]=state['counts'].get(self.client_address[0],0)+1
             path=self.path.split('?')[0]; extra_sources=state.get('extra_sources',{})
@@ -837,6 +1169,24 @@ def main():
                 if state['mode'] in ('unavailable','hang') or (not state['direct'] and self.client_address[0]==client_ip):
                     self.send_response(503);self.end_headers();return
                 body=b'[]' if state['mode']=='empty' else b'{broken' if state['mode']=='broken' else json.dumps(state['profiles'],ensure_ascii=False).encode()
+                if 'subscription_size' in state:
+                    size, advertise = state['subscription_size']
+                    body = body.ljust(size)
+                    # A TLS close without close_notify is a transfer error for
+                    # mbedTLS. Frame unknown-size responses with a final chunk.
+                    if not advertise:
+                        self.protocol_version = 'HTTP/1.1'
+                    self.send_response(200)
+                    if advertise:
+                        self.send_header('Content-Length', str(len(body)))
+                    else:
+                        self.send_header('Transfer-Encoding', 'chunked')
+                        self.send_header('Connection', 'close')
+                        body = b'%x\r\n' % len(body) + body + b'\r\n0\r\n\r\n'
+                    self.end_headers()
+                    try: self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError, ssl.SSLError): pass
+                    return
                 self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
             if self.path.startswith('/health'):
                 self.send_response(204);self.end_headers();return
@@ -851,8 +1201,18 @@ def main():
                 try:self.wfile.write(body)
                 except (BrokenPipeError,ConnectionResetError,ssl.SSLError):pass
                 return
-            size=int(self.path.split('bytes=')[-1]);self.send_response(200);self.send_header('Content-Length',str(size));self.end_headers()
+            size=int(self.path.split('bytes=')[-1])
+            if 'downloads' in state:
+                state['downloads'].append((self.client_address[0], size))
+            self.send_response(200);self.send_header('Content-Length',str(size));self.end_headers()
             try:
+                if path in ('/direct-fast','/direct-slow'):
+                    block = b'x' * 65536
+                    for _ in range(size // len(block)):
+                        if path == '/direct-slow':
+                            time.sleep(.015625)
+                        self.wfile.write(block)
+                    return
                 if path == '/performance':
                     self.wfile.write(os.urandom(size));return
                 # Deliberately slow enough to hit the TIME cap with a valid sample.
@@ -905,6 +1265,18 @@ def main():
         uci('podkop_tools.main.bootstrap_dns',gateway);uci('podkop_tools.main.bootstrap_port',dns_port)
         task('seed');initial_pid=pid();initial_hash=fingerprint()
         record('native_stock_MAIN_seeded',public()['count']==len(pairs))
+        if '--diagnostics' in sys.argv:
+            # The next suite reuses this container and depends on the package's
+            # normal 4 MiB cap. Never leak our smaller cap or POST receiver.
+            config_path = '/etc/config/podkop_tools'
+            saved_config = dex('cat', config_path).stdout
+            try:
+                diagnostics_scenarios(state, endpoint, start_exit, client_ip, '127.0.0.2' if shared else exit_ip)
+            finally:
+                dex('uci', 'revert', 'podkop_tools', check=False)
+                write(config_path, saved_config)
+            record('diagnostics_restore_test_configuration',dex('cat', config_path).stdout == saved_config)
+            return
         if '--sources' in sys.argv:
             sources(state,endpoint,start_exit)
             return

@@ -1027,5 +1027,149 @@
     "kind": "hostname_literal",
     "value_sha256": "08dd437c1b0a2aad5d138e683b3790d7a89814e589ac3e3f6edeb758c77ec5b5",
     "reason": "reviewed generic fixture only: reserved .example/loopback, fixed container mount or synthetic UUID; no personal router configuration"
+  },
+  {
+    "file": "htdocs/luci-static/resources/view/podkop-tools/settings.js",
+    "kind": "ipv4",
+    "value_sha256": "f1412386aa8db2579aff2636cb9511cacc5fd9880ecab60c048508fbe26ee4d9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "ipv4",
+    "value_sha256": "f1412386aa8db2579aff2636cb9511cacc5fd9880ecab60c048508fbe26ee4d9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/quality.uc",
+    "kind": "ipv4",
+    "value_sha256": "f1412386aa8db2579aff2636cb9511cacc5fd9880ecab60c048508fbe26ee4d9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/quality.uc",
+    "kind": "ipv4",
+    "value_sha256": "12ca17b49af2289436f303e0166030a21e525d266e209267433801a8fd4071a0",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/quality.uc",
+    "kind": "url",
+    "value_sha256": "d5ed0ecb2b33635dedac36912486cdff6bacb8c1af63dce1f46cef718f2c8d8b",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "4ab192cbf22101e177dedbe133993d07e2fd21d7fa944be5363637f48f7da458",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "url",
+    "value_sha256": "06cb4e4161b18207c141abf807a4c793e38b45ea0d3503c09b9f55896e7d8abc",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/policy-ui.cjs",
+    "kind": "ipv4",
+    "value_sha256": "f1412386aa8db2579aff2636cb9511cacc5fd9880ecab60c048508fbe26ee4d9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/policy-ui.cjs",
+    "kind": "url",
+    "value_sha256": "a65a69da6ea784724e023fedfc6d22fc294eac7e2bfdc82e9abaa4ab63a7d876",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/policy-ui.cjs",
+    "kind": "url",
+    "value_sha256": "455e5cd8e206e4ed1b3daf18420a06d4194d80079960e9e63c71897476809d27",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/policy-ui.cjs",
+    "kind": "url",
+    "value_sha256": "312a98b5e9221877d52e097ae10ca6492259fd31bb515e73951f94e86fca854e",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/policy-ui.cjs",
+    "kind": "url",
+    "value_sha256": "4c6c3f97866ed2757d788cdc88c95500839fb9b4b879be3b728071c39ee9eeea",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "ipv4",
+    "value_sha256": "12ca17b49af2289436f303e0166030a21e525d266e209267433801a8fd4071a0",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "url",
+    "value_sha256": "253c46121da9fde55195941c81bed22d80d966361e376e6928d63bca0ca88f18",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "url",
+    "value_sha256": "eb272cab5aecde980b9cba58838f9f92b89d0c7d118a168d2bf3c6de01fc34dc",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "url",
+    "value_sha256": "ee4c9331025090c7d3e2c1808930a7af1c02a8c1fd8be2ff2fa0c04f90624834",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "url",
+    "value_sha256": "fe4a75f702d96eb85b5e4187a67207d75d963943b41fce4da97e2bd1c37798d3",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "url",
+    "value_sha256": "0d014adc7c6ccd73b6fd9f7e59fde43deb6019f589e6b1a825e1938f64fac08c",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "26789e2036611e84aec65045a8506248a895e47fa7dfea50e4ad10c855cbf2b9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "README.md",
+    "kind": "ipv4",
+    "value_sha256": "f1412386aa8db2579aff2636cb9511cacc5fd9880ecab60c048508fbe26ee4d9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "README.ru.md",
+    "kind": "ipv4",
+    "value_sha256": "f1412386aa8db2579aff2636cb9511cacc5fd9880ecab60c048508fbe26ee4d9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "12ca17b49af2289436f303e0166030a21e525d266e209267433801a8fd4071a0",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "37fcff24bf62035b2b08020afc08b4fecd4fcffce57ab23518e3561ff0fe76b9",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "tests/podkop-tools/quality.uc",
+    "kind": "url",
+    "value_sha256": "2a1d4eba0c433b4b514dfb25d2fa6a8a4f7c34ddd3dc0257dec743a532411cbc",
+    "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
   }
 ]

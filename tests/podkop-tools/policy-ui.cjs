@@ -48,8 +48,10 @@ function harness() {
   probeHarness.state.control.ok = true;
   const probeTree = probeView.render(await probeView.load());
   const reports = walk(probeTree).find(n => n.attrs.class === 'stk-history');
-  assert.deepEqual(reports.children.map(n => text(n.children[0])), ['Аптайм серверов', 'Статистика HTTPS', 'Диагностика']);
-  const diagnostics = reports.children.at(-1);
+  assert.deepEqual(reports.children.map(n => text(n.children[0])), ['Аптайм серверов', 'Статистика HTTPS', 'Диагностика', 'Обслуживание роутера']);
+  const diagnostics = reports.children[2];
+  assert.equal(reports.children[3].attrs.open, null);
+  assert.ok(!probeHarness.requests.some(r => ['maintenance','history'].includes(r.method)));
   assert.ok(!diagnostics.attrs.open, 'diagnostics starts collapsed');
   assert.ok(text(diagnostics).includes('Проверка связи по HTTPS Успешно'));
   assert.ok(!text(probeTree).includes('Неудачные пробы'));
@@ -96,6 +98,19 @@ function harness() {
   assert.ok(!JSON.stringify(tree).includes('innerHTML'));
   await h.polls[0](); await h.polls[0]();
   assert.equal(h.requests.filter(r => r.method === 'statistics').length, 1);
+  const stale = harness(), sv = stale.load('dashboard'), st = sv.render(await sv.load());
+  await walk(st).find(n => n.tag === 'details' && text(n.children[0]) === 'Статистика HTTPS').attrs.toggle({target:{open:true}});
+  assert.ok(text(st).includes('Успешных проб: 3 из 4'));
+  stale.setResponse({rows:[]});
+  stale.state.nodes.shift();
+  await stale.polls[0]();
+  assert.ok(!text(st).includes('Успешных проб: 3 из 4'), 'do not attribute old history to the remaining server');
+  assert.deepEqual(stale.requests.at(-1),{method:'statistics',args:[stale.b,'24h']});
+  assert.ok(text(tree).includes('Часов с пробами: 2 из 24'));
+  const oldChart = walk(tree).find(n => n.tag === 'svg');
+  h.state.control = {ok:true,at:1700000000,delay:100};
+  await h.polls[0]();
+  assert.equal(walk(tree).find(n => n.tag === 'svg'),oldChart,'an unrelated status change reuses the loaded chart');
   const period = walk(tree).find(n => n.tag === 'select' && n.attrs['aria-label'] === 'Период статистики');
   await period.attrs.change({ target: { value: '7d' } });
   assert.deepEqual(h.requests.at(-1).args, [h.a, '7d']);
@@ -158,6 +173,16 @@ function harness() {
   assert.equal(speedEndpoint.validate('main', 'https://fixture.local/download/4MiB'), true);
   for (const url of ['http://fixture.local/download', 'https://name@fixture.local/download', 'https://fixture.local/right path']) {
     assert.notEqual(speedEndpoint.validate('main', url), true);
+  }
+  const ping = h.options.find(o => o.name === 'ping_ip');
+  assert.equal(ping.default, '1.1.1.1');
+  assert.equal(ping.datatype, 'ip4addr');
+  for(const key of ['upload_url','health_url','speed_url']) {
+    const field = h.options.find(o => o.name === key);
+    assert.equal(field.validate('main',''), true);
+    assert.equal(field.validate('main','https://fixture.local/test'),true);
+    for(const bad of ['https://name@fixture.local/url','http://fixture.local/test','https://fixture.local/path with space'])
+      assert.notEqual(field.validate('main',bad),true);
   }
   assert.ok(!h.options.some(o => o.name === 'best_latency_enabled'), 'only the dashboard can change automatic server selection');
   assert.equal(h.options.find(o => o.name === 'failback_enabled').default, '1');

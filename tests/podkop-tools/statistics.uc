@@ -59,6 +59,14 @@ function snapshot_id_count(id) {
     assert(f.close() == 0, 'snapshot_valid_gzip'); return hits;
 }
 function clear_history() { for (let n in fs.lsdir('/tmp/podkop-tools/history')) fs.unlink('/tmp/podkop-tools/history/' + n); }
+// A restored snapshot can be ahead of the router clock until NTP synchronizes.
+clear_history();
+let ahead = int(now / 3600) + 72;
+let snapshot = fs.popen('gzip -c > /etc/podkop-tools/history.json.gz', 'w');
+snapshot.write(replace(unpacked, '[' + int(now / 3600) + ',', '[' + ahead + ','));
+assert(snapshot.close() == 0 && history_restore(), 'restore_before_NTP');
+assert(fs.stat('/tmp/podkop-tools/history/' + ahead + '.json') && !length(history_query(ID,'30d').rows),
+    'future_hour_retained_but_not_visible');
 let baseline = hwm();
 for (let servers in [11, 32, 128]) {
     clear_history();

@@ -11,7 +11,7 @@ def run(*args,**kw): return subprocess.run(args,check=True,**kw)
 def docker(*args,**kw):return run('docker',*args,**kw)
 def exec_(*args):return docker('exec',MAIN,*args)
 def main():
-    p=argparse.ArgumentParser();p.add_argument('suite',choices=['unit','sections','uptime','integration','sources','recovery','rotation','performance','ownership','readiness','browser','all']);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('suite',choices=['unit','sections','uptime','diagnostics','integration','sources','recovery','rotation','performance','ownership','readiness','browser','all']);a=p.parse_args()
     run('node',str(ROOT/'tests/podkop-tools/luci.cjs'))
     run('node',str(ROOT/'tests/podkop-tools/policy-ui.cjs'))
     run('python3','-B',str(ROOT/'tests/podkop-tools/generator.py'))
@@ -26,26 +26,36 @@ def main():
     network=False;container=False
     try:
         docker('network','create','--internal',NETWORK,stdout=subprocess.DEVNULL);network=True
-        docker('run','--name',MAIN,'-d','--network',NETWORK,'--cap-add=NET_ADMIN','--cap-add=NET_RAW','--tmpfs','/tmp','--tmpfs','/run','subscription-toolkit-openwrt:25.12.5','/sbin/init',stdout=subprocess.DEVNULL);container=True
+        # Containers share host loadavg. Exercise the real low/high load guard with a controlled reading.
+        loadavg=ROOT/'.build/fixture-loadavg'
+        loadavg.parent.mkdir(exist_ok=True)
+        loadavg.write_text('0.2 0.3 0.4 1/100 1\n')
+        docker('run','--name',MAIN,'-v',str(loadavg)+':/proc/loadavg:ro','-d','--network',NETWORK,'--cap-add=NET_ADMIN','--cap-add=NET_RAW','--tmpfs','/tmp','--tmpfs','/run','subscription-toolkit-openwrt:25.12.5','/sbin/init',stdout=subprocess.DEVNULL);container=True
         for _ in range(30):
             if subprocess.run(['docker','exec',MAIN,'sh','-c','test -S /var/run/ubus/ubus.sock && test -f /tmp/toolkit-boot-ready'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0:break
             time.sleep(1)
         else:raise RuntimeError('OpenWrt procd/ubus did not start')
         spec=importlib.util.spec_from_file_location('integration',ROOT/'tests/podkop-tools/integration.py');lab=importlib.util.module_from_spec(spec);sys.modules['integration']=lab;spec.loader.exec_module(lab)
         lab.LAB.mkdir(parents=True,exist_ok=True);lab.setup_packages()
-        for name in ('model','service','policy','statistics','compatibility','sections','uptime'):
+        for name in ('model','service','policy','statistics','compatibility','sections','uptime','quality'):
             lab.cp(ROOT/f'tests/podkop-tools/{name}.uc','/tmp/'+name+'.uc');exec_('ucode','/tmp/'+name+'.uc')
         prefix=(ROOT/'root/usr/libexec/podkop-tools/backend.uc').read_text().split('let command = ARGV')[0]
         lab.write('/tmp/backend-contract.uc',prefix+(ROOT/'tests/podkop-tools/ag_contract.uc').read_text())
         exec_('ucode','/tmp/backend-contract.uc')
+        lab.write('/tmp/diagnostics.uc',prefix+(ROOT/'tests/podkop-tools/diagnostics.uc').read_text())
+        exec_('ucode','/tmp/diagnostics.uc')
+        loadavg.write_text('5.1 3.2 2.4 1/100 1\n')
+        lab.write('/tmp/busy.uc',prefix+"\nif (speed_probe_ready()) die('load_guard');\n")
+        exec_('ucode','/tmp/busy.uc')
+        loadavg.write_text('0.2 0.3 0.4 1/100 1\n')
         for name in ('provider.json','outbounds.json'):
             lab.cp(ROOT/'tests/fixtures'/name,'/tmp/'+name)
         lab.cp(ROOT/'tests/podkop-tools/provider.uc','/tmp/provider.uc')
         exec_('ucode','/tmp/provider.uc','/tmp/provider.json','/tmp/outbounds.json','/tmp/provider-check.json')
         exec_('sing-box','check','-c','/tmp/provider-check.json')
-        suites=['uptime','integration','sources','recovery','rotation','performance','ownership','sections','readiness','baseline','browser'] if a.suite=='all' else ([] if a.suite=='unit' else ['baseline',a.suite] if a.suite in ('browser','readiness') else [a.suite])
+        suites=['uptime','diagnostics','integration','sources','recovery','rotation','performance','ownership','sections','readiness','baseline','browser'] if a.suite=='all' else ([] if a.suite=='unit' else ['baseline',a.suite] if a.suite in ('browser','readiness') else [a.suite])
         for suite in suites:
-            if suite in ('uptime','integration','sources','recovery','rotation','performance','ownership','sections','baseline'):
+            if suite in ('uptime','diagnostics','integration','sources','recovery','rotation','performance','ownership','sections','baseline'):
                 cert=lab.LAB/'fixture.crt';key=lab.LAB/'fixture.key'
                 run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),'-days','1','-subj','/CN=subscription-toolkit-fixture','-addext','subjectAltName=IP:127.0.0.1',stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);key.chmod(0o600)
                 image=json.loads((ROOT/'tools/sources.lock.json').read_text())['python_fixture']['image']

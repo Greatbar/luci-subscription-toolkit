@@ -12,7 +12,7 @@ const fs = require('node:fs');
  let serversModuleLoaded=false;
  page.on('pageerror',e=>errors.push(e.message));
  page.on('response',response=>{
-   if(new URL(response.url()).pathname.endsWith('/view/podkop-tools/servers-v11.js')&&response.ok())serversModuleLoaded=true;
+   if(new URL(response.url()).pathname.endsWith('/view/podkop-tools/servers-v18.js')&&response.ok())serversModuleLoaded=true;
  });
  page.on('request',r=>{
    if(!r.url().includes('/ubus'))return;
@@ -91,6 +91,82 @@ const fs = require('node:fs');
    return first.right<=second.left || first.bottom<=second.top;
  }),true,'mobile actions overlap');
  await page.setViewportSize({width:1440,height:1000});
+ const action=name=>page.getByRole('button',{name,exact:true});
+ const modal=page.getByRole('dialog');
+ assert.ok(!methods.some(m=>['hold','history','maintenance','reset_tests'].includes(m)));
+ await action('Закрепить сервер').click();
+ await action('На 1 ч').click();
+ await action('Снять паузу').waitFor();
+ assert.equal((await read()).hold.id,baseline.selected_id);
+ await action('Снять паузу').click();
+ await action('Закрепить сервер').waitFor();
+ assert.ok(!(await read()).hold);
+ await action('История изменений').click();
+ await modal.getByText('Переключения',{exact:true}).waitFor();
+ await action('Закрыть').click();
+ await firstCard.locator('.stk-star').click();
+ await page.locator('#stk-favorites').check();
+ assert.equal(await cards.count(),1);
+ await page.locator('#stk-favorites').uncheck();
+ await firstCard.locator('.stk-star').click();
+ await firstCard.locator('summary').click();
+ await firstCard.locator('.stk-alias').click();
+ await modal.getByLabel('Своё название',{exact:true}).fill('Только в браузере');
+ await action('Сохранить название').click();
+ await firstCard.getByText('Только в браузере',{exact:true}).first().waitFor();
+ await page.locator('#stk-search').fill('только в браузере');
+ assert.equal(await cards.count(),1);
+ const stableInput=await page.locator('#stk-search').elementHandle();
+ await page.locator('#stk-search').press('Backspace');
+ assert.ok(await stableInput.evaluate(n=>n.isConnected && document.activeElement===n));
+ await page.locator('#stk-search').fill('');
+ assert.ok(await action('Сбросить фильтры').isHidden());
+ await firstCard.locator('summary').click();
+ await page.locator('.stk-pick').nth(0).check();
+ await page.locator('.stk-pick').nth(1).check();
+ await page.locator('.stk-compare').waitFor();
+ await page.locator('#stk-view').selectOption('table');
+ assert.equal(await page.locator('.stk-list tbody tr').count(),11);
+ assert.equal(await page.locator('.stk-pick:checked').count(),2);
+ await page.evaluate(()=>window.scrollTo(0,0));
+ await page.screenshot({path:dir+'/table-comparison.png',fullPage:true});
+ await page.setViewportSize({width:390,height:844});
+ assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),'table and comparison fit mobile');
+ await page.screenshot({path:dir+'/table-mobile.png',fullPage:true});
+ await action('Снять выбор').click();
+ await page.locator('#stk-view').selectOption('cards');
+ await page.getByText('Обслуживание роутера',{exact:true}).click();
+ await action('Ресурсы и отчёт').click();
+ await modal.getByText('Предпросмотр обезличенного отчёта').click();
+ const preview=await modal.locator('pre').innerText();
+ assert.equal(JSON.parse(preview).servers,11);
+ assert.ok(!preview.includes(baseline.selected_id)&&!preview.includes('Латвия')&&!preview.includes('Только в браузере'));
+ const [download]=await Promise.all([page.waitForEvent('download'),action('Скачать JSON').click()]);
+ assert.deepEqual(JSON.parse(fs.readFileSync(await download.path(),'utf8')),JSON.parse(preview));
+ await action('Закрыть').click();
+ await action('Сбросить замеры').click();
+ await modal.getByRole('button',{name:'Отмена',exact:true}).click();
+ assert.ok(!methods.includes('reset_tests'));
+ await action('Сбросить замеры').click();
+ const [resetResponse]=await Promise.all([
+   page.waitForResponse(r=>r.url().includes('/ubus')&&r.request().postData()?.includes('"reset_tests"')),
+   action('Очистить результаты').click()
+ ]);
+ const resetJson=await resetResponse.json();
+ assert.equal((Array.isArray(resetJson)?resetJson[0]:resetJson).result?.[1]?.ok,true,'reset confirmed by RPC');
+ assert.ok((await read()).nodes.every(n=>!n.test?.latency_at && !n.test?.at && !n.test?.service));
+ await page.getByText('Результаты замеров очищены.',{exact:true}).waitFor();
+ assert.equal(methods.filter(m=>m==='reset_tests').length,1);
+ await page.setViewportSize({width:1440,height:1000});
+ await page.reload();
+ await firstCard.getByText('Только в браузере',{exact:true}).first().waitFor();
+ await firstCard.locator('summary').click();
+ await firstCard.locator('.stk-alias').click();
+ await modal.getByLabel('Своё название',{exact:true}).fill('');
+ await action('Сохранить название').click();
+ await firstCard.locator('summary').click();
+ await page.locator('#stk-pin').uncheck();
+ console.log('PASS real LuCI: pause, history, favorites, alias, search, pair, table, resources, export and reset');
  // Real single-server probes: no fixture endpoint survives baseline setup.
  await firstCard.getByRole('button',{name:'Проверить',exact:true}).click();
  await page.getByRole('status').filter({hasText:'Проверка завершена'}).waitFor({timeout:60000});
@@ -123,7 +199,10 @@ const fs = require('node:fs');
  fixture.compatibility.warnings=['untested_versions'];
  fixture.compatibility.versions={openwrt:'25.12.5',podkop:'0.7.24',sing_box:'1.14.4'};
  let failId=fixture.nodes[0].id,delay=0;
- const batches=[],preparedVersions=[];
+ fixture.quality_upload_enabled=true;
+ fixture.quality_long_supported=true;
+ fixture.quality_direct_supported=true;
+ const batches=[],preparedVersions=[],comparisons=[];
  await page.route('**/ubus/**',async route=>{
    const input=route.request().postDataJSON(),items=Array.isArray(input)?input:[input];
    if(!items.every(item=>item.params?.[1]==='podkop-tools'))return route.continue();
@@ -134,6 +213,33 @@ const fs = require('node:fs');
        if(params.token&&snapshot.batch?.token!==params.token)snapshot.batch=null;
        if(snapshot.apply_result?.token!==params.token)delete snapshot.apply_result;
        replies.push({jsonrpc:'2.0',id:item.id,result:[0,snapshot]});
+     } else if(kind==='history') {
+       replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,preview_version:fixture.pending_version,
+         preview:{added:['Новый профиль'],removed:['Старый профиль'],changed:[]}}]});
+     } else if(kind==='progress') {
+       const batch=fixture.batch?.token===params.token?fixture.batch:null;
+       replies.push({jsonrpc:'2.0',id:item.id,result:[0,{batch}]});
+     } else if(kind==='quality_direct') {
+       assert.equal(fixture.busy,false);comparisons.push(params);
+       fixture.quality={at:1700000002,stale:false,direct_only:true,id:params.id,
+         direct:{samples:2,aggregate_mbps:479.35,attempts:[
+           {bytes:4194304,seconds:0.1,mbps:335.54,short_sample:true,limit:'bytes'},
+           {bytes:29360128,seconds:0.46,mbps:510.61,short_sample:true,limit:'bytes'}
+         ]}};
+       fixture.batch={kind:'quality',token:params.token,state:'finished',done:1,total:1,quality:fixture.quality};
+       replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,queued:true}]});
+     } else if(kind==='quality') {
+       assert.equal(fixture.busy,false);comparisons.push(params);
+       fixture.quality=params.extended ? {at:1700000001,stale:false,extended:true,
+         direct:{delay_ms:50,mbps:280,samples:1,planned:1,short_samples:1,total_bytes:8388608,body_seconds:0.24,aggregate_mbps:280},
+         proxy:{delay_ms:102,mbps:100,samples:1,planned:1,short_samples:0,total_bytes:8388608,body_seconds:0.671,aggregate_mbps:100},
+         ping:{avg_ms:31,jitter_ms:5,loaded_ms:111,loss_pct:0,loaded_samples:1}}
+       : {at:1700000000,stale:false,extended:false,
+         direct:{delay_ms:50,mbps:78.5,min_mbps:71,max_mbps:81,samples:3,planned:3,aggregate_mbps:76.6,upload_mbps:4.7},
+         proxy:{delay_ms:102,mbps:55.5,min_mbps:20,max_mbps:91,samples:2,short_samples:1,wide_spread:true,time_limited_samples:1,upload_error:'upload_failed'},
+         ping:{avg_ms:31,jitter_ms:5,loaded_ms:111,loss_pct:0,loaded_samples:2}};
+       fixture.batch={kind,token:params.token,state:'finished',done:1,total:1,quality:fixture.quality};
+       replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,queued:true}]});
      } else if(kind==='batch') {
        assert.equal(fixture.busy,false);fixture.busy=true;batches.push(params);
        const receipt={token:params.token,state:'running',done:0,total:params.ids.length,errors:{}};fixture.batch=receipt;
@@ -151,6 +257,7 @@ const fs = require('node:fs');
              }
            }
          }
+         receipt.skipped=Object.keys(receipt.errors).length;
          receipt.done=params.ids.length;receipt.state='finished';fixture.busy=false;
        },delay);
        replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,queued:true}]});
@@ -218,6 +325,7 @@ const fs = require('node:fs');
  const confirmation=page.getByRole('dialog');
  await confirmation.getByText('Серверов',{exact:true}).waitFor();
  assert.equal(await confirmation.getByText('3',{exact:true}).count(),1);
+ assert.match(await confirmation.innerText(),/Новый профиль[\s\S]*Старый профиль/);
  assert.ok(!(await confirmation.innerText()).includes(shownVersion),'the hash is internal to this confirmation');
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,'confirmation fits mobile width');
  fixture.pending_version='e'.repeat(64);fixture.last_apply_error=null;
@@ -284,7 +392,7 @@ const fs = require('node:fs');
  // Repeats return a cooldown receipt instead of sleeping in the browser.
  await page.getByRole('button',{name:'Запустить проверку',exact:true}).click();
  assert.equal(await page.getByRole('heading',{name:'Запустить проверку скорости?'}).isVisible(),false);
- await page.getByRole('status').filter({hasText:'Проверено 11 из 11'}).waitFor({timeout:10000});
+ await page.getByRole('status').filter({hasText:'Пропущено: 11'}).waitFor({timeout:10000});
  assert.equal(Object.keys(fixture.batch.errors).length,11);
  fixture.nodes.forEach(n=>n.test.speed_next_at=0);
  await testScope.selectOption('active');
@@ -299,9 +407,13 @@ const fs = require('node:fs');
  await page.getByRole('status').filter({hasText:'Проверка завершена'}).waitFor({timeout:10000});
  assert.deepEqual(batches.at(-1).kinds,['latency']);
  fixture.nodes[0].test={latency:154,latency_at:1700000000,latency_stale:true,mbps:60.5,at:1700000000,speed_stale:true,service:{at:1700000000,ok:true,stale:true}};
- await firstCard.getByText('Устарела',{exact:true}).first().waitFor();assert.ok((await firstCard.innerText()).includes('Устарела'));assert.ok(!(await firstCard.innerText()).includes('60,5'));
+ // Each metric now contains a separate last-success label after the result.
+ const staleFields=firstCard.locator('.stk-metrics dd');
+ await staleFields.filter({hasText:/^Устарела/}).first().waitFor();
+ assert.deepEqual(await staleFields.evaluateAll(rows=>rows.map(row=>row.firstChild.textContent)),['Устарела','Устарел','Устарела']);
+ assert.deepEqual(await staleFields.locator('.stk-when').allTextContents(),Array(3).fill('Успех · —'));
+ assert.ok(!(await firstCard.innerText()).includes('60,5'));
  assert.equal(await firstCard.getByText('ID сервера',{exact:true}).count(),0);
- await firstCard.getByText('Устарел',{exact:true}).waitFor();
  await firstCard.getByText('Между замерами нужна пауза в минуту',{exact:true}).waitFor();
  await page.waitForTimeout(3200);
  assert.equal(await firstCard.locator('details').first().evaluate(el=>el.open),true,'poll preserves details');
@@ -323,11 +435,68 @@ const fs = require('node:fs');
  await page.getByRole('status').filter({hasText:'Проверено 5 из 5. Проверка завершена'}).waitFor({timeout:10000});
  assert.deepEqual(batches.at(-1).ids,fixture.nodes.slice(6).map(node=>node.id));
  assert.deepEqual(batches.at(-1).kinds,['latency','speed']);
+ const quality=page.locator('.stk-test-panel details');
+ await quality.getByText('Диагностика канала',{exact:true}).click();
+ await quality.getByRole('button',{name:'Сравнить каналы'}).click();
+ const consent=page.getByRole('checkbox',{name:/Проверить отдачу/});
+ const longChoice=page.getByRole('checkbox',{name:'Одна длинная загрузка на маршрут',exact:true});
+ assert.equal(await longChoice.isChecked(),false);
+ assert.equal(await consent.isChecked(),false);
+ assert.equal(comparisons.length,0);
+ await consent.check();
+ await page.getByRole('button',{name:'Начать диагностику'}).click();
+ await quality.getByText('78,5 Мбит/с',{exact:true}).waitFor();
+ assert.equal(comparisons.length,1);
+ assert.equal(comparisons[0].speed_bytes,fixture.speed_bytes);
+ assert.equal(comparisons[0].id,fixture.selected_id);
+ assert.equal(comparisons[0].upload,true);
+ assert.equal(comparisons[0].extended,false);
+ assert.ok((await quality.innerText()).includes('76,6 Мбит/с'));
+ assert.match(await quality.innerText(),/Серия неполная.*вдвое или больше/);
+ assert.match(await quality.innerText(),/Учтено загрузок с тайм-аутом/);
+ assert.ok((await quality.innerText()).includes('111 мс'));
+ assert.ok((await quality.innerText()).includes('Не удалось измерить отдачу'));
+ await page.setViewportSize({width:390,height:844});
+ assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),'channel comparison fits mobile');
+ await quality.screenshot({path:dir+'/quality-mobile.png'});
+ await quality.getByRole('button',{name:'Сравнить каналы'}).click();
+ assert.equal(await consent.isChecked(),false);
+ await longChoice.check();
+ await page.getByText(/одну загрузку до .* на каждом маршруте/).waitFor();
+ assert.equal(await consent.isChecked(),false);
+ await page.getByRole('button',{name:'Начать диагностику'}).click();
+ await quality.getByText('280 Мбит/с',{exact:true}).waitFor();
+ assert.equal(comparisons.length,2);
+ assert.equal(comparisons[1].extended,true);
+ assert.equal(comparisons[1].upload,false);
+ assert.equal(comparisons[1].speed_bytes,fixture.speed_bytes);
+ assert.match(await quality.innerText(),/короче 0,5 с/);
+ assert.match(await quality.innerText(),/По одному замеру нельзя оценить разброс/);
+ assert.doesNotMatch(await quality.innerText(),/медиана|из 3/);
+ assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),'long download fits mobile');
+ await quality.screenshot({path:dir+'/quality-long-mobile.png'});
+ const directButton=quality.getByRole('button',{name:'Проверить напрямую'});
+ await directButton.click();
+ await page.getByText(/Всего до 32 МиБ/).waitFor();
+ assert.equal(comparisons.length,2);
+ await page.getByRole('button',{name:'Начать замер',exact:true}).click();
+ await quality.getByText('479,4 Мбит/с',{exact:true}).waitFor();
+ assert.equal(comparisons.length,3);
+ assert.deepEqual(comparisons[2],{id:fixture.selected_id,token:comparisons[2].token,speed_bytes:fixture.speed_bytes,direct_bytes:33554432});
+ assert.match(await quality.innerText(),/4 МиБ за 100 мс/);
+ assert.match(await quality.innerText(),/28 МиБ за 460 мс/);
+ assert.match(await quality.innerText(),/Обе загрузки короче 0,5 с/);
+ assert.doesNotMatch(await quality.innerText(),/медиана|ICMP|Через Латвия|Отдача/);
+ assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),'direct download fits mobile');
+ await quality.screenshot({path:dir+'/quality-direct-mobile.png'});
+ await page.setViewportSize({width:1440,height:1000});
+ await quality.getByText('Диагностика канала',{exact:true}).click();
  const names=fixture.nodes.slice(0,3).map(node=>node.name);
  for(let i=0;i<3;i++){
    const node=fixture.nodes[i];node.test={latency:[400,200,10][i],mbps:[80,20,100][i],latency_stale:i===2,speed_stale:i===2};
  }
  const sort=page.getByRole('combobox',{name:'Сортировка'});
+ await page.locator('#stk-pin').uncheck();
  await sort.selectOption('latency');
  await primaryGroup.locator('.stk-server h5').first().filter({hasText:names[1]}).waitFor();
  await sort.selectOption('speed');

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Pure subscription/selection/measurement contracts. No routing policy here.
 import { urlencode, urldecode } from 'lucihttp';
-import { ru_name } from '/usr/libexec/podkop-tools/policy.uc';
+import { ru_name, nonnegative_measurement } from '/usr/libexec/podkop-tools/policy.uc';
 
 function canonical(v) {
     if (type(v) == 'array') return '[' + join(',', map(v, canonical)) + ']';
@@ -51,12 +51,14 @@ function include_unique_profile(nodes, skipped, seen, node) {
         push(skipped, 'duplicate_connection');
         return;
     }
+    require_value(length(nodes) < 128, 'subscription_server_limit');
     seen[signature] = node;
     push(nodes, node);
 }
 
 function parse_xray_configs(configs, allow_empty) {
-    require_value(type(configs) == 'array' && length(configs) > 0 && length(configs) <= 256, 'invalid_root');
+    require_value(type(configs) == 'array' && length(configs) > 0, 'invalid_root');
+    require_value(length(configs) <= 256, 'subscription_input_limit');
     let nodes = [], skipped = [], connections = {};
     for (let profile in configs) {
         require_value(type(profile) == 'object' && type(profile.outbounds) == 'array', 'invalid_profile');
@@ -122,7 +124,7 @@ function parse_xray_configs(configs, allow_empty) {
             include_unique_profile(nodes, skipped, connections, { name, outbound: out });
         }
     }
-    require_value((allow_empty || length(nodes) > 0) && length(nodes) <= 128, 'empty_compatible_set');
+    require_value(allow_empty || length(nodes) > 0, 'empty_compatible_set');
     return { nodes, skipped };
 }
 
@@ -138,17 +140,20 @@ function merge_subscriptions(downloads) {
         for (let reason in download.skipped) push(skipped, reason);
         for (let node in download.nodes) {
             include_unique_profile(nodes, skipped, seen, node);
-            require_value(length(nodes) <= 128, 'subscription_server_limit');
         }
     }
     return { nodes, skipped };
 }
 
-function reconcile(previous, incoming, hash, legacy_primary_source_key) {
-    let assigned = {}, consumed = {};
+function matched_ids(previous, incoming, legacy_primary_source_key, preview) {
+    let assigned = {}, consumed = {}, profiles = {};
+    for (let old in previous) {
+        let key = canonical(normalized_outbound(old.outbound));
+        push(profiles[key] ??= [], old);
+    }
     for (let i = 0; i < length(incoming); i++) {
         let signature = canonical(normalized_outbound(incoming[i].outbound));
-        let matches = filter(previous, old => !consumed[old.id] && canonical(normalized_outbound(old.outbound)) == signature);
+        let matches = filter(profiles[signature] ?? [], old => !consumed[old.id]);
         if (length(matches) == 1) { assigned[i] = matches[0].id; consumed[matches[0].id] = true; }
     }
     for (let i = 0; i < length(incoming); i++) {
@@ -161,8 +166,19 @@ function reconcile(previous, incoming, hash, legacy_primary_source_key) {
         if (!length(matches) && legacy_primary_source_key && current.source_key == legacy_primary_source_key)
             matches = filter(available, old => !old.source_key);
         if (length(matches) == 1 && length(remaining) == 1) { assigned[i] = matches[0].id; consumed[matches[0].id] = true; }
-        else if (length(matches)) die('ambiguous_identity');
+        else if (length(matches) && !preview) die('ambiguous_identity');
     }
+    return assigned;
+}
+
+// Unmatched preview rows use deliberately invalid IDs. Only the name delta leaves the backend.
+export function preview_nodes(previous, incoming, legacy_primary_source_key) {
+    let ids = matched_ids(previous, incoming, legacy_primary_source_key, true);
+    return map(incoming, (n, i) => ({ ...n, id: ids[i] ?? ('preview-' + i) }));
+};
+
+function reconcile(previous, incoming, hash, legacy_primary_source_key) {
+    let assigned = matched_ids(previous, incoming, legacy_primary_source_key, false);
     // An old ID may be the hash of an address its owner has since rotated away from.
     // Reserve it even if that owner is absent, so reusing the address cannot adopt its selection.
     let reserved = {};
@@ -238,19 +254,43 @@ function proxy_uri(node) { return render_proxy_uri(node, false); }
 // Reproduce signed snapshots and exact file hashes from releases through 0.3.2.
 function legacy_proxy_uri(node) { return render_proxy_uri(node, true); }
 
-function sample(metrics, result, cap, min_bytes, min_seconds) {
-    let bytes = +metrics.size_download, body = +metrics.time_total - +metrics.time_starttransfer;
-    if (+metrics.http_code != 200) return { error: 'unexpected_http_status' };
-    if (index([0, 28, 63], result) < 0) return { error: 'transfer_failed' };
+function transfer_error(code, http) {
+    if (code == 5 || code == 6) return 'dns_failed';
+    if (code == 7) return 'connect_failed';
+    if (code == 28) return 'transfer_timeout';
+    if (index([35, 51, 58, 59, 60, 77, 83, 90, 91], code) >= 0) return 'tls_failed';
+    return code || !http ? 'transfer_failed' : 'unexpected_http_status';
+}
+
+function sample_body(metrics, result, cap, min_bytes, min_seconds, http_status) {
+    if (http_status != 200)
+        return { error: http_status ? 'unexpected_http_status' : transfer_error(result, 0) };
+    if (index([0, 28, 63], result) < 0) return { error: transfer_error(result, http_status) };
+    let bytes = metrics.size_download, start = metrics.time_starttransfer, end = metrics.time_total;
+    if (!nonnegative_measurement(bytes) || int(bytes) != bytes ||
+        !nonnegative_measurement(start) || !nonnegative_measurement(end) || end < start)
+        return { error: 'invalid_sample' };
+    // curl reports microseconds. A floating subtraction such as 1.4 - 0.9
+    // can otherwise reject an exact 500000 us sample at the minimum duration.
+    let body_us = int((end - start) * 1000000.0 + 0.5);
+    let body = body_us / 1000000.0;
+    if (result == 28 && bytes < min_bytes) return { error: 'insufficient_sample', bytes, seconds: body };
     if (bytes > cap || body <= 0) return { error: 'invalid_sample' };
     let complete = result == 0 && bytes == cap;
     if (bytes < min_bytes || (body < min_seconds && !complete)) return { error: 'insufficient_sample', bytes, seconds: body };
-    return { mbps: bytes * 8.0 / body / 1000000.0, bytes, seconds: body,
+    return { mbps: bytes * 8.0 / body_us, bytes, seconds: body,
         short_sample: body < min_seconds,
         limit: result == 28 ? 'time' : result == 63 || bytes == cap ? 'bytes' : 'complete' };
 }
+function sample(metrics, result, cap, min_bytes, min_seconds) {
+    let http_status = int(metrics.http_code) ?? 0;
+    let data = sample_body(metrics, result, cap, min_bytes, min_seconds, http_status);
+    return { ...data, curl_code: result, http_status };
+}
 
-function service_sample(metrics, result, body, expected, mime, markers) {
+
+
+function check_service(metrics, result, body, expected, mime, markers) {
     let fail = code => ({ ok: false, error: code });
     if (expected < 200 || expected > 299 || type(markers) != 'array' || !length(markers)) return fail('service_invalid_contract');
     if (result == 60 || +metrics.ssl_verify_result != 0) return fail('service_tls_failed');
@@ -262,6 +302,11 @@ function service_sample(metrics, result, body, expected, mime, markers) {
     for (let marker in markers) if (!length(marker) || index(body, marker) < 0) return fail('service_content_mismatch');
     return { ok: true, http_status: +metrics.http_code, bytes: length(body), tls_verified: true };
 }
+function service_sample(metrics, result, body, expected, mime, markers) {
+    let outcome = check_service(metrics, result, body, expected, mime, markers);
+    return { ...outcome, curl_code: result, http_status: int(metrics.http_code) ?? 0 };
+}
+
 
 // Decides only when to re-fetch/apply, never whether data is safe to activate.
 function deferred_gate(candidate, series, now, delay, max_wait) {
@@ -324,8 +369,15 @@ function link_profile(link) {
 }
 
 function parse_links(raw) {
-    let lines = filter(map(split(raw, '\n'), line => trim(line)), line => length(line) && substr(line, 0, 1) != '#');
-    require_value(length(lines) <= 256 && length(filter(lines, line => match(line, /^vless:\/\//))), 'invalid_json');
+    let lines = [], has_vless = false;
+    for (let input in split(raw, '\n')) {
+        let line = trim(input);
+        if (!length(line) || substr(line, 0, 1) == '#') continue;
+        if (substr(line, 0, 8) == 'vless://') has_vless = true;
+        if (length(lines) < 257) push(lines, line);
+        if (has_vless && length(lines) > 256) die('subscription_input_limit');
+    }
+    require_value(has_vless, 'invalid_json');
     let downloads = [];
     for (let line in lines) {
         if (!match(line, /^vless:\/\//)) { push(downloads, { nodes: [], skipped: ['unsupported_protocol'] }); continue; }
@@ -356,5 +408,5 @@ function parse_provider(raw) {
     return parse_links(value);
 }
 
-export { canonical, encode, decode, parse_provider, reconcile, plan, proxy_uri, legacy_proxy_uri, normalized_outbound,
+export { transfer_error, canonical, encode, decode, parse_provider, reconcile, plan, proxy_uri, legacy_proxy_uri, normalized_outbound,
     subscription_urls, merge_subscriptions, sample, service_sample, deferred_gate };
