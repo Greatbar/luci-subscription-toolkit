@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.1 — 2026-12-15
+
+- Show the current subscription step and elapsed time, including queued checks and preparation timeouts.
+- Compare recent speed measurements by median and range. Skip repeated transport failures in batch tests.
+- Require a second win before switching by speed and account for recent manual measurements.
+- Continue to the next reserve if a local probe fails to start. Switch only after a successful check. Reload LuCI tabs after installing the update.
+
+## 0.6.0-r4 (Experimental)
+
+- Reserve enough time to probe a fallback after slow cleanup and stop unresponsive staging commands.
+- Track queued checks by token and keep subscription status current while a picker has focus.
+- Clear stale speed skips after new measurements in another tab.
+- Defer speed-based switching when two recent manual transfers contradict the automatic result.
+
+## 0.6.0-r3 (Experimental)
+
+- Give reserve refreshes time for both Podkop generation passes and report staging timeouts separately.
+- Show the current subscription step and elapsed time during checks and applies.
+- Display the median and range of recent comparable results. Skip batch speed downloads after two transport failures.
+- Prioritize promising candidates in speed-aware selection and require a second win before switching.
+
 ## 0.6.0-r2 (Experimental)
 
 - Verify filtered source membership before measuring, retain skipped speed retries and synchronize browser marks across tabs.

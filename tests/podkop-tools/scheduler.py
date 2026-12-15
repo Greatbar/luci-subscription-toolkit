@@ -26,8 +26,8 @@ with (b/'exclusive').open('a') as f:
   for p in self.children:
    if p.poll() is None:p.terminate();p.communicate(timeout=10)
   self.tmp.cleanup()
- def start(self,kind,**env):
-  p=subprocess.Popen(['sh',str(self.task),kind],env={**self.env,**env},stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);self.children.append(p);return p
+ def start(self,kind,*args,**env):
+  p=subprocess.Popen(['sh',str(self.task),kind,*args],env={**self.env,**env},stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);self.children.append(p);return p
  def done(self,p,code=0):
   out,err=p.communicate(timeout=12);self.assertEqual(p.returncode,code,(out,err));return json.loads(out)
  def until(self,path):
@@ -36,6 +36,63 @@ with (b/'exclusive').open('a') as f:
    if time.monotonic()>deadline:self.fail('timed out waiting for '+str(path))
    time.sleep(.02)
  def receipts(self,family):return [json.loads(p.read_text()) for p in (self.base/'scheduler').glob(family+'-*.json')]
+ def fetch_result(self,token,error=None):
+  path=self.base/f'fetch-result-{token}.json'
+  self.assertEqual(json.loads(path.read_text()),dict(token=token,ok=error is None,error=error))
+  self.assertEqual(path.stat().st_mode&0o777,0o600)
+ def test_rpc_fetch_validates_and_echoes_token(self):
+  rpc=self.root/'rpc'
+  rpc.write_text((ROOT/'root/usr/libexec/rpcd/podkop-tools').read_text().replace('/usr/libexec/podkop-tools/task','sh '+str(self.task)))
+  def call(request):
+   return subprocess.run(['sh',str(rpc),'call','fetch'],input=json.dumps(request),env=self.env,text=True,capture_output=True,timeout=4)
+  token=os.urandom(32).hex()
+  for bad in [None,False,'../bad','x'*64,'a'*63,token+'\n']:
+   self.assertNotEqual(call(dict(token=bad)).returncode,0,bad)
+  self.assertFalse((self.base/'calls').exists())
+  self.assertEqual(json.loads(call(dict(token=token)).stdout),dict(ok=True,queued=True,token=token))
+  self.until(self.base/f'fetch-result-{token}.json');self.fetch_result(token)
+  # A receipt is published while the owner still holds the queue lock.
+  with (self.base/'queue-fetch.lock').open('w') as mutex:
+   fcntl.flock(mutex,fcntl.LOCK_EX)
+  self.assertEqual(json.loads(call({}).stdout),dict(ok=True,queued=True))
+  deadline=time.monotonic()+4
+  while len(self.receipts('fetch'))<2 or (self.base/'waiting-fetch').exists():
+   if time.monotonic()>deadline:self.fail('legacy fetch never completed')
+   time.sleep(.02)
+  self.assertEqual((self.base/'calls').read_text().splitlines(),['fetch','fetch'])
+ def test_fetch_receipt_identifies_queued_job_and_rejected_duplicate(self):
+  token=os.urandom(32).hex();other='d'*64
+  (self.base/'status.json').write_text(json.dumps({'fetch_error':'previous_error'}))
+  with (self.base/'job.lock').open('w') as mutex:
+   fcntl.flock(mutex,fcntl.LOCK_EX)
+   job=self.start('fetch',token,TEST_SECONDS='0.5');self.until(self.base/'waiting-fetch')
+   self.done(self.start('fetch',other),1);self.fetch_result(other,'duplicate')
+   self.assertFalse((self.base/f'fetch-result-{token}.json').exists())
+  self.until(self.base/'started')
+  self.assertEqual((self.base/'job'/'subscription-token').read_text().strip(),token)
+  self.done(job);self.fetch_result(token)
+  self.assertEqual((self.base/'calls').read_text().splitlines(),['fetch'])
+ def test_apply_and_fetch_receipts_remain_independent(self):
+  token=os.urandom(32).hex()
+  self.done(self.start('fetch',token,TEST_FAIL='1'),1)
+  (self.base/'started').unlink()
+  job=self.start('apply-prepared','e'*64,token,TEST_SECONDS='0.5');self.until(self.base/'started')
+  self.assertEqual((self.base/'job'/'subscription-token').read_text().strip(),token)
+  self.done(job)
+  self.assertEqual(json.loads((self.base/f'apply-result-{token}.json').read_text()),dict(token=token,ok=True,error=None))
+  self.fetch_result(token,'subscription_unavailable_or_invalid')
+ def test_fetch_receipt_on_timeout_and_failure(self):
+  token=os.urandom(32).hex()
+  self.task.write_text(self.task.read_text().replace('queued_mono + 90','queued_mono + 1').replace('timeout -s TERM 300','timeout -s TERM 1'))
+  with (self.base/'job.lock').open('w') as mutex:
+   fcntl.flock(mutex,fcntl.LOCK_EX)
+   self.done(self.start('fetch',token),1);self.fetch_result(token,'lock_timeout')
+  for i in range(52):(self.base/f'fetch-result-{i:064x}.json').write_text('{}')
+  self.done(self.start('fetch','e'*64,TEST_FAIL='1'),1)
+  self.fetch_result('e'*64,'subscription_unavailable_or_invalid')
+  self.assertLessEqual(len(list(self.base.glob('fetch-result-*.json'))),48)
+  p=self.start('fetch','f'*64,TEST_SECONDS='2');p.communicate(timeout=4)
+  self.assertEqual(p.returncode,124);self.fetch_result('f'*64,'fetch_timeout')
  def test_health_requests_checkpoint_in_long_batch(self):
   job=self.base/'job';job.mkdir();(job/'batch-token').write_text('b'*64)
   with (self.base/'job.lock').open('w') as mutex:

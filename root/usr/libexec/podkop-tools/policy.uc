@@ -112,13 +112,26 @@ export function performance_better(active, candidate, config) {
     let current = transfer_time(active), next = transfer_time(candidate);
     return current != null && next != null && next < current && latency_improves(current, next, config);
 };
-export function performance_target(nodes, active, cursor) {
+export function performance_target(nodes, active, cursor, metrics) {
     let count = length(nodes);
     if (!count) return null;
     let position = cursor % count;
     // Keep the cursor in the full list even as the active server changes.
     if (nodes[position].id == active) position = (position + 1) % count;
     let node = nodes[position];
+    if (metrics) {
+        // A manual result can nominate a challenger, never authorize a switch.
+        let best = null, fastest = transfer_time(metrics[active]);
+        for (let candidate in nodes) {
+            if (candidate.id == active) continue;
+            let estimate = transfer_time(metrics[candidate.id]);
+            if (estimate != null && (fastest == null || estimate < fastest)) {
+                best = candidate;
+                fastest = estimate;
+            }
+        }
+        if (best && best.id != node.id) return { node: best, cursor, priority: true };
+    }
     return node.id == active ? null : { node, cursor: (position + 1) % count };
 };
 export function latency_target(nodes, active, metrics, deferred, cursor, config) {

@@ -5,7 +5,7 @@ import * as maintenance from '/usr/libexec/podkop-tools/maintenance.uc';
 import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import * as journal from '/usr/libexec/podkop-tools/journal.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
-import { ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, auto_selection_window, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event } from '/usr/libexec/podkop-tools/policy.uc';
+import { ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, auto_selection_window, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event, nonnegative_measurement } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
 import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
@@ -19,14 +19,23 @@ const PENDING_IDENTITY_VERSION = 2;
 let ctx = cursor(), probe_pid = null, batch_request = null;
 let execution_deadline = null, runtime_cache = null;
 function monotime() { return +split(trim(fs.readfile('/proc/uptime')), ' ')[0]; }
+// Leave time for the worker to report a failed stage before task's 300 s
+// watchdog. This bound applies only to the generator and its validation.
+const staging_deadline = monotime() + 270;
 function budget(cap, reserve) {
     let value = execution_deadline == null ? cap : remaining(execution_deadline, monotime(), cap, reserve ?? 0);
     if (value < 0.05) die('budget_exhausted');
     return value;
 }
 function q(v) { return "'" + replace('' + v, /'/g, "'\\''") + "'"; }
-function run(args) {
-    if (execution_deadline != null && args[0] != '/bin/kill') args = ['/usr/bin/timeout', '-s', 'TERM', '' + budget(300), ...args];
+function run(args, staging) {
+    if (staging) {
+        let seconds = min(execution_deadline ?? staging_deadline, staging_deadline) - monotime();
+        if (seconds < 0.05) die('generation_timeout');
+        args = ['/usr/bin/timeout', '-s', 'TERM', '-k', '1', '' + seconds, ...args];
+    } else if (execution_deadline != null && args[0] != '/bin/kill') {
+        args = ['/usr/bin/timeout', '-s', 'TERM', '' + budget(300), ...args];
+    }
     let proc = fs.popen(join(' ', map(args, q)) + ' 9>&- 2>/dev/null', 'r');
     if (!proc) die('process_failed');
     let out = proc.read('all') ?? '', code = proc.close();
@@ -530,7 +539,7 @@ function reset_tests() {
         delete progress.pending;
         save(auto_path, progress);
     }
-    if (status.auto_speed?.reason == 'short_sample_pending') delete status.auto_speed;
+    if (index(['short_sample_pending', 'comparison_pending', 'candidate_unstable'], status.auto_speed?.reason) >= 0) delete status.auto_speed;
     save(TMP + '/tests.json', retained);
     save(TMP + '/quality.json', recent_sample(report?.started_at, now, 59) ? { started_at: report.started_at } : {});
     delete status.batch;
@@ -542,7 +551,8 @@ function reset_tests() {
 }
 function same_latency_context(test, profile, endpoint) {
     return test?.latency_profile_signature == profile && test.latency_endpoint == endpoint &&
-        (test.latency_basis == 'clash' || test.latency_dns == bootstrap_context());
+        (test.latency_basis == 'clash' || (test.latency_dns == bootstrap_context() &&
+            (test.latency_timeout ?? 5) == int(cfg('probe_timeout_seconds', '5'))));
 }
 function best_latency_metrics(nodes, records, tests, now, basis, endpoint) {
     let metrics = {};
@@ -561,8 +571,36 @@ function best_latency_metrics(nodes, records, tests, now, basis, endpoint) {
     }
     return metrics;
 }
+// The latest reading keeps its original fields. Only four older successes
+// survive in tmpfs, never across a failed probe or a change of context.
+function measurement_window(item, kind, now) {
+    let speed = kind == 'speed', ttl = speed ? 1800 : 900;
+    let at = speed ? item.at : item.latency_at, value = speed ? item.mbps : item.latency;
+    if ((speed ? item.error : item.latency_error) || !recent_sample(at,now,ttl) ||
+        !nonnegative_measurement(value)) return [];
+    let previous = item[kind + '_history'];
+    let rows = type(previous) == 'array' ? filter(previous, row => type(row) == 'array' &&
+        recent_sample(row[0],now,ttl) && row[0] <= at && nonnegative_measurement(row[1])) : [];
+    push(rows,[at,value]);
+    return rows;
+}
+function remember_measurement(item, kind, at, comparable) {
+    let rows = comparable ? measurement_window(item, kind, at) : [];
+    if (length(rows)) item[kind + '_history'] = slice(rows, max(0, length(rows)-4));
+    else delete item[kind + '_history'];
+}
+function measurement_summary(item, kind, now) {
+    let values = map(measurement_window(item, kind, now), row => row[1]);
+    let count = length(values);
+    if (count < 2) return null;
+    sort(values, (a,b) => a < b ? -1 : a > b ? 1 : 0);
+    return { count, min: values[0], max: values[count-1],
+        median: (values[int((count-1)/2)] + values[int(count/2)]) * 0.5 };
+}
 function write_latency_test(item, node, result, basis, endpoint, at) {
     let profile = canonical(node.outbound);
+    let comparable = same_latency_context(item, profile, endpoint) && item.latency_basis == basis;
+    remember_measurement(item, 'latency', at, result.ok && comparable);
     if (result.ok) {
         // The current success already carries latency_at. Keep a second
         // timestamp only while a later failure hides the last success.
@@ -570,15 +608,20 @@ function write_latency_test(item, node, result, basis, endpoint, at) {
         item.latency = result.delay;
         delete item.latency_error;
     } else {
-        if (!same_latency_context(item, profile, endpoint) || item.latency_basis != basis) delete item.latency_ok_at;
+        if (!comparable) delete item.latency_ok_at;
         else if (!item.latency_error && item.latency != null) item.latency_ok_at = item.latency_at;
         delete item.latency;
         item.latency_error = result.error ?? 'latency_failed';
     }
     item.latency_profile_signature = profile;
     item.latency_endpoint = endpoint;
-    if (basis == 'isolated') item.latency_dns = bootstrap_context();
-    else delete item.latency_dns;
+    if (basis == 'isolated') {
+        item.latency_dns = bootstrap_context();
+        item.latency_timeout = int(cfg('probe_timeout_seconds', '5'));
+    } else {
+        delete item.latency_dns;
+        delete item.latency_timeout;
+    }
     item.latency_at = at;
     item.latency_basis = basis;
     item.latency_curl_code = result.curl_code;
@@ -684,9 +727,34 @@ function independent_uci(config) {
     if (value.settings) delete value.settings.config_path;
     return canonical(value);
 }
-function native_generation() {
-    must(['/usr/libexec/podkop-tools/generate'], 'generation_failed');
-    must(['/usr/bin/sing-box', 'check', '-c', JOB + '/generated.json'], 'validation_failed');
+// The job directory belongs to the routing lock owner and disappears on exit.
+// A lost progress update must never prevent an apply or its rollback.
+const SUBSCRIPTION_STAGES = ['download', 'prepare', 'baseline', 'candidate', 'validate', 'apply'];
+let subscription_started = null;
+function subscription_stage(stage) {
+    subscription_started ??= monotime();
+    try { save(JOB + '/subscription.json', { stage, started: subscription_started }); }
+    catch (e) { /* Optional display state. */ }
+}
+function subscription_progress() {
+    try {
+        let job = load(JOB + '/subscription.json'), now = monotime();
+        if (index(SUBSCRIPTION_STAGES, job?.stage) >= 0 &&
+            index(['int','double'], type(job.started)) >= 0 && job.started >= 0 && job.started <= now)
+            return { stage: job.stage, elapsed_seconds: int(now - job.started) };
+    } catch (e) { /* A concurrent job may have finished. */ }
+    return null;
+}
+function native_generation(candidate) {
+    subscription_stage(candidate ? 'candidate' : 'baseline');
+    // Only the staging commands get a forced stop. Never kill a MAIN write.
+    // timeout can itself be killed with the process group after the grace period.
+    let timed_out = code => code == 124 || monotime() >= min(execution_deadline ?? staging_deadline, staging_deadline);
+    let result = run(['/usr/libexec/podkop-tools/generate'], true);
+    if (result.code) die(timed_out(result.code) ? 'generation_timeout' : 'generation_failed');
+    if (candidate) subscription_stage('validate');
+    result = run(['/usr/bin/sing-box', 'check', '-c', JOB + '/generated.json'], true);
+    if (result.code) die(timed_out(result.code) ? 'generation_timeout' : 'validation_failed');
     let generated = load(JOB + '/generated.json');
     sections.validate_tags(generated);
     return generated;
@@ -711,9 +779,7 @@ function stage(candidate) {
     let baseline = independent_snapshot(native_generation());
     if (!staged.set('podkop', 'main', 'selector_proxy_links', map(candidate.nodes, proxy_uri)) ||
         !staged.set('podkop', 'settings', 'config_path', JOB + '/generated.json') || !staged.commit('podkop')) die('staging_failed');
-    must(['/usr/libexec/podkop-tools/generate'], 'generation_failed');
-    must(['/usr/bin/sing-box', 'check', '-c', JOB + '/generated.json'], 'validation_failed');
-    let generated = load(JOB + '/generated.json');
+    let generated = native_generation(true);
     if (independent_uci(staged) != independent) die('routing_changed');
     sections.assert_preserved(baseline, independent_snapshot(generated));
     candidate.independent_snapshot = independent_snapshot(generated);
@@ -1048,6 +1114,7 @@ function apply_candidate(candidate, urgent, selection_reason, confirmed) {
     let state = state_seed(), selected = actual_selection(state);
     if (selected != candidate.before_selected) die('selection_changed');
     stage(candidate);
+    subscription_stage('apply');
     if (filehash('/etc/config/podkop') != candidate.staged_from) die('uci_changed');
     if (actual_selection(state) != selected) die('state_conflict');
     let chosen = filter(candidate.nodes, n => n.id == candidate.selected_id)[0];
@@ -1149,6 +1216,7 @@ function download_source(url, paths, started) {
     return { parsed, used };
 }
 function download_subscription(accepted) {
+    subscription_stage('download');
     let urls = subscription_urls(ctx);
     validate_sources(urls);
     let saved = accepted ?? load(BASE + '/state.json', {});
@@ -1197,24 +1265,31 @@ function fetch() {
     require_operation('fetch');
     expire_pending();
     let downloaded = download_subscription(), verified_at = downloaded.verified_at, used = downloaded.used;
+    subscription_stage('prepare');
     let incoming = downloaded.nodes, stage_error = null;
     // A successful download survives an unavailable Selector/native generator.
     // This private snapshot is never an approved pending transaction.
     save(BASE + '/download.json', { nodes: incoming, verified_at, skipped: downloaded.skipped, source_order: downloaded.source_order });
+    // Finish staging inside the 300 s task watchdog even after a 40 s fetch.
+    // Preserve the shorter limit supplied by health or emergency recovery.
+    let outer = execution_deadline;
+    execution_deadline ??= monotime() + 180;
     try {
         if (fs.stat(BASE + '/transaction.json')) die('recovery_required');
         let state = state_seed(), selected = actual_selection(state);
         incoming = reconcile(state.nodes, downloaded.nodes, hash, legacy_primary_key(state, downloaded.source_order));
         accept_snapshot(state, incoming, selected, verified_at, downloaded.skipped, downloaded.source_order);
     } catch (e) {
-        let safe = ['recovery_required', 'unsupported_main', 'unsupported_runtime', 'api_unavailable', 'runtime_unavailable', 'state_conflict',
+        let expired = e.message == 'budget_exhausted' || monotime() >= execution_deadline;
+        let safe = ['generation_timeout', 'recovery_required', 'unsupported_main', 'unsupported_runtime', 'api_unavailable', 'runtime_unavailable', 'state_conflict',
             'generator_unavailable', 'dependency_missing', 'sing_box_unavailable', 'validation_failed', 'generation_failed', 'fallback_not_verified',
             'generated_nodes_mismatch', 'routing_changed', 'uci_changed', 'unrepresentable_stock_uri', 'ambiguous_identity'];
-        stage_error = index(safe, e.message) >= 0 ? e.message : 'operation_failed';
+        stage_error = expired ? 'generation_timeout' : index(safe, e.message) >= 0 ? e.message : 'operation_failed';
         // Never allow an older staged candidate to masquerade as this download.
         fs.unlink(BASE + '/pending.json');
         status_update({ state: 'downloaded', pending: false });
     }
+    execution_deadline = outer;
     save(TMP + '/fetch-path.json', used);
     status_update({ last_success: verified_at, downloaded_count: length(downloaded.nodes), skipped: length(downloaded.skipped),
         fetch_path: used == 'system' ? 'system' : used == 'direct' ? 'direct' : 'saved_server', error: null, fetch_error: null, fetch_stage_error: stage_error });
@@ -1262,6 +1337,7 @@ function apply_pending(manual, approved_version) {
     apply_pending_candidate(state, pending);
 }
 function apply_prepared(approved_version) {
+    subscription_stage('prepare');
     status_update({ last_apply_attempt: time(), last_apply_error: null, apply_blocked_reason: null });
     let pending = load(BASE + '/pending.json');
     if (!match(approved_version ?? '', /^[a-f0-9]{64}$/) || pending?.source_hash != approved_version) die('pending_changed');
@@ -1289,6 +1365,7 @@ function apply_verified(approved_version) {
     if (!memory || +memory[1] < 32768) die('router_busy');
     let endpoint = cfg('health_url', 'https://www.gstatic.com/generate_204');
     let probe_error = null;
+    subscription_stage('prepare');
     execution_deadline = verification_deadline;
     try {
         start_probe_set(map(nodes, n => n.outbound));
@@ -1433,6 +1510,34 @@ function auto_cooldown(id, progress) {
     return type(progress?.ids) == 'array' && index(progress.ids, id) >= 0 &&
         monotime() >= progress.at && monotime() - progress.at < 60;
 }
+function manual_performance_metrics(nodes, tests, now, endpoint) {
+    let metrics = {}, key = speed_context();
+    for (let node in nodes) {
+        let test = tests[node.id];
+        if (test?.latency_basis != 'isolated' || test.latency_error || test.error ||
+            !recent_sample(test.at, now, 1800) || !recent_sample(test.latency_at, now, 900)) continue;
+        let profile = canonical(node.outbound);
+        if (test.profile_signature != profile || test.speed_context != key ||
+            !same_latency_context(test, profile, endpoint)) continue;
+        metrics[node.id] = {
+            delay: measurement_summary(test, 'latency', now)?.median ?? test.latency,
+            mbps: measurement_summary(test, 'speed', now)?.median ?? test.mbps
+        };
+    }
+    return metrics;
+}
+// Re-evaluate the advantage using up to three recent manual downloads.
+// Keep the freshly measured delays fixed so only throughput varies.
+function repeated_slow_transfers(candidate, test, now, active, delay, config) {
+    if (test?.profile_signature != canonical(candidate.outbound) || test.speed_context != speed_context())
+        return false;
+    let rows = measurement_window(test, 'speed', now);
+    let slow = 0;
+    for (let row in slice(rows, max(0, length(rows) - 3))) {
+        if (!performance_better(active, { delay, mbps: row[1] }, config)) slow++;
+    }
+    return slow >= 2;
+}
 function compare_auto_speed(state, active, eligible, config, settings_contents) {
     if (fs.readfile(SETTINGS) != settings_contents) return auto_speed_issue('settings_changed');
     let path = TMP + '/auto-speed.json', started = monotime(), progress;
@@ -1443,10 +1548,8 @@ function compare_auto_speed(state, active, eligible, config, settings_contents) 
         (progress.at != null && index(['int', 'double'], type(progress.at)) < 0))
         return auto_speed_issue('state_unavailable');
     if (progress.at != null && started - progress.at < 1800) return;
-    let slot = performance_target(eligible, active.id, progress.cursor ?? 0);
-    if (!slot) return auto_speed_issue('no_candidate');
     if (!speed_probe_ready()) return auto_speed_issue('router_busy');
-    let candidate = slot.node, cap, seconds, url, control;
+    let cap, seconds, url, control;
     try {
         cap = min(number('speed_bytes', 4194304, 262144, 16777216), 4194304);
         seconds = min(number('speed_seconds', 6, 2, 15), 6);
@@ -1455,16 +1558,28 @@ function compare_auto_speed(state, active, eligible, config, settings_contents) 
         check_url(url);
         check_url(control);
     } catch (e) { return auto_speed_issue('invalid_settings'); }
-    let tests = latency_tests(), previous_cursor = progress.cursor ?? 0;
-    if (manual_cooldown(tests[active.id],time()) || manual_cooldown(tests[candidate.id],time()))
+    let tests = latency_tests(), now = time();
+    let pair_key = node => canonical([active.id,active.outbound,node.id,node.outbound,url,control,cap,seconds,config,bootstrap_context()]);
+    // Keep a provisional winner by ID, even if it moved or its manual samples expired.
+    let candidate = null;
+    if (progress.pending && progress.at != null && started - progress.at <= 172800 && progress.ids?.[0] == active.id)
+        candidate = filter(eligible, n => n.id != active.id && n.id == progress.ids[1])[0];
+    let confirmed = candidate && progress.pending == pair_key(candidate);
+    if (!confirmed) {
+        // Every priority challenge leaves the next ordinary turn to discovery.
+        let hints = progress.priority ? null : manual_performance_metrics(eligible, tests, now, control);
+        let slot = performance_target(eligible, active.id, progress.cursor ?? 0, hints);
+        if (!slot) return auto_speed_issue('no_candidate');
+        candidate = slot.node;
+        progress.cursor = slot.cursor;
+        progress.priority = !!slot.priority;
+    }
+    if (manual_cooldown(tests[active.id], now) || manual_cooldown(tests[candidate.id], now))
         return auto_speed_issue('speed_cooldown');
     // Consume a provisional win on the very next comparison, including failures.
-    let pair = canonical([active.id,active.outbound,candidate.id,candidate.outbound,url,control,cap,seconds,config,bootstrap_context()]);
-    let confirmed = progress.pending == pair && started - progress.at <= 172800;
     delete progress.pending;
     // HTTPS control uses only a small response. Advance past a failed candidate
     // without charging the separate download budget.
-    progress.cursor = slot.cursor;
     try { save(path, progress); }
     catch (e) { return auto_speed_issue('state_unavailable'); }
     execution_deadline = started + 30;
@@ -1485,13 +1600,15 @@ function compare_auto_speed(state, active, eligible, config, settings_contents) 
     if (!auto_speed_enabled(settings) || !best_latency_enabled(settings) ||
         cfg('enabled', '0', settings) != '1' || fs.readfile(SETTINGS) != settings_contents)
         return auto_speed_issue('settings_changed');
-    if (performance_better({ delay: current.delay, mbps: active_speed.mbps },
-        { delay: next.delay, mbps: candidate_speed.mbps }, config)) {
-        if ((active_speed.short_sample || candidate_speed.short_sample) && !confirmed) {
-            progress.pending = pair;
-            progress.cursor = previous_cursor;
+    let reference = { delay: current.delay, mbps: active_speed.mbps };
+    if (performance_better(reference, { delay: next.delay, mbps: candidate_speed.mbps }, config)) {
+        if (repeated_slow_transfers(candidate, tests[candidate.id], time(), reference, next.delay, config))
+            return auto_speed_issue('candidate_unstable');
+        if (!confirmed) {
+            progress.pending = pair_key(candidate);
             try { save(path, progress); } catch (e) { return auto_speed_issue('state_unavailable'); }
-            return auto_speed_issue('short_sample_pending');
+            return auto_speed_issue(active_speed.short_sample || candidate_speed.short_sample ?
+                'short_sample_pending' : 'comparison_pending');
         }
         try { activate_verified(state, active.id, candidate, 'best_latency', null, settings); }
         catch (e) {
@@ -1523,15 +1640,16 @@ function compare_best_latency(state, active, health_state, now, config, eligible
     if (!target && (metrics[active.id] || deferred[active.id])) return;
 
     execution_deadline = monotime() + 30;
-    let b = target ? strict_measure(target, 5, endpoint) : null;
-    let a = !deferred[active.id] && (b?.ok || !metrics[active.id]) ? strict_measure(active, 5, endpoint) : null;
+    let seconds = number('probe_timeout_seconds', 5, 1, 5);
+    let b = target ? strict_measure(target, seconds, endpoint) : null;
+    let a = !deferred[active.id] && (b?.ok || !metrics[active.id]) ? strict_measure(active, seconds, endpoint) : null;
     let measured = false, at = time();
     for (let pair in [[active, a], [target, b]]) {
         let node = pair[0], result = pair[1];
         if (!result) continue;
         if (result.ok == null) {
             unavailable[node.id] = { latency_profile_signature: canonical(node.outbound), latency_endpoint: endpoint,
-                latency_dns: bootstrap_context(), latency_at: at };
+                latency_dns: bootstrap_context(), latency_timeout: seconds, latency_at: at };
         } else {
             write_latency_test(tests[node.id] ??= {}, node, result, 'isolated', endpoint, at);
             delete unavailable[node.id];
@@ -1544,6 +1662,22 @@ function compare_best_latency(state, active, health_state, now, config, eligible
     save(TMP + '/health-v2.json', health_state);
     if (a?.ok && b?.ok && b.delay < a.delay && latency_improves(a.delay, b.delay, config))
         activate_verified(state, active.id, target, 'best_latency');
+}
+function recovery_fetch(progress, now, reserve_seconds) {
+    let outer = execution_deadline;
+    execution_deadline = outer - reserve_seconds;
+    try {
+        fetch();
+        progress.fetch_error = null;
+    } catch (e) {
+        stop_probe();
+        progress.fetch_error = 'subscription_unavailable_or_invalid';
+    }
+    execution_deadline = outer;
+    progress.fetch_at = now;
+    // The following reserve search is separate from preparing a subscription.
+    fs.unlink(JOB + '/subscription.json');
+    subscription_started = null;
 }
 function recover_active(state,selected,settings) {
     let position = index(map(state.nodes, n => n.id), selected);
@@ -1589,11 +1723,10 @@ function recover_active(state,selected,settings) {
             failures: (last?.selected_id == selected ? (last.failures ?? 0) : 0) + 1 } });
     }
     if(progress.stage=='fetch') {
-        let outer=execution_deadline;
-        execution_deadline=min(outer-2,monotime()+15);
-        try { fetch();progress.fetch_error=null; } catch(e){stop_probe();progress.fetch_error='subscription_unavailable_or_invalid';}
-        execution_deadline=outer;
-        progress.fetch_at=now;progress.stage='same';save(TMP+'/recovery-v2.json',progress);
+        // Allow 2 s for probe cleanup, 2 s for bookkeeping, the 7 s
+        // minimum search window and 2 s for the final selector checks.
+        recovery_fetch(progress, now, 13);
+        progress.stage='same';save(TMP+'/recovery-v2.json',progress);
     }
     let pending=expire_pending(), incoming=pending_fresh(pending)?pending.nodes:[];
     let candidates=[], seen={}, excluded = automatic_exclusions(ctx, state.nodes, incoming);
@@ -1616,15 +1749,17 @@ function recover_active(state,selected,settings) {
     for(let n in order)if(n.id!=selected)add(n);
     // Include saved profiles even when provider offers an unreachable new revision.
     for(let n in priority_order(state.nodes,meta.preferred_id,priorities()))if(n.id!=selected)add(n);
-    let search_end=min(execution_deadline-2,monotime()+20), exhausted=true;
+    let search_end=min(execution_deadline-2,monotime()+20), exhausted=true, local_errors=0;
     for(let candidate in candidates) {
         let key=hash(canonical(candidate.outbound));
         if(progress.seen[key])continue;
-        if(search_end-monotime()<7){exhausted=false;break;}
+        if(local_errors>=2 || search_end-monotime()<7){exhausted=false;break;}
         progress.stage=candidate.id==selected?'same':'reserves';progress.cursor++;
         let ok=strict_probe(candidate,5);
-        if(ok==null){exhausted=false;break;}
+        // 'seen' tracks attempts in this sweep, not negative health results.
+        // Retry unknowns after the sweep and bound local startup failures per pass.
         progress.seen[key]=true;save(TMP+'/recovery-v2.json',progress);
+        if(ok==null){local_errors++;continue;}
         if(ok){
             if(actual_selection(state)!=selected)die('selection_changed');
             // A late external choice cancels the recovery rather than being overwritten.
@@ -1641,9 +1776,7 @@ function recover_active(state,selected,settings) {
     // Continuing passes check reserves FIRST; the due fetch uses only its own
     // leftover slice and never resets the cursor or already examined profiles.
     if(now-progress.fetch_at>=300 && execution_deadline-monotime()>=17){
-        let outer=execution_deadline;execution_deadline=min(outer-2,monotime()+15);
-        try{fetch();progress.fetch_error=null;}catch(e){stop_probe();progress.fetch_error='subscription_unavailable_or_invalid';}
-        execution_deadline=outer;progress.fetch_at=now;
+        recovery_fetch(progress, now, 2);
     }
     save(TMP+'/recovery-v2.json',progress);
     status_update({state:'recovery_no_verified_candidate',recovery_fetch_error:progress.fetch_error});
@@ -1709,7 +1842,9 @@ function check_active(speed_settings_contents) {
         if (!refresh || refresh.at > now || (refresh.selected_id && refresh.selected_id != selected))
             save(path, { at: now, selected_id: selected });
         else if (now - refresh.at >= 900) {
-            execution_deadline = monotime() + 15;
+            // Refresh on a working reserve: allow both native generations
+            // while keeping the job shorter than the minute tick.
+            execution_deadline = monotime() + 45;
             try { fetch(); } catch (e) { stop_probe(); }
             save(path, { at: now, selected_id: selected });
             return;
@@ -1768,7 +1903,9 @@ function check_active(speed_settings_contents) {
 
 function write_speed_test(item, node, result, at) {
     let profile = canonical(node.outbound), context = speed_context();
-    if (!result.error || item.profile_signature != profile || item.speed_context != context) delete item.speed_ok_at;
+    let comparable = item.profile_signature == profile && item.speed_context == context;
+    remember_measurement(item, 'speed', at, !result.error && comparable);
+    if (!result.error || !comparable) delete item.speed_ok_at;
     else if (!item.error && item.mbps != null) item.speed_ok_at = item.at;
     for (let field in ['mbps', 'bytes', 'seconds', 'limit', 'short_sample', 'error', 'curl_code', 'http_status']) delete item[field];
     for (let field, value in result) item[field] = value;
@@ -2025,6 +2162,11 @@ function compare_channels(request) {
     }
     receipt.finished_at = time(); batch_receipt(receipt);
 }
+function probe_unreachable(code, metrics) {
+    // Transport failures before any HTTP response. A rejected certificate,
+    // unexpected status or incomplete body does not imply a dead proxy.
+    return !int(metrics.http_code) && index([5,6,7,28,35,52,55,56,97], code) >= 0;
+}
 function batch(request) {
     if (type(request.ids) != 'array' || !length(request.ids) || length(request.ids) > 128 ||
         type(request.kinds) != 'array' || !length(request.kinds) || length(request.kinds) > 3) die('invalid_settings');
@@ -2079,7 +2221,7 @@ function batch(request) {
         }
     }
     receipt.done = length(filter(nodes, n => completed[n.id] == length(request.kinds)));
-    let dirty = 0, last_flush = monotime();
+    let dirty = 0, last_flush = monotime(), unreachable = {};
     let flush = () => {
         if (!dirty) return;
         flush_traffic();
@@ -2104,6 +2246,8 @@ function batch(request) {
         let failure = job.kind == 'latency' ? item.latency_error : result.error;
         if (failure) {
             errors[node.id] ??= {}; errors[node.id][job.kind] = failure;
+            if (job.kind != 'speed' && probe_unreachable(code, metrics))
+                unreachable[node.id] = (unreachable[node.id] ?? 0) + 1;
             receipt.failed++;
         } else receipt.successful++;
         receipt.remaining--;
@@ -2127,6 +2271,18 @@ function batch(request) {
             }
         };
         chunks(jobs, false, consume);
+        // Only this batch's two independent endpoints may suppress a download.
+        // Leave the previous speed and cooldown intact when no worker ran.
+        if (length(nodes) > 1 && seen.latency && seen.service && health_url != contract.endpoint &&
+            !yielded && monotime() < deadline && !fs.stat(TMP + '/cancel-' + request.token)) {
+            speed_jobs = filter(speed_jobs, job => {
+                let id = job.node.id;
+                if (unreachable[id] != 2) return true;
+                errors[id].speed = 'speed_unreachable';
+                receipt.skipped++; receipt.remaining--; completed[id]++; receipt.done++;
+                return false;
+            });
+        }
         // Stamp only speed attempts that are actually dispatched, in the worker.
         chunks(speed_jobs, true, (job, metrics, code) => {
             let item = tests[job.node.id] ?? {};
@@ -2152,6 +2308,12 @@ function visible_test(node, value, endpoint, speed_key, service_key, now) {
     test.speed_expired = speed_current && !recent_sample(test.at, now, 1800);
     test.latency_stale = !latency_current || test.latency_expired;
     test.speed_stale = !speed_current || test.speed_expired;
+    for (let kind in ['speed','latency']) {
+        let summary = !test[kind + '_stale'] && measurement_summary(test,kind,now);
+        if (summary) test[kind + '_summary'] = summary;
+        else delete test[kind + '_summary'];
+        delete test[kind + '_history'];
+    }
     test.latency_method = test.latency_basis;
     if (test.service) {
         test.service = { ...test.service };
@@ -2162,10 +2324,15 @@ function visible_test(node, value, endpoint, speed_key, service_key, now) {
         delete test.service.profile_signature; delete test.service.context; delete test.service.configuration_hash;
     }
     delete test.latency_profile_signature; delete test.profile_signature; delete test.latency_basis;
-    delete test.latency_endpoint; delete test.latency_dns; delete test.speed_context;
+    delete test.latency_endpoint; delete test.latency_dns; delete test.latency_timeout; delete test.speed_context;
     return test;
 }
 function public_status() {
+    // The worker writes its receipt after publishing the subscription state.
+    // Read it first so an old snapshot can never be paired with a new receipt.
+    let token = ARGV[1] ?? '', valid_token = match(token, /^[a-f0-9]{64}$/);
+    let fetch_result = valid_token ? load(TMP + '/fetch-result-' + token + '.json', null) : null;
+    let apply_result = valid_token ? load(TMP + '/apply-result-' + token + '.json', null) : null;
     let state = load(BASE + '/state.json', {}), pending = load(BASE + '/pending.json'), status = load(TMP + '/status.json', {});
     let snapshot = {};
     status.compatibility = compatibility_status(snapshot);
@@ -2176,12 +2343,9 @@ function public_status() {
     status.subscription_configured = length(subscription_urls(ctx)) > 0;
     let service_url = cfg('service_url', 'https://web.telegram.org/k/');
     status.service_name = match(service_url, /^https:\/\/web\.telegram\.org\//) ? 'Telegram Web' : match(service_url, /^https:\/\/([^\/]+)/)?.[1] ?? 'Проверка HTTPS';
-    let token = ARGV[1] ?? '';
-    status.apply_result = null;
-    if (match(token, /^[a-f0-9]{64}$/)) {
-        status.batch = load(TMP + '/batch-' + token + '.json');
-        status.apply_result = load(TMP + '/apply-result-' + token + '.json', null);
-    }
+    status.fetch_result = fetch_result;
+    status.apply_result = apply_result;
+    if (valid_token) status.batch = load(TMP + '/batch-' + token + '.json');
     let tests = latency_tests();
     status.speed_next_at = 0; // Retained RPC field: there is no global speed cooldown.
     let selection = selection_journal();
@@ -2258,6 +2422,9 @@ function public_status() {
     let lock = fs.open(TMP + '/job.lock','r');
     status.busy = lock ? !lock.lock('xn') : false;
     if (lock) lock.close();
+    status.subscription_progress = status.busy ? subscription_progress() : null;
+    if (token && status.subscription_progress && trim(fs.readfile(JOB + '/subscription-token') ?? '') != token)
+        status.subscription_progress = null;
     return status;
 }
 function task_log(result) {
@@ -2395,7 +2562,7 @@ try {
     stop_probe();
     flush_traffic();
     // Never serialize parser/native/curl exceptions or credentials into diagnostics.
-    let known = ['body_too_large','state_write_failed','budget_exhausted', 'generator_unavailable', 'dependency_missing', 'sing_box_unavailable', 'unsupported_main', 'unsupported_runtime', 'api_unavailable', 'runtime_unavailable', 'state_conflict',
+    let known = ['generation_timeout','body_too_large','state_write_failed','budget_exhausted', 'generator_unavailable', 'dependency_missing', 'sing_box_unavailable', 'unsupported_main', 'unsupported_runtime', 'api_unavailable', 'runtime_unavailable', 'state_conflict',
         'uci_changed', 'uci_changed_after_write', 'uci_busy', 'recovery_conflict', 'recovery_required', 'legacy_transaction_requires_recovery', 'invalid_url', 'invalid_settings', 'unknown_node', 'validation_failed', 'generation_failed', 'generated_nodes_mismatch', 'routing_changed',
         'subscription_unavailable_or_invalid', 'subscription_server_limit', 'subscription_input_limit', 'fallback_not_verified', 'ambiguous_identity', 'unrepresentable_stock_uri',
         'apply_rolled_back', 'rollback_failed', 'rollback_unavailable', 'selection_changed', 'speed_cooldown', 'router_busy', 'probe_start_failed',

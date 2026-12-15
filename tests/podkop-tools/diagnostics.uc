@@ -97,6 +97,48 @@ write_latency_test(cached,rotated,{ok:false},'clash',health_endpoint(),time());
 write_speed_test(cached,rotated,{error:'speed_failed'},time());
 write_service_test(cached,{...cached.service,profile_signature:canonical(rotated.outbound)});
 check(!cached.latency_ok_at && !cached.speed_ok_at && !cached.service_ok_at,'changed_profile_failure_drops_old_success');
+let series = {}, stamp = time() - 360;
+let view_series = now => visible_test(node,series,health_endpoint(),speed_context(),service_context(),now);
+for (let rate in [100, 4, 6, 9, 2, 45]) {
+    write_speed_test(series,node,{mbps:rate,short_sample:rate>40},stamp);
+    write_latency_test(series,node,{ok:true,delay:rate*2},'isolated',health_endpoint(),stamp);
+    stamp += 60;
+}
+let summary = view_series(stamp);
+check(summary.mbps == 45 && summary.short_sample && summary.latency == 90 &&
+    summary.speed_summary.count == 5 && summary.speed_summary.median == 6 &&
+    summary.speed_summary.min == 2 && summary.speed_summary.max == 45 &&
+    summary.latency_summary.count == 5 && summary.latency_summary.median == 12 &&
+    summary.latency_summary.min == 4 && summary.latency_summary.max == 90 &&
+    !summary.speed_history && !summary.latency_history, 'bounded_summary_distinct_from_last_reading');
+let half = view_series(stamp+780);
+check(half.latency_summary.count == 2 && half.latency_summary.median == 47 &&
+    half.speed_summary.count == 5 && !view_series(stamp+781).latency_summary &&
+    !view_series(stamp+1681).speed_summary, 'summary_excludes_individually_expired_samples');
+fake.probe_timeout_seconds='1';
+check(!view_series(stamp).latency_summary && view_series(stamp).speed_summary &&
+    !manual_performance_metrics([node],{[node.id]:series},stamp,health_endpoint())[node.id],
+    'timeout_change_invalidates_latency_history_and_nomination');
+delete fake.probe_timeout_seconds;
+fake.bootstrap_port='5454';
+check(!view_series(stamp).speed_summary && !view_series(stamp).latency_summary, 'summary_private_to_probe_settings');
+write_speed_test(series,node,{mbps:9},stamp);
+write_latency_test(series,node,{ok:true,delay:25},'isolated',health_endpoint(),stamp);
+check(!view_series(stamp).speed_summary && !view_series(stamp).latency_summary,'resolver_change_clears_previous_samples');
+delete fake.bootstrap_port;
+for (let i in [1,2]) {
+    write_speed_test(series,node,{mbps:i},stamp+i);
+    write_latency_test(series,node,{ok:true,delay:i},'clash',health_endpoint(),stamp+i);
+}
+check(view_series(stamp+2).speed_summary.median == 1.5 && view_series(stamp+2).latency_summary.count == 2,
+    'median_even_sample_count');
+write_speed_test(series,node,{error:'transfer_timeout'},stamp+3);
+write_latency_test(series,node,{ok:false,error:'tls_failed'},'clash',health_endpoint(),stamp+3);
+check(!view_series(stamp+3).speed_summary && !view_series(stamp+3).latency_summary,
+    'failure_cannot_expose_old_summary');
+check(probe_unreachable(28,{http_code:0}) && probe_unreachable(35,{http_code:0}) &&
+    !probe_unreachable(28,{http_code:200}) && !probe_unreachable(60,{http_code:0}) &&
+    !probe_unreachable(0,{http_code:403}), 'only_transport_failures_before_http_count_as_unreachable');
 let start = 1767225600; // 2026-01-01 00:00 UTC
 let counters = maintenance.traffic_periods({since:start},start);
 maintenance.account(counters,{size_download:131072.0});

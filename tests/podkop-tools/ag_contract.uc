@@ -8,6 +8,40 @@ function rejected(fn, label) {
     try { fn(); } catch (e) { error = e.message; }
     assert(error == 'state_conflict', label);
 }
+// Exercise the real timeout wrapper but leave the native configuration untouched.
+let original_run = run, generation_error;
+// apply-prepared and recovery may call stage() without a fetch deadline.
+// Simulate reaching the last fraction of the task's staging window.
+let real_clock = monotime;
+monotime = () => real_clock() + 269.7;
+run = (args, staging) => original_run(['/bin/sh','-c','/bin/busybox sleep 1; exit 1'], staging);
+try { native_generation(); } catch (e) { generation_error = e.message; }
+monotime = real_clock;
+subscription_started = null;
+assert(generation_error == 'generation_timeout' && execution_deadline == null,
+    'apply_staging_is_bounded_without_limiting_MAIN_writes');
+generation_error = null;
+execution_deadline = monotime() + 0.3;
+run = args => original_run(['/bin/busybox','sleep','2']);
+try { native_generation(); } catch (e) { generation_error = e.message; }
+run = original_run;
+execution_deadline = null;
+assert(generation_error == 'generation_timeout', 'native_deadline_is_not_a_generator_rejection');
+// A TERM-resistant generator must not outlive the task and write into a
+// later job's staging directory. Use a private marker instead of generated.json.
+let marker = '/tmp/late-generation-' + split(fs.readfile('/proc/self/stat'), ' ')[0];
+generation_error = null;
+execution_deadline = monotime() + 0.3;
+run = (args, staging) => original_run(['/bin/sh','-c',
+    "trap '' TERM; /bin/busybox sleep 2; echo late > " + q(marker)], staging);
+try { native_generation(); } catch (e) { generation_error = e.message; }
+run = original_run;
+execution_deadline = null;
+sleep(950);
+let late_write = fs.stat(marker);
+if (late_write) fs.unlink(marker);
+assert(!late_write, 'unresponsive_generator_cannot_write_after_timeout');
+assert(generation_error == 'generation_timeout', 'forced_generator_stop_is_a_timeout');
 let fixture_node={id:'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',name:'A',outbound:{type:'vless',server:'node.example',server_port:443,uuid:'00000000-0000-4000-8000-000000000001'}};
 // The previous serializer emitted sni= for an empty field and sni=null for an
 // absent field. Reconstruct its signed input independently of the current writer.
@@ -75,7 +109,7 @@ health = original_health;
 let duplicate_nodes = map(['a','b'], (label,i) => ({
     ...fixture_node, id:label, name:'Alpha', outbound:{...fixture_node.outbound,server:label+'.example'}
 }));
-let mem = {}, now = time();
+let mem = {}, now = time(), disk_save = save, disk_load = load;
 save = function(path, value) { mem[path] = value; };
 load = (path, fallback) => mem[path] ?? fallback;
 require_operation = () => true;
@@ -95,4 +129,83 @@ assert(!view.preview_version && !view.preview && length(view.conflict.added)==2 
     index(canonical(view),'.example')<0, 'conflict_preview_lists_labels_only');
 mem[TMP + '/status.json'].last_success = now-1;
 assert(!journal_report().conflict,'unrelated_download_is_not_a_preview');
+// A manual check also needs an inner deadline so it can invalidate the
+// previous preview before the 300-second task watchdog kills the worker.
+let elapsed = monotime(), previous_clock = monotime;
+monotime = () => elapsed;
+state_seed = () => ({nodes:[fixture_node],selected_id:fixture_node.id});
+download_subscription = () => ({nodes:[fixture_node],verified_at:time(),skipped:[],source_order:{}});
+accept_snapshot = function() { elapsed += 260; budget(300); };
+fetch();
+assert(mem[TMP + '/status.json'].fetch_stage_error == 'generation_timeout' && execution_deadline == null,
+    'manual_staging_timeout_reported_inside_task_watchdog');
+monotime = previous_clock;
+// The emergency search can run for another 20 s after the fetch has ended.
+fs.mkdir(TMP, 0700);
+let made_job = !fs.stat(JOB);
+if (made_job) fs.mkdir(JOB, 0700);
+let file = JOB + '/subscription.json', seen_progress, during_fetch, reserve_probed = false;
+save = (path, value) => path == file ? disk_save(path, value) : null;
+load = (path, fallback) => path == file ? disk_load(path, fallback) : fallback;
+hash = value => value;
+selection_state = () => ({selected_id:fixture_node.id, preferred_id:fixture_node.id});
+record_uptime = () => {};
+record_history = () => {};
+fetch = function() { subscription_stage('prepare'); during_fetch = subscription_progress(); die('subscription_unavailable_or_invalid'); };
+strict_probe = function(node) {
+    if (node == alternate) { reserve_probed = true; seen_progress = subscription_progress(); }
+    return false;
+};
+recover_active({nodes:[fixture_node,alternate]},fixture_node.id);
+fs.unlink(file);
+if (made_job) fs.rmdir(JOB);
+assert(during_fetch?.stage == 'prepare' && reserve_probed && !seen_progress,'recovery_drops_failed_fetch_progress_before_reserve_search');
+// Simulate a curl timeout immediately followed by the full port cleanup wait.
+reserve_probed = false;
+elapsed = 100;
+monotime = () => elapsed;
+fetch = function() {
+    elapsed = execution_deadline - 0.2 + 2;
+    die('subscription_unavailable_or_invalid');
+};
+recover_active({nodes:[fixture_node,alternate]},fixture_node.id);
+assert(reserve_probed && execution_deadline == 145, 'slow_cleanup_keeps_first_reserve_probe_in_original_budget');
+// A failed local probe must not pin the search to one profile.
+let later = { ...alternate, id:'later', outbound:{...alternate.outbound,server_port:445} };
+let last = { ...alternate, id:'last', outbound:{...alternate.outbound,server_port:446} };
+let cluster = {nodes:[fixture_node,alternate,later,last]}, attempted=[], chosen=null;
+mem={};
+save = function(path,value) { mem[path]=copy(value); };
+load = (path,fallback) => mem[path] ?? fallback;
+actual_selection = () => fixture_node.id;
+best_latency_enabled = () => false;
+priorities = () => [];
+expire_pending = () => null;
+fetch = () => {};
+activate_verified = function(state, selected, target) { chosen=target.id; };
+strict_probe = function(node) {
+    push(attempted,node.id);
+    if (node == fixture_node) return false;
+    return node == later ? true : null;
+};
+recover_active(cluster,fixture_node.id);
+assert(chosen == later.id && length(attempted)==3, 'local_probe_error_must_not_hide_a_working_reserve');
+mem={}; chosen=null; attempted=[];
+strict_probe = function(node) {
+    push(attempted,node.id);
+    return node == fixture_node ? false : null;
+};
+recover_active(cluster,fixture_node.id);
+assert(!chosen && length(attempted)==3, 'repeated_local_errors_are_bounded_and_never_switch');
+elapsed+=61;
+recover_active(cluster,fixture_node.id);
+assert(!chosen && attempted[4]==last.id, 'next_pass_reaches_unvisited_reserve_after_local_errors');
+elapsed+=61;
+recover_active(cluster,fixture_node.id);
+assert(!chosen && attempted[6]==alternate.id, 'unknown_profiles_can_be_retried_after_sweep');
+mem={}; attempted=[];
+strict_probe = function(node) { push(attempted,node.id); return node==fixture_node ? null : true; };
+recover_active(cluster,fixture_node.id);
+assert(!chosen && length(attempted)==1, 'unknown_active_result_does_not_authorize_recovery');
+monotime = previous_clock;
 print(sprintf('%J\n',{passed}));

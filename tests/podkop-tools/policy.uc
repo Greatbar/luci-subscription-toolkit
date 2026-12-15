@@ -104,6 +104,16 @@ check(first_pair.node.id == 'a' && next_pair.node.id == 'b', 'performance_rotati
 check(policy.performance_target(nodes, 'b', 1).node.id == 'c' &&
     !policy.performance_target([{ id: 'a' }], 'a', 0),
     'performance_candidates_skip_active_server');
+let samples = { a:{delay:200,mbps:10}, b:{delay:500,mbps:200}, c:{delay:300,mbps:100}, d:{delay:1,mbps:0} };
+let hinted = policy.performance_target(nodes, 'a', 0, samples);
+check(hinted.node.id == 'c' && hinted.cursor == 0 && hinted.priority,
+    'faster_mib_precedes_higher_peak_without_spending_discovery_turn');
+check(policy.performance_target(eligible, 'a', 0, samples).node.id == 'b',
+    'excluded_manual_winner_not_available_for_speed_comparison');
+check(policy.performance_target(nodes, 'c', 0, samples).node.id == 'a',
+    'worse_cached_candidates_do_not_override_discovery');
+check(policy.performance_target(nodes, 'a', 2, samples).cursor == 3,
+    'manual_leader_already_next_advances_discovery');
 check(remaining(15,12,5,1)==2 && remaining(15,15,5,0)==0,'deadline_clamps_each_operation');
 let s=selection_event({preferred_id:'a',selected_id:'b',intent:{from:'b',to:'c',reason:'outage'}},'c',100);
 check(s.preferred_id=='a' && s.selected_id=='c' && s.reason=='outage','own_switch_not_manual');

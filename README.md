@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.6.0-r2 (Experimental)
+# LuCI Subscription Toolkit — v0.6.1
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -28,15 +28,15 @@ v0.2.0: [policy, deadlines and history](docs/V0.2.0.md). [Changelog](CHANGELOG.m
   UUIDs and keys. The saved URL is visible to users who can edit Toolkit settings.
   The URL is stored outside the shared LuCI UCI queue.
 
-## Updating to r4
+## After updating
 
-Reload open LuCI tabs after installing the package. A tab still running r1 can show a single extended measurement as one of three samples. If a previous manual switch failed, check the preferred server and select the intended server again if necessary. Older isolated results lack the resolver settings and are marked stale until the next test. Changing the Bootstrap DNS address or port also requires fresh measurements.
+Reload open LuCI tabs after installing the package. A tab still running 0.6.0-r1 can show a single extended measurement as one of three samples. If a previous manual switch failed, check the preferred server and select the intended server again if necessary. Older isolated results lack the resolver settings and are marked stale until the next test. Changing the Bootstrap DNS address or port also requires fresh measurements.
 
 Each subscription source may return up to 2 MiB. A larger HTTP 200 response cancels the prepared update and stops further attempts for that source. The active configuration stays in place.
 
 ## Compatibility
 
-**Experimental.** Real AX6S: OpenWrt 25.12.5 / Podkop 0.7.22 / sing-box 1.14.2.
+Real AX6S: OpenWrt 25.12.5 / Podkop 0.7.22 / sing-box 1.14.2.
 The first overnight auto-apply updated five profiles and retained the active choices
 and independent routing. Podkop 0.7.14 / sing-box 1.12.17 has been tested only in
 Docker. Emergency recovery/rollback has not been exercised on a physical router.
@@ -91,8 +91,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.6.0-r2.apk`,
-`luci-subscription-toolkit-0.6.0-r2-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.6.1-r1.apk`,
+`luci-subscription-toolkit-0.6.1-r1-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -109,7 +109,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.6.0-r2.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.6.1-r1.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does
@@ -141,6 +141,15 @@ up to 128 distinct compatible servers. If either limit is exceeded, Toolkit
 stops the refresh, reports the limit, invalidates the pending version and keeps the active list.
 
 The Servers page refreshes public status without importing or applying changes.
+During a check or an apply, the subscription card shows the current step,
+elapsed time and an activity bar. Reopening the page restores the current step.
+Manual checks can wait up to 90 seconds for another task. The initiating tab
+waits for its own completion receipt and reports duplicate requests separately.
+RPC clients using `fetch` with a `token` must generate a fresh 64-character
+lowercase hexadecimal value for each request and pass it to `status`.
+Reusing a token can return an earlier receipt. Tokenless requests remain supported.
+On a working reserve the background refresh gets up to 45 seconds for downloading
+and staging both configurations. If staging times out, retry with **Проверить подписку**.
 The check panel and the Check button on each server card run the selected
 diagnostics. Switch between cards and a compact table. Filter by subscription,
 name, alias, availability, country marker or favorites. The country marker comes
@@ -149,12 +158,18 @@ Favorites, aliases and group exclusions are local to the browser profile and
 keyed by server ID. Tabs share updates while local storage is available.
 Reselect the source if its members change. Individual checks and automatic routing remain independent.
 
-Select two servers to compare existing results. Explicit selections survive filtering.
+Use the checkboxes to compare two servers. **Переключиться** switches traffic and makes the server preferred.
+**Сделать предпочтительным** marks the server shown as active as preferred.
+If automatic selection has switched servers in the meantime, traffic returns to the selected server.
+Explicit selections survive filtering.
 Review hidden and excluded rows and the traffic limit before starting. The top-three
 action selects up to three profiles with the lowest fresh isolated HTTPS latency
 and prepares a speed test. Start it explicitly. Retry sends only failed probe kinds
 to the affected servers. A speed retry skipped during cooldown remains available for manual retry.
-Last-success times are shown per metric.
+Last-success times are shown per metric. In a combined multi-server batch,
+two transport failures before any HTTP response on different URLs skip that
+server's speed download. This leaves its cooldown and last reading intact.
+A separate speed test or single-server check still attempts the download.
 
 Free workers can start more light probes while
 slower requests are running. Before refilling the queue the router rechecks
@@ -258,14 +273,23 @@ UCI flock are not serialized by its native lock.
 Single and batch latency checks time an isolated HTTPS GET and require HTTP 204.
 The periodic Clash check is separate. Latency expires after 15 minutes, throughput
 and service checks after 30 minutes. Profile and test setting changes also invalidate
-the corresponding samples.
+the corresponding samples. For 2–5 recent comparable successes the dashboard
+shows the median and range beside the latest result. A failure ends that metric's series.
 
 A download defaults to 4 MiB and 6 seconds per server, capped at 16 MiB and 15 seconds.
 Rates exclude time to first byte. Samples require at least 256 KiB and 0.5 seconds,
 except that a complete download of the configured byte cap can finish earlier.
-When speed-aware selection sees a short sample, the same pair must win again under
+Speed-aware selection uses recent manual measurements to prioritize promising
+candidates, alternating with the regular queue. A candidate must win again under
 the same conditions at the next eligible comparison within 48 hours. The 30-minute
 interval still permits at most two pairs during a one-hour daily window.
+
+Speed-aware selection also rechecks the estimated 1 MiB transfer time with up
+to three recent successful manual speeds for the candidate, using the current
+latency. If two samples from the last 30 minutes fail to clear the configured
+improvement threshold against the active server, the provisional win is
+discarded. This check uses no additional traffic. Short probes can still miss
+slowdowns between measurements.
 
 ### Manual link comparison
 
@@ -288,7 +312,7 @@ object cap, capped at 8 MiB per route (16 MiB total), with the same per-request
 time limit. A single sample cannot show variation and may still
 be short. Automatic selection and server card measurements are unchanged.
 
-**Проверить напрямую** is available for a scalable `{bytes}` URL with a configured
+**Измерить скорость без прокси** is available for a scalable `{bytes}` URL with a configured
 limit of at least 4 MiB. It requires separate confirmation for up to 32 MiB
 plus overhead. If the 4 MiB body takes under 0.5 seconds after the first byte, the router
 opens a new connection for up to 28 MiB more. Otherwise it stops. Each request

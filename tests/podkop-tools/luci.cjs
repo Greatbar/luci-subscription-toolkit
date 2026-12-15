@@ -19,11 +19,12 @@ function openInfo(card) {
 function env(write=true,localStorage) {
   const requests=[], polls=[], modal={}, options=[];const hooks={};
   let clock=1000000;
-  const state={policy:{best_latency_enabled:false},speed_bytes:4194304,speed_next_at:0,count:2,pending:true,pending_version:'c'.repeat(64),pending_confirmable:true,pending_verified_at:1000,pending_count:3,nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
+  const state={policy:{best_latency_enabled:false},speed_bytes:4194304,speed_next_at:0,count:2,busy:false,pending:true,pending_version:'c'.repeat(64),pending_confirmable:true,pending_verified_at:1000,pending_count:3,nodes:[{id:'a'.repeat(64),name:'Швеция',selected:true,test:{speed_next_at:0,mbps:4.5,bytes:1048576,seconds:2,at:1,latency:45}},
      {id:'b'.repeat(64),name:'<img src=x onerror=alert(1)>',test:{speed_next_at:0,error:'speed_failed',at:1,service:{ok:false,error:'service_content_mismatch',at:2}}}]};
   const rpc={declare:spec=>async (...args)=>{const request={method:spec.method,args};if(spec.nobatch)request.nobatch=true;requests.push(request);if(hooks.time)hooks.time(spec.method,clock);if(hooks.request)hooks.request(spec.method,args);
     if(['latency','service','speed'].includes(spec.method)) {state.measurement={sequence:(state.measurement?.sequence||0)+1,id:args[0],kind:spec.method,ok:args[0]!==state.failId||!!state.failKind&&spec.method!==state.failKind,error:'router_busy'};if(spec.method==='speed'){state.speed_next_at=clock/1000+60;state.nodes.find(n=>n.id===args[0]).test.speed_next_at=state.speed_next_at;}}
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
+    if(spec.method==='fetch'&&hooks.fetch)return hooks.fetch(...args);
     if(spec.method==='history')return hooks.history?.() ?? {ok:true,preview_version:state.pending_version,
       preview:{added:['Новый узел'],removed:['Старый узел'],changed:[]}};
     if(spec.method==='progress'&&hooks.progress)return hooks.progress(...args);
@@ -113,6 +114,123 @@ function env(write=true,localStorage) {
   assert.ok(text(tree).includes('4,5 Мбит/с')); assert.ok(text(tree).includes('Швеция'));assert.ok(text(tree).includes('Не удалось измерить скорость'));
   assert.ok(text(tree).includes('<img src=x onerror=alert(1)>'));assert.ok(!JSON.stringify(tree).includes('innerHTML'));
   await button(tree,'Проверить подписку').attrs.click();assert.equal(h.requests.filter(r=>r.method!=='status').at(-1).method,'fetch');
+  {
+    const job=env(), view=job.load('dashboard');
+    const running={...job.state,busy:true,subscription_progress:{stage:'baseline',elapsed_seconds:12}};
+    const page=view.render({...job.state,pending:false,fetch_stage_error:'generation_failed'});
+    const progress=()=>walk(page).find(n=>n.tag==='progress'&&n.attrs['aria-label']==='Обновление подписки');
+    let polls=0;
+    job.hooks.status=()=>{
+      if(++polls===1)return running;
+      if(polls===2)return {...running,subscription_progress:{stage:'candidate',elapsed_seconds:19}};
+      // The first idle poll may have read the state just before lock release.
+      if(polls===3)return {};
+      if(polls===4)return {...job.state,pending:false,busy:false};
+      return {...job.state,pending:false,fetch_stage_error:'generation_timeout'};
+    };
+    const seen=[];
+    job.hooks.content=()=>seen.push(text(page));
+    const checking=button(page,'Проверить подписку').attrs.click();
+    assert.ok(progress(),'checking shows immediate feedback before the first status');
+    assert.equal(progress().attrs.value,undefined,'there is no server-side percentage');
+    assert.doesNotMatch(text(page),/подготовка не удалась/);
+    await checking;
+    assert.ok(seen.some(s=>/текущую конфигурацию.*12 с/.test(s)));
+    assert.ok(seen.some(s=>/новую конфигурацию.*19 с/.test(s)));
+    assert.equal(progress(),undefined);
+    assert.match(text(page),/не успел подготовить конфигурацию/);
+    assert.equal(button(page,'Проверить подписку').disabled,false);
+    const focused=env(), tabWithPicker=focused.load('dashboard'), holder=tabWithPicker.render(focused.state);
+    focused.hooks.status=()=>{holder.ownerDocument={activeElement:picker};holder.contains=el=>el===picker;return focused.state;};
+    await button(holder,'Проверить подписку').attrs.click();
+    assert.ok(!walk(holder).some(n=>n.tag==='progress'),'completion clears progress with a focused sort control');
+    const background=env(false), monitor=background.load('dashboard'), reopened=monitor.render(running);
+    assert.match(text(reopened),/текущую конфигурацию.*12 с/);
+    const sort=walk(reopened).find(n=>n.attrs.id==='stk-server-sort');
+    sort.tagName='SELECT';
+    reopened.ownerDocument={activeElement:sort};
+    reopened.contains=el=>el===sort;
+    background.hooks.status=()=>({...running,subscription_progress:{stage:'candidate',elapsed_seconds:14}});
+    await background.polls[0]();
+    assert.match(text(reopened),/новую конфигурацию.*14 с/);
+    background.hooks.status=()=>({...background.state,pending:false,fetch_stage_error:'generation_timeout'});
+    await background.polls[0]();
+    assert.ok(walk(reopened).includes(sort),'the focused sort control stays mounted');
+    assert.match(text(reopened),/не успел подготовить конфигурацию/);
+    assert.ok(!walk(reopened).some(n=>n.tag==='progress'),'completion removes the indicator after navigation');
+    const detached=env(), tab=detached.load('dashboard'), screen=tab.render(await tab.load());
+    detached.hooks.status=()=>{screen.isConnected=false;return running;};
+    await button(screen,'Проверить подписку').attrs.click();
+    await detached.polls[0]();
+    assert.equal(detached.requests.filter(r=>r.method==='status').length,2,'no new requests after leaving');
+  }
+  {
+    const queue=env(), view=queue.load('dashboard'), page=view.render(queue.state);
+    queue.state.pending_confirmable=false;
+    queue.hooks.fetch=token=>({ok:true,queued:true,token});
+    let round=0;
+    queue.hooks.status=token=>{
+      ++round;
+      if(round===1)return {...queue.state,busy:true};
+      if(round===2)return queue.state;
+      const other = (token[0] === '0' ? '1' : '0') + token.slice(1);
+      if(round===3)return {...queue.state,fetch_result:{token:other,ok:true},apply_result:{token,ok:true}};
+      if(round===4)return {...queue.state,busy:true,subscription_progress:{stage:'download',elapsed_seconds:0}};
+      return {...queue.state,pending_confirmable:true,fetch_result:{token,ok:true}};
+    };
+    await button(page,'Применить изменения').attrs.click();
+    assert.equal(round,5,'idle and unrelated receipts do not finish a queued fetch');
+    const token=queue.requests.find(r=>r.method==='fetch').args[0];
+    assert.match(token,/^[a-f0-9]{64}$/);
+    assert.ok(queue.requests.filter(r=>r.method==='status').every(r=>r.args[0]===token));
+    assert.ok(queue.modal.tree,'preview available after the matching result');
+    for(const [error,description] of [['duplicate',/уже/],['lock_timeout',/очеред/],['fetch_timeout',/врем/i]]){
+      const job=env(), ui=job.load('dashboard'), tree=ui.render(job.state);
+      job.hooks.fetch=queue.hooks.fetch;
+      job.hooks.status=key=>({...job.state,fetch_result:{token:key,ok:false,error}});
+      await button(tree,'Проверить подписку').attrs.click();
+      assert.match(job.modal.notification,description);
+      assert.ok(!walk(tree).some(n=>n.tag==='progress'));
+    }
+    const lost=env(), tab=lost.load('dashboard'), screen=tab.render(lost.state);
+    lost.hooks.fetch=queue.hooks.fetch;
+    await button(screen,'Проверить подписку').attrs.click();
+    const polls=lost.requests.filter(r=>r.method==='status').length;
+    assert.ok(polls>=390&&polls<=420,'wait for both the lock timeout and the task watchdog');
+    assert.match(lost.modal.notification,/не удалось подтвердить результат/i);
+  }
+  {
+    const series=env(), dashboard=series.load('dashboard'), first=series.state.nodes[0];
+    Object.assign(first.test,{speed_summary:{median:7.5,min:4.5,max:11,count:3},
+      latency_summary:{median:45,min:30,max:92,count:3}});
+    Object.assign(series.state,{enabled:true,policy:{best_latency_enabled:true,auto_speed_enabled:true},
+      auto_speed:{reason:'comparison_pending'}});
+    const page=dashboard.render(await dashboard.load());
+    assert.match(text(page),/нужно повторное сравнение/);
+    series.state.auto_speed.reason='candidate_unstable';
+    await series.polls[0]();
+    assert.match(text(page),/дважды.*скорость.*переключение отложено/i);
+    assert.match(text(page),/Медиана 7,5 Мбит.с.*4,5–11/);
+    assert.match(text(page),/Медиана 45 мс.*30–92/);
+    series.hooks.status=token=>{
+      if(token)series.state.batch.errors={[first.id]:{latency:'tls_failed',service:'service_tls_failed',speed:'speed_unreachable'}};
+      return series.state;
+    };
+    await dashboard.runTests(series.state.nodes.map(n=>n.id),['latency','service','speed']);
+    assert.match(text(page),/Пропущен.*обе проверки/);
+    assert.doesNotMatch(text(page),/speed_unreachable/);
+    assert.deepEqual(dashboard.retryGroups.map(g=>g.kind),['latency','service']);
+    series.hooks.status=()=>({...series.state,nodes:[{...first,test:{mbps:71,at:999,latency:50,
+      latency_at:999,service:{ok:true,at:999}}},series.state.nodes[1]]});
+    await series.polls[0]();
+    assert.equal(series.requests.at(-1).args[0],'','background status is not scoped to the previous batch');
+    const card=walk(page).find(n=>n.tag==='article');
+    openInfo(card);
+    assert.match(text(card),/71 Мбит.с/);
+    assert.doesNotMatch(text(card),/Пропущен|обе проверки|Ошибка соединения TLS|проверить TLS/);
+    assert.equal(button(page,'Повторить неудачные замеры'),undefined,
+      'another tab has already retried both failed measurements successfully');
+  }
   const searchEnv=env(),searchView=searchEnv.load('dashboard');
   searchEnv.state.nodes.forEach(node=>node.name+=' #');
   const searchTree=searchView.render(await searchView.load());
@@ -200,11 +318,13 @@ function env(write=true,localStorage) {
   const applying=button(race.modal.tree,'Применить').attrs.click();
   await Promise.resolve();
   assert.equal(typeof finishApplyStatus,'function');
+  assert.ok(walk(raceTree).some(n=>n.tag==='progress'),'apply shows progress while waiting for the receipt');
   const statusesWhileApplying=race.requests.length;
   const competingPoll=race.polls[0]();
   const extraStatus=race.requests.length!==statusesWhileApplying;
   await competingPoll;
   finishApplyStatus();await applying;
+  assert.ok(!walk(raceTree).some(n=>n.tag==='progress'));
   assert.equal(button(raceTree,'Применить изменения'),undefined);
   finishOldStatus();await oldStatus;
   assert.equal(button(raceTree,'Применить изменения'),undefined,'a poll sent before apply must not redraw the old candidate');
@@ -452,6 +572,14 @@ function env(write=true,localStorage) {
   assert.doesNotMatch(text(receiptsTree),/Проверено 2 из 2/,'skipped probes cannot be reported as measured');
   const previous=walk(receiptsTree).find(n=>n.tag==='article');
   assert.match(text(previous),/Пропущен.*4,5 Мбит\/с/,'previous speed is not a new sample');
+  const receiptTest = receipts.state.nodes[0].test;
+  receiptTest.speed_stale = true;
+  await receipts.polls[0]();
+  openInfo(walk(receiptsTree).find(n=>n.tag==='article'));
+  assert.match(text(receiptsTree),/Между замерами нужна пауза в минуту/,'cooldown follows the node across a profile change');
+  Object.assign(receiptTest,{speed_stale:false,at:990,mbps:71});
+  await receipts.polls[0]();
+  assert.doesNotMatch(text(walk(receiptsTree).find(n=>n.tag==='article')),/пауза в минуту|Пропущен/,'a new download replaces the skip');
   receipts.hooks.status=token=>{
     if(token)Object.assign(receipts.state.batch,{successful:1,skipped:0,failed:1,remaining:2,state:'failed',error:'batch_timeout'});
     return receipts.state;
@@ -596,7 +724,7 @@ function env(write=true,localStorage) {
   assert.match(text(qualityTree),/медиана.*182,6 Мбит\/с.*153,4 Мбит\/с/);
   assert.match(text(qualityTree),/короче 0,5 с/);
   assert.match(text(qualityTree),/3 из 3/);
-  const directButton='Проверить напрямую';
+  const directButton='Измерить скорость без прокси';
   assert.ok(!button(qualityTree,directButton),'legacy backend has no direct probe');
   const raw=env(), directView=raw.load('dashboard');
   raw.state.quality_direct_supported=true;
@@ -657,13 +785,18 @@ function env(write=true,localStorage) {
     fetch:{available:true},monitoring:{available:true},selector:{available:true},switch:{available:true},
     apply:{available:false,reason:'generator_unavailable'},rollback:{available:false,reason:'rollback_unavailable'},
     recovery:{available:false,reason:'generator_unavailable'},measurement:{available:true}}};
+  compatibility.state.preferred_id=compatibility.state.nodes[1].id;
   const compatibilityTree=compatibilityView.render(await compatibilityView.load());
+  const byClass=(tree,key)=>walk(tree).filter(n=>n.attrs?.class?.split(' ').includes('stk-'+key));
+  const servers=byClass(compatibilityTree,'server');
+  assert.equal(button(servers[0],'Сделать предпочтительным').disabled,false);
+  assert.equal(button(servers[1],'Переключиться').disabled,false);
   assert.ok(!walk(compatibilityTree).some(n=>n.tag==='summary'&&text(n)==='Совместимость'));
   assert.ok(!text(compatibilityTree).includes('Эта связка версий не проверена'));
   assert.ok(walk(compatibilityTree).some(n=>n.tag==='summary'&&text(n)==='Диагностика'));
   assert.ok(!walk(compatibilityTree).some(n=>n.tag==='dt'&&text(n)==='Проверено'));
   assert.equal(button(compatibilityTree,'Проверить подписку').disabled,false);
-  assert.equal(button(compatibilityTree,'Прочитать текущий MAIN'),undefined);
+  assert.equal(button(compatibilityTree,'Загрузить серверы из MAIN'),undefined);
   assert.equal(button(compatibilityTree,'Применить изменения').disabled,true);
   assert.equal(button(compatibilityTree,'Запустить проверку').disabled,false);
   await button(compatibilityTree,'Проверить подписку').attrs.click();
@@ -676,7 +809,8 @@ function env(write=true,localStorage) {
   compatibility.state.compatibility.capabilities.switch={available:false,reason:'api_unavailable'};
   compatibility.state.compatibility.capabilities.measurement={available:false,reason:'sing_box_unavailable'};
   await compatibility.polls[0]();
-  assert.ok(walk(compatibilityTree).filter(n=>n.tag==='button'&&text(n)==='Выбрать').every(n=>n.disabled));
+  assert.equal(button(compatibilityTree,'Переключиться').disabled,true);
+  assert.equal(button(compatibilityTree,'Сделать предпочтительным').disabled,true);
   assert.equal(button(compatibilityTree,'Запустить проверку').disabled,true);
   assert.equal(button(compatibilityTree,'Проверить подписку').disabled,false);
   const batchesBefore=compatibility.requests.filter(r=>r.method==='batch').length;
@@ -696,7 +830,7 @@ function env(write=true,localStorage) {
     compatibility.state.fetch_stage_error=reason;
     await compatibility.polls[0]();
     const notice=walk(compatibilityTree).find(n=>n.attrs.class==='stk-notice');
-    assert.ok(text(notice).includes('Скачано серверов: 3. В списке серверов: 2.'));
+    assert.ok(text(notice).includes('Серверов в новой подписке: 3. В текущем списке: 2.'));
     assert.ok(text(notice).includes(label));
     assert.equal(button(compatibilityTree,'Проверить подписку').disabled,false);
   }
@@ -800,7 +934,6 @@ function env(write=true,localStorage) {
   const spare=local('6','[SE] Зета',36),skip=local('7','[SE] Тета',3);
   list.state.nodes=[inactive,beta,activeError,alpha,clash,spare,skip];
   const lv=list.load('dashboard'), lt=lv.render(await lv.load());
-  const byClass=(tree,key)=>walk(tree).filter(n=>n.attrs?.class?.split(' ').includes('stk-'+key));
   const selectControl=(key,value)=>walk(lt).find(n=>n.attrs.id==='stk-'+key).attrs.change({target:{value}});
   const check=(node,checked)=>node.attrs.change({target:{checked}});
   const forServer=(key,name)=>byClass(lt,key).find(n=>n.attrs['aria-label'].includes(name));
@@ -820,7 +953,7 @@ function env(write=true,localStorage) {
     filter.state.nodes=partial?[alpha,beta,skip]:[...filter.state.nodes].map(n=>({...n,source_group:3-n.source_group}));
     await filter.polls[0]();
     assert.ok(button(tree,'Запустить проверку').disabled,'recycled source filter requires reselection');
-    assert.ok(button(tree,'Выбрать тройку').disabled);
+    assert.ok(button(tree,'Выбрать тройку для замера скорости').disabled);
     await launch.attrs.click();
     assert.equal(batchesOf(filter).length,0);
     choose();
@@ -835,10 +968,10 @@ function env(write=true,localStorage) {
     source().attrs.change({target:{value:'source-1'}});
     h.state.nodes=[alpha,beta,skip];
     await h.polls[0]();
-    assert.ok(button(tree,'Выбрать тройку').disabled,'changed membership disables shortlist too');
+    assert.ok(button(tree,'Выбрать тройку для замера скорости').disabled,'changed membership disables shortlist too');
     source().attrs.change({target:{value:'source-1'}});
-    assert.ok(!button(tree,'Выбрать тройку').disabled);
-    button(tree,'Выбрать тройку').attrs.click();
+    assert.ok(!button(tree,'Выбрать тройку для замера скорости').disabled);
+    button(tree,'Выбрать тройку для замера скорости').attrs.click();
     assert.deepEqual([...view.picks],[skip.id,alpha.id],'shortlist respects the chosen subscription');
   }
   // Two open tabs can edit different fields of the same mark before either
@@ -922,11 +1055,11 @@ function env(write=true,localStorage) {
   assert.equal(list.requests.filter(r=>r.method!=='status').length,0);
   await button(lt,'Запустить проверку').attrs.click();
   assert.deepEqual(batchesOf(list),[[[beta.id,activeError.id],['latency','service'],0]]);
-  button(lt,'Снять выбор').attrs.click();
+  button(lt,'Снять отметки').attrs.click();
   await button(lt,'Запустить проверку').attrs.click();
   assert.deepEqual(batchesOf(list).at(-1)[0],[beta.id],'pinned active outside the filter is not implicitly tested');
   button(lt,'Сбросить фильтры').attrs.click();
-  button(lt,'Выбрать тройку').attrs.click();
+  button(lt,'Выбрать тройку для замера скорости').attrs.click();
   assert.equal(batchesOf(list).length,2,'a proposed shortlist does not download anything');
   assert.deepEqual(new Set(lv.picks),new Set([beta.id,spare.id,alpha.id]));
   assert.match(text(lt),/всего до 12 МиБ/);
@@ -953,12 +1086,12 @@ function env(write=true,localStorage) {
     return sparse.state;
   };
   await sv.runTests([sa.id,sb.id],['latency','service','speed']);
-  button(st,'Повторить ошибки').attrs.click();
-  assert.match(text(sparse.modal.tree),/На скорость до 4 МиБ/);
+  button(st,'Повторить неудачные замеры').attrs.click();
+  assert.match(text(sparse.modal.tree),/На замер скорости уйдёт до 4 МиБ/);
   assert.equal(batchesOf(sparse).length,1);
-  await button(sparse.modal.tree,'Начать повтор').attrs.click();
+  await button(sparse.modal.tree,'Повторить замеры').attrs.click();
   assert.deepEqual(batchesOf(sparse).slice(1),[[[sb.id],['latency'],0],[[sa.id],['service'],0],[[sb.id],['speed'],4194304]]);
-  assert.equal(button(st,'Повторить ошибки'),undefined);
+  assert.equal(button(st,'Повторить неудачные замеры'),undefined);
   {
     const cooldown=env(), view=cooldown.load('dashboard'), tree=view.render(await view.load());
     const [one,two]=cooldown.state.nodes;
@@ -972,8 +1105,8 @@ function env(write=true,localStorage) {
       return cooldown.state;
     };
     const repeat=async()=>{
-      button(tree,'Повторить ошибки').attrs.click();
-      await button(cooldown.modal.tree,'Начать повтор').attrs.click();
+      button(tree,'Повторить неудачные замеры').attrs.click();
+      await button(cooldown.modal.tree,'Повторить замеры').attrs.click();
     };
     await view.runTests([one.id,two.id],['speed']);
     await repeat();
@@ -984,7 +1117,7 @@ function env(write=true,localStorage) {
     assert.equal(batchesOf(cooldown).length,2,'no automatic download after cooldown');
     await repeat();
     assert.deepEqual(batchesOf(cooldown)[2][0],[one.id]);
-    assert.equal(button(tree,'Повторить ошибки'),undefined);
+    assert.equal(button(tree,'Повторить неудачные замеры'),undefined);
   }
   // Receipts can precede job.lock release. A short hold should not lose the next group.
   const resume=env(),resumeView=resume.load('dashboard'),resumeTree=resumeView.render(await resumeView.load());
@@ -996,8 +1129,8 @@ function env(write=true,localStorage) {
     return resume.state;
   };
   const again=async()=>{
-    button(resumeTree,'Повторить ошибки').attrs.click();
-    await button(resume.modal.tree,'Начать повтор').attrs.click();
+    button(resumeTree,'Повторить неудачные замеры').attrs.click();
+    await button(resume.modal.tree,'Повторить замеры').attrs.click();
   };
   await again();
   assert.equal(holdReads,3);
@@ -1031,7 +1164,8 @@ function env(write=true,localStorage) {
   stale.state.nodes[0].test=oldSample;
   const staleTree=staleView.render(await staleView.load());
   const ages=()=>byClass(byClass(staleTree,'server')[0],'when').map(text);
-  assert.deepEqual(ages(),Array(3).fill('Успех · —'),'context changes hide past successes on a different profile');
+  assert.deepEqual(ages(),[],'context changes hide past successes on a different profile');
+  assert.doesNotMatch(text(byClass(staleTree,'server')[0]),/Успех/);
   oldSample.latency_expired=oldSample.speed_expired=oldSample.service.expired=true;
   await stale.polls[0]();
   assert.deepEqual(ages(),Array(3).fill('Успех · 1 мин назад'),'expired successes remain attributable to the same context');

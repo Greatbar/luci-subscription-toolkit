@@ -76,6 +76,78 @@ def routing_contracts():
  check('fresh_recheck_rejection_allows_next_eligible_reserve',result['recheck_winner']=='latency-node3')
  check('reserve_refresh_runs_outside_selection_window',result['refresh']==1)
 
+def speed_selection_contracts():
+ result=driver("""
+ let a={id:'a',outbound:{server_port:1}}, b={id:'b',outbound:{server_port:2}}, c={id:'c',outbound:{server_port:3}};
+ let nodes=[a,b,c], clock=10000, now=time(), choice=null, progress={}, probes=[], issue=null;
+ let contents=fs.readfile(SETTINGS), options={enabled:'1',auto_speed_enabled:'1'};
+ ctx={get:(pkg,section,key)=>options[key]};
+ committed_settings=()=>ctx;best_latency_enabled=()=>true;
+ monotime=()=>clock;speed_probe_ready=()=>true;
+ load=(path,fallback)=>path==TMP+'/auto-speed.json'?progress:fallback;
+ save=(path,value)=>{progress=value;};
+ auto_speed_issue=reason=>{issue=reason;};
+ strict_measure=node=>({ok:true,delay:200});
+ measure_speed=node=>{push(probes,node.id);return {mbps:node==a?5:30};};
+ activate_verified=(st,active,node)=>{choice=node.id;};
+ function test(node, mbps) {
+     let profile=canonical(node.outbound);
+     return {at:now-80,mbps,speed_context:speed_context(),profile_signature:profile,
+         latency_at:now-75,latency:200,latency_endpoint:health_endpoint(),latency_basis:'isolated',
+         latency_profile_signature:profile,latency_dns:bootstrap_context()};
+ }
+ let tests={a:test(a,5),b:test(b,100),c:test(c,30)};
+ tests.b.speed_history=[[now-300,3],[now-180,4]];
+ latency_tests=()=>tests;
+ function compare() {compare_auto_speed({nodes},a,nodes,{},contents);}
+ compare();
+ let first={choice,issue,probes:join('',probes)};
+ compare();
+ let cooldown=length(probes);
+ // New ranking, same profiles. Recheck the winner even when the hints expire.
+ tests={};clock+=1801;compare();
+ let confirmed={choice,probes:join('',probes)};
+ tests.c=test(c,90);clock+=1801;compare();
+ let after_rotation=join('',probes);
+ // A changed profile cannot reuse the first win on the same ID.
+ choice=null;nodes=[a,b];b.outbound.server_port=4;clock+=1801;compare();
+ let changed={choice,issue};
+ nodes=[a,b,c];
+ let ignored=[];
+ for (let invalid in [{at:now-1801},{latency_at:now-901},{profile_signature:'old'},
+                      {latency_dns:'old'},{speed_context:'old'},{error:'transfer_timeout'}]) {
+     progress={};tests={c:{...test(c,90),...invalid}};probes=[];clock+=1801;compare();
+     push(ignored,join('',probes));
+ }
+ // A second fast automatic sample must not mask repeated slow transfers.
+ let results=[];
+ for (let manual in [
+     {speed_history:[[now-240,1],[now-160,2]]},
+     {speed_history:[[now-240,1],[now-160,28]]},
+     {speed_history:[[now-1900,1],[now-160,2]]},
+     {speed_history:[[now-240,1],[now-160,2]],profile_signature:'previous'},
+     {speed_history:[[now-240,1],[now-160,2]],speed_context:'different'},
+     {speed_history:[[now-400,1],[now-320,2],[now-240,27],[now-160,26]]},
+     {speed_history:[[now-200,1]],mbps:2}
+ ]) {
+     progress={};tests={};probes=[];choice=null;clock+=1801;compare();
+     tests.b={...test(b,30),...manual};clock+=1801;compare();
+     push(results,{choice,issue,probes:join('',probes),pending:!!progress.pending});
+ }
+ print(sprintf('%J',{first,cooldown,confirmed,after_rotation,changed,ignored,results}));
+ """)
+ check('manual_median_guides_first_pair_without_immediate_switch',
+       result['first']==dict(choice=None,issue='comparison_pending',probes='ac'))
+ check('next_budget_confirms_the_same_candidate_without_cached_hints',
+       result['cooldown']==2 and result['confirmed']==dict(choice='c',probes='acac'))
+ check('manual_leader_cannot_starve_round_robin',result['after_rotation']=='acacab')
+ check('changed_profile_requires_new_pair',result['changed']==dict(choice=None,issue='comparison_pending'))
+ check('stale_failed_or_unrelated_manual_samples_cannot_prioritize',result['ignored']==['ab']*6)
+ for n, comparison in enumerate(result['results']):
+  veto=n in (0,6)
+  check('repeat_slow_transfers_guard_'+str(n),comparison==dict(
+      choice=None if veto else 'b',issue='candidate_unstable' if veto else None,probes='abab',pending=False))
+
 def recovered_main(port,selected,start_exit):
  # Only the accepted active profile comes back after the first failed sweep.
  before=l.fingerprint();pid=l.pid()
@@ -122,6 +194,7 @@ def custom(state,start_exit,endpoint):
  check('emergency_attempts_rate_limited_not_server_choices',result['first']>0 and result['first']==result['probes'])
  continuing_scan()
  routing_contracts()
+ speed_selection_contracts()
  l.task('select',main)
  recovered_main(14502,main,start_exit)
  l.task('select',main);before=l.fingerprint();pid=l.pid();t=time.monotonic();l.task('health')

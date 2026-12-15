@@ -57,6 +57,68 @@ def sources(state, endpoint, start_exit):
     original = state['profiles']
     before, old_pid, active = fingerprint(), pid(), public()['selected_id']
 
+    # Two independent native generations take about 9 s each on an AX6S.
+    # Delay only the fixture generator, leaving its contract check and output intact.
+    journal = '/etc/podkop-tools/selection.json'
+    generator = '/usr/libexec/podkop-tools/generate'
+    meta = dex('cat', journal, check=False).stdout
+    preferred = next(n['id'] for n in public()['nodes'] if n['id'] != active)
+    write(journal, json.dumps({**json.loads(meta or '{}'), 'selected_id': active, 'preferred_id': preferred}))
+    write('/tmp/podkop-tools/reserve-fetch.json', json.dumps({'at': int(time.time()) - 901, 'selected_id': active}))
+    state['profiles'] = copy.deepcopy(original)
+    state['profiles'][0]['remarks'] = 'reserve refresh'
+    dex('mv', generator, generator+'.native')
+    try:
+        write(generator, '#!/bin/sh\n[ "$1" = --check ] || /bin/busybox sleep 8\nexec "$0.native" "$@"\n')
+        dex('chmod', '755', generator)
+        stages = {}
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            refresh = pool.submit(task, 'health')
+            while not refresh.done():
+                view = public()
+                progress = view.get('subscription_progress')
+                if progress:
+                    assert view['busy'] and set(progress) == {'stage','elapsed_seconds'}
+                    stages[progress['stage']] = progress['elapsed_seconds']
+                time.sleep(.4)
+            refresh.result()
+        view = public()
+        record('reserve_refresh_allows_two_slow_generations',
+               view['pending_confirmable'] and not view.get('fetch_stage_error') and
+               view['selected_id']==active and pid()==old_pid and fingerprint()==before)
+        record('progress_tracks_both_generations_and_clears',
+               stages.get('candidate', -1) > stages.get('baseline', -1) >= 0 and not view.get('subscription_progress'))
+        write(generator, '#!/bin/sh\n[ "$1" = --check ] || { /bin/busybox sleep 2; exit 1; }\n')
+        dex('chmod', '755', generator)
+        token, other = os.urandom(32).hex(), os.urandom(32).hex()
+        def subscription_rpc(method, key):
+            output = dex('ubus', 'call', 'podkop-tools', method, json.dumps({'token':key})).stdout
+            assert TOKEN not in output and endpoint not in output
+            return json.loads(output)
+        queued = subscription_rpc('fetch', token)
+        record('fetch_rpc_acknowledges_token', queued == {'ok':True, 'queued':True, 'token':token})
+        limit = time.monotonic() + 30
+        observed = False
+        while time.monotonic() < limit:
+            view = subscription_rpc('status', token)
+            if view.get('fetch_result'):
+                break
+            if view.get('subscription_progress') and not observed:
+                assert not subscription_rpc('status', other).get('subscription_progress')
+                observed = True
+            time.sleep(.1)
+        record('fetch_progress_and_receipt_belong_to_request', observed and
+               view.get('fetch_result') == {'ok':True,'token':token,'error':None} and
+               not subscription_rpc('status', other).get('fetch_result') and not public().get('fetch_result'))
+        record('generator_failure_not_timeout_clears_preview',
+               view['fetch_stage_error']=='generation_failed' and not view['pending'] and not view.get('subscription_progress'))
+    finally:
+        dex('mv', generator+'.native', generator)
+        if meta: write(journal, meta)
+        else: dex('rm', '-f', journal)
+        dex('rm', '-f', '/tmp/podkop-tools/reserve-fetch.json', '/tmp/podkop-tools/health-v2.json')
+        state['profiles'] = original
+
     def prepare_rename():
         state['profiles'] = copy.deepcopy(original)
         state['profiles'][0]['remarks'] = 'renamed'
@@ -126,6 +188,8 @@ def sources(state, endpoint, start_exit):
     state['extra_sources']={'/sub-third':alternate}
     assert save_sources({'urls':[third]})['ok']
     task('fetch')
+    view=public()
+    assert view['pending_confirmable'], (view['state'],view.get('fetch_error'),view.get('fetch_stage_error'))
     replacement=read('/etc/podkop-tools/pending.json')
     record('changing_single_source_does_not_transfer_an_active_id_by_name',
            replacement['fallback_used'] and all(n['id']!=selected for n in replacement['nodes']) and
@@ -599,6 +663,14 @@ def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
     finally:
         dex('rm','-f',waiting)
     record('batch_distinguishes_unreachable_profile', counts(receipt) == (1, 1, 0, 0))
+    mixed = batch([active, down['id']], ['speed', 'service', 'latency'])
+    inaccessible = next(n['test'] for n in public()['nodes'] if n['id'] == down['id'])
+    record('batch_skips_speed_only_after_two_transport_failures',
+           counts(mixed) == (3, 2, 1, 0) and mixed['done'] == 2 and
+           mixed['errors'][down['id']]['speed'] == 'speed_unreachable' and
+           inaccessible['speed_next_at'] <= time.time())
+    record('batch_single_speed_attempts_even_after_two_failures',
+           counts(batch([down['id']], ['speed'])) == (0, 1, 0, 0))
     record('batch_valid_service_and_speed', counts(batch([other['id']], ['speed', 'service'])) == (2, 0, 0, 0))
     record('batch_cooldown_is_not_success', counts(batch([other['id']], ['speed'])) == (0, 0, 1, 0))
 

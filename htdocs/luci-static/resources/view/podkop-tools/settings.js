@@ -65,22 +65,22 @@ return view.extend({
             if (urls.length > 8) return 'Можно указать до 8 подписок';
             if (new Set(urls).size !== urls.length) return 'Каждый URL должен встречаться один раз';
             return urls.every(url => url.length <= 4096 && /^https:\/\/[^\s@/]+\//.test(url) &&
-                !/[\x00-\x20\x7f]/.test(url)) ? true : 'Нужен HTTPS URL без пробелов и userinfo';
+                !/[\x00-\x20\x7f]/.test(url)) ? true : 'Укажите HTTPS URL без пробелов, логина и пароля';
         };
-        o = s.option(form.ListValue, 'fetch_hours', 'Интервал получения');
+        o = s.option(form.ListValue, 'fetch_hours', 'Интервал проверки подписок');
         [1, 2, 3, 4, 6, 8, 12, 24].forEach(h => o.value(String(h), h + ' ч'));
-        o = s.option(form.ListValue, 'health_minutes', 'Интервал контрольного health-check');
+        o = s.option(form.ListValue, 'health_minutes', 'Интервал проверки доступности');
         [1].forEach(m => o.value(String(m), m + ' мин')); o.default = '1';
-        o = s.option(form.Value, 'pending_max_age_hours', 'Свежесть последней проверки кандидата, ч', 'После истечения кандидат удаляется. Перед любым обычным apply источник проверяется повторно.'); o.datatype = 'range(1,72)'; o.default = '12';
+        o = s.option(form.Value, 'pending_max_age_hours', 'Срок хранения ожидающей версии, ч', 'По истечении срока роутер удалит ожидающую версию подписки. Подтвердить её вручную без повторной загрузки можно в течение 5 минут после проверки.'); o.datatype = 'range(1,72)'; o.default = '12';
         o = s.option(form.ListValue, 'apply_policy', 'Применение обычных изменений');
-        o.value('manual', 'Вручную'); o.value('window', 'В отложенном окне');
-        o = s.option(form.Value, 'apply_hour', 'Час окна (местное время роутера)'); o.datatype = 'range(0,23)'; o.depends('apply_policy', 'window');
+        o.value('manual', 'Вручную'); o.value('window', 'Автоматически по расписанию');
+        o = s.option(form.Value, 'apply_hour', 'Час применения по времени роутера'); o.datatype = 'range(0,23)'; o.depends('apply_policy', 'window');
         o = s.option(form.Value, 'defer_hours', 'Минимальная отсрочка, ч'); o.datatype = 'range(1,168)'; o.depends('apply_policy', 'window');
-        o = s.option(form.Value, 'max_defer_hours', 'Максимальное ожидание серии изменений, ч', 'В ближайшем ночном окне после этого срока проверяется и применяется свежая версия, даже при частой ротации. Ошибка загрузки или проверки блокирует apply. Значение не меньше минимальной отсрочки.'); o.datatype = 'range(1,168)'; o.default = '24'; o.depends('apply_policy', 'window');
+        o = s.option(form.Value, 'max_defer_hours', 'Максимальное ожидание серии изменений, ч', 'Укажите срок не меньше минимальной отсрочки. Когда срок истечёт, роутер в ближайший запланированный час загрузит последнюю версию и применит её только после успешной проверки.'); o.datatype = 'range(1,168)'; o.default = '24'; o.depends('apply_policy', 'window');
         o = s.option(form.Flag, 'priority_recovery', 'Восстановление при отказе активного сервера',
             'Отказ подтверждается числом последовательных ошибок и временем. Затем проверяется свежий профиль предпочтительного сервера и резервы. HTTPS-проба не подтверждает работу приложений.'); o.rmempty = false;
         o = s.option(form.DynamicList, 'priority_ids', 'Порядок резервных серверов',
-            'Выберите резервные серверы по порядку предпочтения. Записи с пометкой «Нет в текущем списке» сейчас не участвуют в выборе. Основной выбирается на странице серверов.');
+            'Записи с пометкой «Нет в текущем списке» сейчас не участвуют в выборе. Основной выбирается на странице серверов.');
         serverChoices(o, state.nodes || [], node => node.name);
         o = s.option(form.DynamicList, 'automatic_excluded_ids', 'Исключить из автоматического выбора',
             'Эти серверы доступны для ручного выбора и замеров. Номера одноимённых серверов совпадают с номерами на карточках.');
@@ -106,36 +106,38 @@ return view.extend({
         };
         numeric('probe_timeout_seconds', 'Таймаут HTTPS-пробы, с', '5', 'range(1,5)');
         numeric('failure_seconds', 'Минимальная длительность отказа, с', '120', 'range(1,86400)');
-        numeric('failure_count', 'Последовательных ошибок для отказа', '3', 'range(1,100)');
+        numeric('failure_count', 'Ошибок подряд для подтверждения отказа', '3', 'range(1,100)');
         o = s.option(form.Flag, 'latency_enabled', 'Переключение при устойчивой высокой задержке',
             'По умолчанию выключено. При включении резерв должен пройти HTTPS-пробу и улучшить задержку на оба заданных порога.');
         o.default = '0'; o.rmempty = false;
         numeric('latency_threshold_ms', 'Порог задержки, мс', '1000', 'range(1,60000)').depends('latency_enabled', '1');
-        numeric('latency_duration_seconds', 'Выдержка высокой задержки, с', '300', 'range(1,86400)').depends('latency_enabled', '1');
+        numeric('latency_duration_seconds', 'Длительность высокой задержки, с', '300', 'range(1,86400)').depends('latency_enabled', '1');
         for (const [key, label, value, range] of [
-            ['improvement_percent', 'Минимальное улучшение, %', '20', 'range(0,100)'],
-            ['improvement_ms', 'Минимальное улучшение, мс', '50', 'range(0,60000)']
+            ['improvement_percent', 'Минимальное сокращение времени, %', '20', 'range(0,100)'],
+            ['improvement_ms', 'Минимальное сокращение времени, мс', '50', 'range(0,60000)']
         ]) {
-            const field = numeric(key, label, value, range);
+            const field = numeric(key, label, value, range, key === 'improvement_ms'
+                ? 'Оба порога действуют для задержки, а при сравнении скорости для расчётного времени загрузки 1 МиБ.'
+                : undefined);
             if (!state.policy?.best_latency_enabled) field.depends('latency_enabled', '1');
         }
         numeric('cooldown_seconds', 'Пауза между автоматическими переключениями, с', '600', 'range(0,86400)');
         o = s.option(form.Flag, 'failback_enabled', 'Возвращаться к предпочтительному серверу',
             'Возврат после устойчивых успешных HTTPS-проб предпочтительного сервера.'); o.default = '1'; o.rmempty = false;
-        numeric('failback_seconds', 'Выдержка перед возвратом, с', '600', 'range(1,86400)').depends('failback_enabled', '1');
+        numeric('failback_seconds', 'Минимальное время до возврата, с', '600', 'range(1,86400)').depends('failback_enabled', '1');
         numeric('failback_successes', 'Успешных проб перед возвратом', '3', 'range(1,100)').depends('failback_enabled', '1');
         o = s.option(form.Value, 'bootstrap_dns', 'Bootstrap DNS'); o.datatype = 'ip4addr';
         o = s.option(form.Value, 'bootstrap_port', 'Порт Bootstrap DNS'); o.datatype = 'port';
         o = s.option(form.Value, 'health_url', 'URL проверки доступности', 'Сервер должен отвечать HTTP 204 на запросы HTTPS GET и HEAD.');
         o.validate = optionalEndpoint;
-        o = s.option(form.Value, 'service_url', 'HTTPS endpoint сервиса', 'Лимит 512 КиБ / 8 с. Без редиректов; только выбранный VLESS. HTTP не проверяет сообщения или звонки.');
+        o = s.option(form.Value, 'service_url', 'HTTPS-адрес сервиса', 'До 512 КиБ за 8 с через выбранный VLESS, без перенаправлений. Проверка не охватывает сообщения и звонки.');
         o.default = 'https://web.telegram.org/k/';
         o.validate = (section, value) => httpsEndpoint(value) ? true : 'Нужен HTTPS URL';
         o = s.option(form.Value, 'service_status', 'Ожидаемый HTTP статус'); o.datatype = 'range(200,299)'; o.default = '200';
         o = s.option(form.Value, 'service_content_type', 'Ожидаемый Content-Type'); o.default = 'text/html';
-        o = s.option(form.DynamicList, 'service_markers', 'Обязательные фрагменты ответа', 'Все фрагменты должны присутствовать. Для другого endpoint задайте его собственный контракт.');
+        o = s.option(form.DynamicList, 'service_markers', 'Обязательные фрагменты ответа', 'При смене сервиса укажите фрагменты его ответа.');
         o.default = ['<title>Telegram Web</title>', 'content="https://web.telegram.org/k/"', '<script type="module"']; o.rmempty = false;
-        o = s.option(form.Value, 'speed_url', 'Endpoint скорости',
+        o = s.option(form.Value, 'speed_url', 'URL для проверки загрузки',
             'HTTPS, несжимаемые данные, без редиректов. {bytes} заменяется лимитом объёма. При автовыборе ответ без {bytes} должен укладываться в лимит замера, максимум 4 МиБ.');
         o.validate = optionalEndpoint;
         o = s.option(form.Value, 'speed_bytes', 'Лимит загрузки, байт'); o.datatype = 'range(262144,16777216)';

@@ -60,6 +60,21 @@ function availability(node) {
     return metric(t.latency) === null ? 'unknown' : 'ok';
 }
 
+function speedSkipped(error) {
+    return error === 'speed_cooldown' || error === 'speed_unreachable';
+}
+
+// A local batch error describes only the readings that accompanied its receipt.
+function readingKey(kind, test = {}, error) {
+    const latency = [test.latency_at, test.latency, test.latency_error, test.latency_stale];
+    const service = [test.service?.at, test.service?.ok, test.service?.error, test.service?.stale];
+    if (kind === 'latency') return JSON.stringify(latency);
+    if (kind === 'service') return JSON.stringify(service);
+    const speed = [test.at, test.mbps, test.error, test.speed_stale];
+    if (error === 'speed_unreachable') speed.push(latency, service);
+    return JSON.stringify(speed);
+}
+
 function failedGroups(ids, kinds, receipt, retry = false) {
     // batch runs every kind for every id. Split sparse failures by kind.
     const groups = [];
@@ -67,7 +82,7 @@ function failedGroups(ids, kinds, receipt, retry = false) {
         const failed = ids.filter(id => {
             const error = receipt.errors?.[id]?.[kind];
             // A skipped retry hasn't replaced the previous measurement.
-            return error && (retry || error !== 'speed_cooldown') && error !== 'cancelled';
+            return error && (retry || !speedSkipped(error)) && error !== 'cancelled';
         });
         if (failed.length) groups.push({ kind, ids: failed });
     }
@@ -75,7 +90,7 @@ function failedGroups(ids, kinds, receipt, retry = false) {
 }
 
 function successAge(at, now) {
-    if (!count(at) || at > now) return '—';
+    if (!count(at) || at > now) return null;
     const elapsed = now - at;
     if (elapsed < 60) return 'только что';
     if (elapsed < 3600) return Math.floor(elapsed / 60) + ' мин назад';
@@ -160,10 +175,11 @@ function uptimePanel() {
 }
 
 const actions = {};
-['seed', 'fetch', 'select', 'latency', 'service', 'speed'].forEach(function(name) {
+['seed', 'select', 'latency', 'service', 'speed'].forEach(function(name) {
     actions[name] = rpc.declare({ object: 'podkop-tools', method: name,
         params: ['select', 'latency', 'service', 'speed'].includes(name) ? ['id'] : [], expect: {} });
 });
+actions.fetch = rpc.declare({ object: 'podkop-tools', method: 'fetch', params: ['token'], expect: {}, nobatch: true, reject: true });
 actions.apply_prepared = rpc.declare({ object: 'podkop-tools', method: 'apply_prepared', params: ['version', 'token'], expect: {}, nobatch: true, reject: true });
 actions.batch = rpc.declare({ object: 'podkop-tools', method: 'batch', params: ['ids', 'kinds', 'speed_bytes', 'token'], expect: {} });
 actions.quality = rpc.declare({ object: 'podkop-tools', method: 'quality', params: ['id', 'token', 'speed_bytes', 'upload'], expect: {}, reject: true });
@@ -178,7 +194,7 @@ function policyLabel(value) {
         restored_eligible:'Восстановлен разрешённый сервер', restored_manual:'Восстановлен ручной выбор',
         profile_update:'Обновление адреса сервера', latency:'Высокая задержка', best_latency:'Автоматический выбор сервера', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
         confirm:'Подтверждение отказа', fetch:'Обновление подписки', same:'Проверка нового адреса', reserves:'Проверка резервов',
-        held_removed:'Закреплённый сервер удалён из подписки', node_removed:'Сервер удалён из подписки'})[value] || '—';
+        held_removed:'Активный сервер удалён из подписки', node_removed:'Сервер удалён из подписки'})[value] || '—';
 }
 const compatibilityReasons = {
     ambiguous_identity: 'Сопоставление одноимённых серверов неоднозначно. Откройте «Историю изменений». Применение приостановлено.',
@@ -190,6 +206,7 @@ const compatibilityReasons = {
     rollback_unavailable: 'Нет сохранённой копии для отката', recovery_required: 'Сначала требуется восстановить прерванную транзакцию',
     legacy_transaction_requires_recovery: 'Завершите откат прерванной операции в предыдущей версии Toolkit',
     validation_failed: 'sing-box отклонил подготовленную конфигурацию', generation_failed: 'Не удалось подготовить конфигурацию Podkop',
+    generation_timeout: 'Podkop не успел подготовить конфигурацию. Повторите проверку подписки.',
     generated_nodes_mismatch: 'Генератор изменил список серверов', routing_changed: 'Подготовленная конфигурация меняет защищённые маршруты',
     state_conflict: 'Состояние Toolkit расходится с конфигурацией Podkop',
     no_automatic_server: 'Нет сервера, разрешённого для автоматического выбора',
@@ -205,9 +222,23 @@ function applyFailure(code) {
         apply_rolled_back: 'Применение не удалось. Восстановлена предыдущая конфигурация.',
         busy: 'Роутер занят. Повторите применение после завершения задания.',
         apply_timeout: 'Роутер не завершил применение вовремя. Проверьте состояние серверов.' })[code] ||
-        compatibilityReasons[code] || 'Не удалось применить изменения. Подробности — в разделе «Диагностика».';
+        compatibilityReasons[code] || 'Не удалось применить изменения. Откройте «Диагностику».';
 }
 function capabilityBlocked(state, name) { return state.compatibility?.capabilities?.[name]?.available === false; }
+const subscriptionStages = {
+    download: 'Скачиваем подписку', prepare: 'Сверяем список серверов',
+    baseline: 'Готовим текущую конфигурацию', candidate: 'Готовим новую конфигурацию',
+    validate: 'Проверяем конфигурацию', apply: 'Применяем изменения',
+    queued: 'Ожидаем начала проверки', waiting: 'Ожидаем ответа роутера', retry: 'Повторяем запрос статуса'
+};
+function subscriptionInfo(progress) {
+    const label = Object.hasOwn(subscriptionStages, progress.stage) ? subscriptionStages[progress.stage] : subscriptionStages.waiting;
+    const seconds = count(progress.elapsed_seconds);
+    return [
+        E('strong', { role: 'status' }, [label]),
+        ...(seconds === null ? [] : [E('span', { role: 'timer' }, [' · ' + seconds + ' с'])])
+    ];
+}
 function jobToken() { return (Date.now().toString(16) + Math.random().toString(16).slice(2)).padStart(64, '0'); }
 function operationCapability(kind) { return ({seed: 'selector', select: 'switch', apply_prepared: 'apply', latency: 'measurement', service: 'measurement', speed: 'measurement', batch: 'measurement'})[kind] || kind; }
 const shortDate = new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
@@ -238,6 +269,10 @@ function detailFields(rows) {
         .map(([label, value]) => field(label, value)));
 }
 const subscriptionErrors = {
+    duplicate: 'Проверка подписки уже запущена. Дождитесь её завершения.',
+    lock_timeout: 'Истекло время ожидания в очереди. Повторите проверку подписки.',
+    interrupted: 'Проверка подписки прервана.',
+    fetch_timeout: 'Время проверки подписки истекло. Повторите проверку.',
     subscription_unavailable_or_invalid: 'Не удалось скачать подписку или разобрать ответ источника.',
     subscription_server_limit: 'В сумме разрешено до 128 уникальных серверов во всех подписках.',
     subscription_input_limit: 'В одном источнике разрешено до 256 исходных записей.',
@@ -260,6 +295,7 @@ const measurementErrors = {
     invalid_url: 'Проверьте адрес сервиса',
     selection_changed: 'Активный сервер изменился. Повторите проверку.',
     speed_failed: 'Не удалось измерить скорость',
+    speed_unreachable: 'Замер скорости пропущен, обе проверки соединения не удались',
     speed_cooldown: 'Между замерами нужна пауза в минуту',
     speed_cap_changed: 'Лимит трафика изменился. Запустите проверку снова.',
     router_busy: 'Роутер выполняет другое задание',
@@ -360,6 +396,8 @@ function directResult(sample) {
 }
 
 const autoSpeedReasons = {
+    candidate_unstable: 'Кандидат дважды показал недостаточную скорость в недавних замерах. Переключение отложено.',
+    comparison_pending: 'Кандидат быстрее. Для переключения нужно повторное сравнение.',
     short_sample_pending: "Короткая выборка. Для переключения нужно повторное подтверждение преимущества.",
     speed_cooldown: "После ручного замера скорости требуется минута паузы.",
     invalid_settings: 'Проверьте HTTPS URL и лимиты замера скорости в настройках.',
@@ -457,13 +495,13 @@ function diagnosticReport(s, resources) {
     const memory = resources.memory || {}, traffic = resources.traffic || {};
     const errors = ['router_busy','state_conflict','recovery_required','pending_expired','pending_changed',
         'subscription_unavailable_or_invalid','subscription_server_limit','body_too_large','operation_failed',
-        'validation_failed','generation_failed','apply_rolled_back','rollback_failed','state_write_failed'];
+        'validation_failed','generation_failed','generation_timeout','apply_rolled_back','rollback_failed','state_write_failed'];
     const code = value => !value ? null : errors.includes(value) ? value : 'other';
     return {
-        toolkit: '0.6.0-r2', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
+        toolkit: '0.6.1-r1', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
         enabled: flag(s.enabled), compatible: flag(s.compatible), servers: s.nodes?.length || 0,
         control_ok: flag(s.control?.ok), delay_ms: metric(s.control?.delay), failures: count(s.control?.failures),
-        fetch_error: code(s.fetch_error), apply_error: code(s.last_apply_error),
+        fetch_error: code(s.fetch_error), fetch_stage_error: code(s.fetch_stage_error), apply_error: code(s.last_apply_error),
         memory: { method: ['pss','rss'].includes(memory.method) ? memory.method : 'unknown',
             toolkit_kib: count(memory.toolkit_kib), probe_kib: count(memory.probe_kib), main_kib: count(memory.main_kib) },
         traffic: { day: totals(traffic.day), month: totals(traffic.month) }
@@ -475,7 +513,7 @@ function showResources(s, data) {
     const memory = report.memory, traffic = report.traffic;
     const size = value => value == null ? '—' : number(value / 1024) + ' МиБ';
     const volume = row => row.down == null || row.up == null ? 'Нет данных' :
-        '↓ ' + number(row.down / 1048576) + ' МиБ · ↑ ' + number(row.up / 1048576) + ' МиБ' + (row.partial ? ' · неполные данные' : '');
+        '↓ ' + number(row.down / 1048576) + ' МиБ, ↑ ' + number(row.up / 1048576) + ' МиБ' + (row.partial ? ' (неполные данные)' : '');
     const json = JSON.stringify(report, null, 2);
     const download = () => {
         const link = document.createElement('a');
@@ -513,13 +551,13 @@ function showJournal(view, data) {
     const names = new Map((view.state.nodes || []).map(n => [n.id, view.serverName(n)]));
     const transitions = (data.switches || []).map(row => E('li', {}, [
         timestamp(row.at, true) + ' · ' + (names.get(row.from) || row.from_name || '—') + ' → ' +
-        (names.get(row.to) || row.to_name || '—') + ' · ' + policyLabel(row.reason)
+        (names.get(row.to) || row.to_name || '—') + ' (' + policyLabel(row.reason) + ')'
     ]));
     const changes = (data.changes || []).map(row => E('details', {}, [E('summary', {}, [timestamp(row.at)]), ...describeChanges(row)]));
     ui.showModal('История изменений', [
         E('div', { style: 'max-height:65vh;overflow:auto;overflow-wrap:anywhere' }, [
             ...(data.preview ? [E('h4', {}, 'До применения подписки'),
-                ...(data.preview.held_removed ? [E('strong', {}, 'Закреплённый сервер будет удалён. Пауза завершится.')] : []),
+                ...(data.preview.held_removed ? [E('strong', {}, 'Активный сервер будет удалён из подписки. Пауза завершится.')] : []),
                 ...describeChanges(data.preview)] : []),
             ...(data.conflict ? [E('h4', {}, 'Сопоставление одноимённых серверов неоднозначно'),
                 E('p', {}, 'Список не применён. Для сравнения спорные профили показаны как удалённые и добавленные.'),
@@ -564,7 +602,7 @@ return view.extend({
     },
     chooseHold: function(active) {
         ui.showModal('Пауза плановых переключений', [
-            E('p', {}, ['Активный сервер — ' + this.serverName(active) + '. Аварийное переключение сохранится. Смена сервера или перезагрузка завершит паузу.']),
+            E('p', {}, ['Для сервера «' + this.serverName(active) + '» аварийное переключение сохранится. Смена сервера или перезагрузка завершит паузу.']),
             E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px' }, [
                 ...[1,3,12].map(h => button('На ' + h + ' ч', () => { ui.hideModal(); return this.changeDiagnostics(active.id, h); })),
                 button('Отмена', () => ui.hideModal())
@@ -572,7 +610,7 @@ return view.extend({
         ]);
     },
     confirmReset: function() {
-        ui.showModal('Сбросить замеры?', [
+        ui.showModal('Очистить результаты замеров?', [
             E('p', {}, 'Очистятся результаты задержки, скорости, доступности сервиса и диагностики канала для всех пользователей. Автовыбор забудет неподтверждённое преимущество сервера. Сохранятся настройки, история доступности, счётчики трафика и паузы между загрузками.'),
             E('div', { 'class': 'right' }, [button('Отмена', () => ui.hideModal()),
                 button('Очистить результаты', () => { ui.hideModal(); return this.changeDiagnostics(); })])
@@ -589,6 +627,8 @@ return view.extend({
         const doc = this.container.ownerDocument, active = doc?.activeElement;
         // Replacing a focused select closes its native picker, including on mobile.
         if (background && active?.tagName === 'SELECT' && this.container.contains(active)) {
+            // Subscription progress and errors live outside the focused picker.
+            dom.content(this.summaryPanel, this.summaryContent(this.state));
             this.redrawPending = true;
             return;
         }
@@ -776,12 +816,12 @@ return view.extend({
         }
         const wait = Math.max(0, ...(this.state.nodes || []).filter(n => speedIds.includes(n.id))
             .map(n => (count(n.test?.speed_next_at) || 0) - Math.floor(Date.now() / 1000)));
-        ui.showModal('Повторить ошибки?', [
-            ...(wait > 0 && wait <= 60 ? [E('p', {}, ['Для повтора всех замеров скорости подождите ' + wait + ' с.'])] : []),
+        ui.showModal('Повторить неудачные замеры?', [
+            ...(wait > 0 && wait <= 60 ? [E('p', {}, ['Чтобы повторить все неудачные замеры скорости, подождите ' + wait + ' с.'])] : []),
             ...groups.map(g => E('p', {}, [(g.kind === 'service' ? this.state.service_name || labels.service : labels[g.kind]) +
                 ' · серверов ' + g.ids.length])),
-            ...(speedCount ? [E('p', {}, ['На скорость до ' + budgetMiB(speedCount * cap) + ' без учёта служебного трафика.'])] : []),
-            E('div', { 'class': 'right' }, [button('Отмена', ui.hideModal), button('Начать повтор', async () => {
+            ...(speedCount ? [E('p', {}, ['На замер скорости уйдёт до ' + budgetMiB(speedCount * cap) + ' без учёта служебного трафика.'])] : []),
+            E('div', { 'class': 'right' }, [button('Отмена', ui.hideModal), button('Повторить замеры', async () => {
                 ui.hideModal();
                 if (this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, 'measurement')) return;
                 const again = [];
@@ -826,7 +866,7 @@ return view.extend({
     },
     showBestLatencyHelp: function() {
         const criteria = this.state.policy?.auto_speed_enabled
-            ? 'Toolkit проверяет по очереди доступные серверы и сравнивает их с активным по расчётному времени загрузки 1 МиБ. В расчёт входят задержка и скорость. Замеры расходуют до 8 МиБ раз в 30 минут.'
+            ? 'Toolkit сравнивает серверы по расчётному времени загрузки 1 МиБ. В расчёт входят задержка и скорость. Перед переключением сервер должен дважды опередить активный. Замеры расходуют до 8 МиБ раз в 30 минут.'
             : 'Toolkit может перейти на сервер с заметно меньшей задержкой после проверки доступности. Чтобы учитывать и скорость, включите эту опцию в настройках.';
         const hour = this.state.policy?.auto_select_hour;
         const window = /^(?:[0-9]|1[0-9]|2[0-3])$/.test(hour) ? String(hour).padStart(2, '0') : null;
@@ -834,48 +874,85 @@ return view.extend({
             E('p', {}, window ? 'Окно по времени роутера ' + window + ':00–' + window + ':59. Одна попытка планового переключения за сутки.' +
                 (this.state.policy.auto_speed_enabled ? ' За час можно запустить до двух пар замеров скорости.' : '') : 'Плановый выбор разрешён в любое время.'),
             E('p', {}, criteria + ' При переключении могут измениться внешний IP и страна.'),
-            E('p', {}, 'Снимите галочку, чтобы отключить автовыбор. Аварийное переключение, возврат на предпочтительный сервер, переключение при высокой задержке и обновление подписки регулируются отдельно.'),
+            E('p', {}, 'Аварийное переключение, возврат на предпочтительный сервер, переключение при высокой задержке и обновление подписки регулируются отдельно.'),
             E('div', { 'class': 'stk-buttons right' }, [button('Закрыть', ui.hideModal)])
         ]);
     },
-    applyPrepared: async function(version) {
-        const token = jobToken();
-        const queued = await actions.apply_prepared(version, token);
-        if (!queued.ok) return this.notify(applyFailure(queued.error));
-        const deadline = Date.now() + 315000;
+    waitSubscription: async function(kind, token) {
+        const fetch = kind === 'fetch';
+        // Fetch may wait 90 seconds for the lock before the 300-second watchdog starts.
+        const deadline = Date.now() + (fetch ? 405000 : 315000);
+        let idle = false;
         while (Date.now() < deadline) {
             if (this.container?.isConnected === false) return;
             let current;
-            try { current = await status(token); } catch (_) { /* Retry after a transient RPC failure. */ }
-            const receipt = current?.apply_result;
-            if (receipt?.token === token && typeof receipt.ok === 'boolean') {
-                this.redraw(current, true);
+            try { current = await status(token || ''); } catch (_) { /* Retry after a transient RPC failure. */ }
+            if (this.container?.isConnected === false) return;
+            const receipt = fetch ? current?.fetch_result : current?.apply_result;
+            // Another worker can release the lock while our fetch is still queued.
+            if (token && receipt?.token === token && typeof receipt.ok === 'boolean') {
+                this.state = current;
+                if (fetch) {
+                    if (receipt.ok) return current;
+                    return this.notify(Object.hasOwn(subscriptionErrors, receipt.error)
+                        ? subscriptionErrors[receipt.error] : 'Не удалось проверить подписку. Повторите проверку.');
+                }
                 if (receipt.ok) this.notify('Изменения применены.', 'info');
                 else this.notify(applyFailure(receipt.error));
                 return;
             }
+            // Legacy fetch without a token reads subscription state before checking the lock.
+            // If it just went idle, read once more after the worker has exited.
+            if (!token && current?.busy === false && Array.isArray(current.nodes)) {
+                if (idle) {
+                    this.state = current;
+                    return current;
+                }
+                idle = true;
+                continue;
+            }
+            idle = false;
+            if (typeof current?.busy !== 'boolean') current = null;
+            this.subscriptionJob = current?.subscription_progress || { stage: !current ? 'retry' : fetch && token ? 'queued' : 'waiting' };
+            dom.content(this.subscriptionLabel, subscriptionInfo(this.subscriptionJob));
             await new Promise(resolve => setTimeout(resolve, 1000));
         }
-        this.notify('Не удалось подтвердить результат применения. Проверьте состояние серверов.');
+        this.notify(!fetch ? 'Не удалось подтвердить результат применения. Проверьте состояние серверов.'
+            : 'Не удалось подтвердить результат проверки подписки. Обновите страницу.');
     },
     operation: async function(kind, arg) {
         if (this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, operationCapability(kind))) return;
         this.statusRevision++;
+        if (kind === 'apply_prepared' || kind === 'fetch') this.subscriptionJob = { stage: 'waiting' };
         this.localBusy = true; this.redraw();
         try {
-            if (kind === 'apply_prepared') return await this.applyPrepared(arg);
-            const result = await actions[kind](arg);
+            if (kind === 'apply_prepared') {
+                const token = jobToken(), queued = await actions.apply_prepared(arg, token);
+                if (!queued.ok) return this.notify(applyFailure(queued.error));
+                return await this.waitSubscription(kind, token);
+            }
+            const token = kind === 'fetch' ? jobToken() : null;
+            const result = await actions[kind](token || arg);
             if (result.ok !== true) {
                 this.notify(compatibilityReasons[result.error] || result.error || 'Операция отклонена');
                 return;
             }
-            // RPC enqueues work; allow the existing worker to acquire its lock before polling.
+            if (token && result.token != null) {
+                if (result.token !== token) return this.notify('Не удалось подтвердить запуск проверки подписки.');
+                return await this.waitSubscription(kind, token);
+            }
+            // Older versions acknowledge the queue without echoing a token.
             await new Promise(resolve => setTimeout(resolve, 1000));
+            if (kind === 'fetch') return await this.waitSubscription(kind);
             let s = await this.refresh();
             while (s.busy) { await new Promise(resolve => setTimeout(resolve, 1000)); s = await this.refresh(); }
             return s;
         } catch (_) { this.notify('Не удалось выполнить операцию'); }
-        finally { this.localBusy = false; this.redraw(undefined, true); }
+        finally {
+            this.subscriptionJob = null;
+            this.localBusy = false;
+            this.redraw(undefined, true);
+        }
     },
     confirmApply: async function() {
         if (this.running || this.localBusy || this.state.busy || !this.canWrite || capabilityBlocked(this.state, 'apply')) return;
@@ -900,7 +977,7 @@ return view.extend({
         if (history.preview_version !== version || this.state.pending_version !== version)
             return this.notify('Версия подписки изменилась. Откройте подтверждение заново.');
         const holdWarning = history.preview?.held_removed
-            ? 'Закреплённый сервер будет удалён. Плановые переключения возобновятся.'
+            ? 'Активный сервер будет удалён из подписки. Плановые переключения возобновятся.'
             : history.hold || s.hold ? 'Если обновление сменит активный сервер, пауза завершится.' : null;
         this.previewedVersion = version;
         ui.showModal('Применить подписку?', [
@@ -971,20 +1048,30 @@ return view.extend({
             if (event.target.open) show();
         } }, [E('summary', {}, 'Подробности'), panel]);
     },
+    currentFailures: function(id, test) {
+        const failures = this.failures[id] || {};
+        for (const [kind, failure] of Object.entries(failures)) {
+            // The one-minute limit is per node ID, even after a profile change.
+            if (failure.error === 'speed_cooldown' && test?.speed_stale) continue;
+            if (failure.key !== readingKey(kind, test, failure.error)) delete failures[kind];
+        }
+        return failures;
+    },
     technicalDetails: function(id, test) {
         const service = test.service;
-        const failures = this.failures[id] || {};
-        const source = test.latency_method === 'isolated' ? 'HTTPS GET' : test.latency_method === 'clash' ? 'HTTPS · Clash' : 'HTTPS';
-        const when = (at, stale, expired) => at ? timestamp(at, true) + (stale ? expired ? ' · устарело' : ' · параметры изменились' : '') : null;
+        const local = this.currentFailures(id, test);
+        const failures = { latency: local.latency?.error, service: local.service?.error, speed: local.speed?.error };
+        const source = test.latency_method === 'isolated' ? 'HTTPS GET' : test.latency_method === 'clash' ? 'HTTPS через Clash' : 'HTTPS';
+        const when = (at, stale, expired) => at ? timestamp(at, true) + (stale ? expired ? ' (устарело)' : ' (параметры изменились)' : '') : null;
         const rows = [
-            ['Задержка · ' + source, when(test.latency_at, test.latency_stale, test.latency_expired)],
+            ['Задержка ' + source, when(test.latency_at, test.latency_stale, test.latency_expired)],
             ['Ответ', measurementDetail(failures.latency || test.latency_error, test.latency_curl_code, test.latency_http_status)],
-            ['Сервис · HTTPS', when(service?.at, service?.stale, service?.expired)],
+            ['Сервис по HTTPS', when(service?.at, service?.stale, service?.expired)],
             ['Ответ сервиса', measurementDetail(failures.service || service?.error, service?.curl_code, service?.http_status)],
-            ['Загрузка · HTTPS', when(test.at, test.speed_stale, test.speed_expired)],
+            ['Загрузка по HTTPS', when(test.at, test.speed_stale, test.speed_expired)],
             ['Выборка', metric(test.bytes) !== null && metric(test.seconds) !== null ? number(test.bytes) + ' Б за ' + number(test.seconds) + ' с' : null],
-            ['Пропуск', failures.speed === 'speed_cooldown' ? diagnosticError(failures.speed) : null],
-            ['Ответ при загрузке', measurementDetail(failures.speed === 'speed_cooldown' ? test.error : failures.speed || test.error, test.curl_code, test.http_status)]
+            ['Пропуск', speedSkipped(failures.speed) ? diagnosticError(failures.speed) : null],
+            ['Ответ при загрузке', measurementDetail(speedSkipped(failures.speed) ? test.error : failures.speed || test.error, test.curl_code, test.http_status)]
         ].filter(([, value]) => value);
         return rows.length ? [detailFields(rows)] : [];
     },
@@ -1038,7 +1125,7 @@ return view.extend({
         const blocked = disabled || !active || !count(s.speed_bytes);
         const buttons = [button('Сравнить каналы', () => this.confirmQuality(active), blocked)];
         if (s.quality_direct_supported === true)
-            buttons.push(button('Проверить напрямую', () => this.confirmDirect(active), blocked));
+            buttons.push(button('Измерить скорость без прокси', () => this.confirmDirect(active), blocked));
         const children = [
             E('p', {}, 'Сравните загрузку с роутера напрямую и через активный сервер. Запуск только вручную.'),
             E('div', { 'class': 'stk-buttons' }, buttons)
@@ -1168,11 +1255,12 @@ return view.extend({
                 if (receipt?.token === this.batchToken && ['finished', 'cancelled', 'failed'].includes(receipt.state)) {
                     if (quality && receipt.quality && !this.state.quality && this.state.nodes.some(n => n.selected && n.id === ids[0]))
                         this.state = { ...this.state, quality: receipt.quality };
+                    const readings = new Map(this.state.nodes.map(n => [n.id, n.test]));
                     for (const id of ids) {
                         this.failures[id] = this.failures[id] || {};
                         for (const kind of kinds) {
                             const error = receipt.errors?.[id]?.[kind];
-                            if (error) this.failures[id][kind] = error;
+                            if (error) this.failures[id][kind] = { error, key: readingKey(kind, readings.get(id), error) };
                             else delete this.failures[id][kind];
                         }
                     }
@@ -1194,13 +1282,68 @@ return view.extend({
         } catch (error) { message = error.message || 'Связь потеряна. Обновите список.'; }
         finally { this.running = false; this.sortSnapshot = null; this.progress.message = message; this.redraw(undefined, true); }
     },
+    summaryContent: function(s) {
+        const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
+        const unavailable = capability => disabled || capabilityBlocked(s, capability);
+        const nodes = s.nodes || [], active = nodes.find(n => n.selected), preferred = nodes.find(n => n.id === s.preferred_id);
+        const preferredNote = preferred ? {manual: 'Выбран вручную', best_latency: 'Выбран автоматически'}[s.selection_origin] : null;
+        const activeNote = active && preferred && active.id !== preferred.id ? policyLabel(s.last_switch_reason) : null;
+        const subscription = this.subscriptionJob || (s.busy && s.subscription_progress);
+        this.subscriptionLabel = subscription ? E('div', {}, subscriptionInfo(subscription)) : null;
+        return [
+            E('dl', { 'class': 'stk-summary stk-grid', 'aria-label': 'Сводка' }, [
+                ...(active && active.id === s.preferred_id
+                    ? [['Активный и предпочтительный сервер', this.serverName(active),
+                        s.last_switch_reason === 'restored_manual' ? policyLabel(s.last_switch_reason) : preferredNote]]
+                    : [['Активный сервер', active ? this.serverName(active) : '—', activeNote],
+                        ['Предпочтительный сервер', preferred ? this.serverName(preferred) : '—', preferredNote]]),
+                ...(active && s.control?.at && s.control.ok === true && metric(s.control.delay) !== null
+                    ? [['Контроль HTTPS · активный', number(s.control.delay) + ' мс', timestamp(s.control.at, true)]] : []),
+                ...(subscription ? [['Подписка', E('div', {}, [
+                    this.subscriptionLabel, E('progress', { 'aria-label': 'Обновление подписки' })
+                ])]] : s.pending || !s.fetch_stage_error
+                    ? [['Подписка', s.pending_stale ? 'Версия подписки устарела' : s.pending ? 'Ожидает применения'
+                        : s.fetch_error ? 'Ошибка загрузки' : 'Нет изменений',
+                        s.fetch_error ? diagnosticError(s.fetch_error) : timestamp(s.last_success)]]
+                    : []),
+                ...(s.enabled === false ? [['Автоматизация', 'Выключена']] : [])
+            ].map(([label, value, note]) => E('div', { 'class': 'stk-card' }, [
+                E('dt', {}, label),
+                E('dd', {}, [
+                    typeof value === 'string' ? E('strong', {}, [value]) : value,
+                    ...(note && note !== '—' ? [E('div', {}, [note])] : [])
+                ])
+            ]))),
+            ...(s.hold ? [E('p', { role: 'status' }, ['Плановые переключения приостановлены до ' + timestamp(s.hold.until)])] : []),
+            E('div', { 'class': 'stk-buttons' }, [
+                ...(s.hold ? [button('Возобновить плановые переключения', () => this.changeDiagnostics(s.hold.id, 0), disabled)] :
+                    active ? [button('Приостановить плановые переключения', () => this.chooseHold(active), unavailable('switch'))] : []),
+                button('История изменений', () => this.inspect(true)),
+                button('Проверить подписку', () => this.operation('fetch'), unavailable('fetch'))
+            ].concat(s.pending ? [button('Применить изменения', () => this.confirmApply(), unavailable('apply') || (!s.pending_confirmable && unavailable('fetch')))] : [])),
+            ...(!subscription && s.last_apply_error === 'pending_expired' && !s.pending_confirmable
+                ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
+                    E('strong', {}, 'Срок подтверждения истёк'),
+                    E('p', {}, s.pending ? 'Нажмите «Применить изменения», чтобы скачать подписку заново и проверить версию.' : 'Нажмите «Проверить подписку», чтобы скачать её заново.')
+                ])] : []),
+            ...(!subscription && s.pending && !s.pending_stale && s.pending_version && s.last_apply_error === 'pending_changed'
+                ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
+                    E('strong', {}, 'Подписка изменилась во время проверки'),
+                    E('p', {}, 'Для применения новой версии требуется подтверждение.')
+                ])] : []),
+            ...(!subscription && s.fetch_stage_error ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
+                E('strong', {}, 'Подписка скачана, подготовка не удалась'),
+                E('p', {}, [compatibilityReason(s.fetch_stage_error)]),
+                ...(count(s.downloaded_count) !== null ? [E('p', {}, 'Серверов в новой подписке: ' + s.downloaded_count +
+                    (nodes.length ? '. В текущем списке: ' + nodes.length : '') + '.')] : [])
+            ])] : [])
+        ];
+    },
     content: function(s) {
         const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
         const unavailable = capability => disabled || capabilityBlocked(s, capability);
         const autoSpeedIssue = autoSpeedStatus(s);
-        const nodes = s.nodes || [], active = nodes.find(n => n.selected), preferred = nodes.find(n => n.id === s.preferred_id), serviceName = s.service_name || 'Telegram Web';
-        const preferredNote = preferred ? {manual: 'Выбран вручную', best_latency: 'Выбран автоматически'}[s.selection_origin] : null;
-        const activeNote = active && preferred && active.id !== preferred.id ? policyLabel(s.last_switch_reason) : null;
+        const nodes = s.nodes || [], active = nodes.find(n => n.selected), serviceName = s.service_name || 'Telegram Web';
         const groups = new Map(), nameCounts = new Map(), serverNumbers = new Map();
         const countries = new Set(), byId = new Map(), visible = new Set();
         if (!sourceFilterValid(nodes, this.filters)) {
@@ -1251,13 +1394,25 @@ return view.extend({
         const cost = () => {
             const total = testNodes().length;
             const size = count(s.speed_bytes);
-            const speed = size ? 'На скорость до ' + budgetMiB(size) + ' на сервер, всего до ' +
+            const speed = size ? 'На замер скорости уйдёт до ' + budgetMiB(size) + ' на сервер, всего до ' +
                 budgetMiB(total * size) + ' без учёта служебного трафика.' : 'Лимит трафика неизвестен.';
             return 'К проверке ' + total + ' из ' + nodes.length + '.' + (this.tests.speed ? ' ' + speed : '');
         };
         const traffic = E('p', {}, [cost()]);
         const shortlistUnavailable = () => unavailable('measurement') || !visible.size || this.scope === 'unavailable';
-        const shortlist = button('Выбрать тройку', () => this.pickBest(), shortlistUnavailable());
+        const shortlist = button('Выбрать тройку для замера скорости', () => this.pickBest(), shortlistUnavailable());
+        // A successful retry in another tab also resolves our local retry offer.
+        // Keep failures without new readings, including downloads awaiting cooldown.
+        const stillFailed = (kind, id) => {
+            const test = byId.get(id)?.test, failed = this.failures[id]?.[kind];
+            if (!test || !failed || failed.key === readingKey(kind, test, failed.error)) return true;
+            if (kind === 'latency') return test.latency_stale || test.latency_error || metric(test.latency) === null;
+            if (kind === 'service') return test.service?.stale || !test.service?.ok;
+            return test.speed_stale || test.error || metric(test.mbps) === null;
+        };
+        this.retryGroups = this.retryGroups.map(({kind, ids}) => ({
+            kind, ids: ids.filter(id => stillFailed(kind, id))
+        })).filter(g => g.ids.length);
         const retry = this.retryGroups.map(g => ({ kind: g.kind,
             ids: g.ids.filter(id => byId.has(id) && !this.marks.get(id)?.exclude) })).filter(g => g.ids.length);
         const now = Math.floor(Date.now() / 1000);
@@ -1266,21 +1421,30 @@ return view.extend({
             let speed = metric(t.mbps) === null ? (t.error ? 'Замер не удался' : '—') :
                 number(t.mbps) + ' Мбит/с' + (t.short_sample ? ' (короткая выборка)' : '');
             if (t.speed_stale && (t.at || t.mbps != null)) speed = t.speed_expired && t.mbps != null ? speed + ' (устарело)' : 'Устарела';
-            if (this.failures[n.id]?.speed === 'speed_cooldown' && !t.speed_stale)
+            const speedIssue = this.currentFailures(n.id, t).speed?.error;
+            if (speedIssue === 'speed_unreachable')
+                speed = 'Пропущен, обе проверки соединения не удались' + (t.mbps != null && !t.speed_stale ? '. Ранее ' + speed : '');
+            else if (speedIssue === 'speed_cooldown' && !t.speed_stale)
                 speed = t.mbps != null ? 'Пропущен, ранее ' + speed : 'Пропущен';
             const check = service && service.stale ? 'Устарел' : service ? (service.ok ? 'Доступен' : 'Недоступен') : 'Не проверен';
-            const age = (value, at) => [
-                value === 'Замер не удался' ? E('span', {}, [value]) : value,
-                E('small', { 'class': 'stk-when' }, ['Успех · ' + successAge(at, now)])
-            ];
+            const age = (value, at, summary, units) => {
+                const result = value === 'Замер не удался' ? E('span', {}, [value]) : value;
+                const when = successAge(at, now);
+                const parts = [result];
+                if (summary && count(summary.count) > 1 && [summary.median, summary.min, summary.max].every(n => metric(n) !== null))
+                    parts.push(E('small', { 'class': 'stk-when' }, ['Медиана ' + number(summary.median) + ' ' + units +
+                        ' · ' + number(summary.min) + '–' + number(summary.max) + ' · замеров ' + summary.count]));
+                if (when) parts.push(E('small', { 'class': 'stk-when' }, ['Успех · ' + when]));
+                return parts;
+            };
             // Time expiry does not change the profile. A context mismatch does.
             const latency = (!t.latency_stale || t.latency_expired) && !t.latency_error && t.latency != null;
             const available = service?.ok && (!service.stale || service.expired);
             const downloaded = (!t.speed_stale || t.speed_expired) && !t.error && t.mbps != null;
             return [
-                age(this.latencyCell(n.id, t), t.latency_ok_at ?? (latency ? t.latency_at : null)),
+                age(this.latencyCell(n.id, t), t.latency_ok_at ?? (latency ? t.latency_at : null), !t.latency_stale && t.latency_summary, 'мс'),
                 age(check, t.service_ok_at ?? (available ? service.at : null)),
-                age(speed, t.speed_ok_at ?? (downloaded ? t.at : null))
+                age(speed, t.speed_ok_at ?? (downloaded ? t.at : null), !t.speed_stale && t.speed_summary, 'Мбит/с')
             ];
         };
         const titles = ['Задержка', serviceName, 'Скорость'];
@@ -1313,7 +1477,8 @@ return view.extend({
                     click: () => this.setMark(n, 'favorite', !mark?.favorite) }, mark?.favorite ? '★' : '☆')
             ]);
             const actions = E('div', { 'class': 'stk-buttons stk-server-actions' }, [
-                button('Выбрать', () => this.operation('select', n.id), unavailable('switch') || n.selected && n.id === s.preferred_id),
+                button(n.selected && n.id !== s.preferred_id ? 'Сделать предпочтительным' : 'Переключиться',
+                    () => this.operation('select', n.id), unavailable('switch') || n.selected && n.id === s.preferred_id),
                 button('Проверить', () => this.startTests([n.id], this.selectedTests()), unavailable('measurement') || !this.selectedTests().length)
             ]);
             const details = this.serverDetails(n, serviceName, disabled, unavailable('measurement'));
@@ -1398,9 +1563,10 @@ return view.extend({
             E('label', {}, [E('input', { id: 'stk-favorites', type: 'checkbox', checked: f.favorite ? true : null,
                 change: event => setFilter('favorite', event.target.checked) }), 'Избранное']),
             E('label', {}, [E('input', { id: 'stk-pin', type: 'checkbox', checked: this.pin ? true : null,
-                change: event => { this.pin = event.target.checked; this.redraw(); } }), 'Активный сверху']),
+                change: event => { this.pin = event.target.checked; this.redraw(); } }), 'Показывать активный сервер первым']),
             resetFilters
         ]);
+        this.summaryPanel = E('section', { 'class': 'stk-section' }, this.summaryContent(s));
         this.progressPanel = this.progress ? E('div', { 'class': 'stk-progress' }, this.progressContent()) : null;
         return E('div', { 'class': 'stk-dashboard' }, [
             E('style', {}, `
@@ -1525,55 +1691,20 @@ return view.extend({
                 .stk-dashboard .stk-latency-medium { --stk-latency-color: #c48120; }
                 .stk-dashboard .stk-latency-high { --stk-latency-color: #da5555; }
                 .stk-dashboard .stk-progress { margin-top: 12px; }
-                .stk-dashboard .stk-progress progress { display: block; width: min(100%, 24rem); height: .5rem; margin: .4em 0 0; }
+                .stk-dashboard .stk-card progress, .stk-dashboard .stk-progress progress { display: block; width: min(100%, 24rem); height: .5rem; margin: .4em 0 0; }
+                .stk-dashboard .stk-card progress:indeterminate {
+                    appearance: none; border: 0; border-radius: .25rem;
+                    background: linear-gradient(#22866e, #22866e) center / 32% 100% no-repeat rgba(34, 134, 110, .18);
+                }
+                .stk-dashboard .stk-card progress::-webkit-progress-bar { background: transparent; }
+                .stk-dashboard .stk-card progress:indeterminate::-moz-progress-bar { background: transparent; }
+                @media (prefers-reduced-motion: no-preference) {
+                    .stk-dashboard .stk-card progress:indeterminate { animation: stk-subscription 1.3s ease-in-out infinite alternate; }
+                }
+                @keyframes stk-subscription { from { background-position: left; } to { background-position: right; } }
             `),
             E('h2', {}, 'Серверы и подписка'),
-            E('section', { 'class': 'stk-section' }, [
-                E('dl', { 'class': 'stk-summary stk-grid', 'aria-label': 'Сводка' }, [
-                    ...(active && active.id === s.preferred_id
-                        ? [['Активный и предпочтительный сервер', this.serverName(active),
-                            s.last_switch_reason === 'restored_manual' ? policyLabel(s.last_switch_reason) : preferredNote]]
-                        : [['Активный сервер', active ? this.serverName(active) : '—', activeNote],
-                            ['Предпочтительный сервер', preferred ? this.serverName(preferred) : '—', preferredNote]]),
-                    ...(active && s.control?.at && s.control.ok === true && metric(s.control.delay) !== null
-                        ? [['Контроль HTTPS · активный', number(s.control.delay) + ' мс', timestamp(s.control.at, true)]] : []),
-                    ...(s.pending || !s.fetch_stage_error
-                        ? [['Подписка', s.pending_stale ? 'Кандидат устарел' : s.pending ? 'Ожидает применения'
-                            : s.fetch_error ? 'Ошибка загрузки' : 'Нет изменений',
-                            s.fetch_error ? diagnosticError(s.fetch_error) : timestamp(s.last_success)]]
-                        : []),
-                    ...(s.enabled === false ? [['Автоматизация', 'Выключена']] : [])
-                ].map(([label, value, note]) => E('div', { 'class': 'stk-card' }, [
-                    E('dt', {}, label),
-                    E('dd', {}, [
-                        E('strong', {}, [value]),
-                        ...(note && note !== '—' ? [E('div', {}, [note])] : [])
-                    ])
-                ]))),
-                ...(s.hold ? [E('p', { role: 'status' }, ['Плановые переключения приостановлены до ' + timestamp(s.hold.until)])] : []),
-                E('div', { 'class': 'stk-buttons' }, [
-                    ...(s.hold ? [button('Снять паузу', () => this.changeDiagnostics(s.hold.id, 0), disabled)] :
-                        active ? [button('Закрепить сервер', () => this.chooseHold(active), unavailable('switch'))] : []),
-                    button('История изменений', () => this.inspect(true)),
-                    button('Проверить подписку', () => this.operation('fetch'), unavailable('fetch'))
-                ].concat(s.pending ? [button('Применить изменения', () => this.confirmApply(), unavailable('apply') || (!s.pending_confirmable && unavailable('fetch')))] : [])),
-                ...(s.last_apply_error === 'pending_expired' && !s.pending_confirmable
-                    ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
-                        E('strong', {}, 'Срок подтверждения истёк'),
-                        E('p', {}, s.pending ? 'Нажмите «Применить изменения», чтобы скачать подписку заново и проверить версию.' : 'Нажмите «Проверить подписку», чтобы скачать её заново.')
-                    ])] : []),
-                ...(s.pending && !s.pending_stale && s.pending_version && s.last_apply_error === 'pending_changed'
-                    ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
-                        E('strong', {}, 'Подписка изменилась во время проверки'),
-                        E('p', {}, 'Для применения новой версии требуется подтверждение.')
-                    ])] : []),
-                ...(s.fetch_stage_error ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
-                    E('strong', {}, 'Подписка скачана, подготовка не удалась'),
-                    E('p', {}, [compatibilityReason(s.fetch_stage_error)]),
-                    ...(count(s.downloaded_count) !== null ? [E('p', {}, 'Скачано серверов: ' + s.downloaded_count +
-                        (nodes.length ? '. В списке серверов: ' + nodes.length : '') + '.')] : [])
-                ])] : [])
-            ]),
+            this.summaryPanel,
             E('section', { 'class': 'stk-section', 'aria-labelledby': 'stk-servers-title' }, [
                 E('div', { 'class': 'stk-server-header' }, [
                     E('div', { 'class': 'stk-server-heading' }, [
@@ -1617,7 +1748,7 @@ return view.extend({
                                 if (traffic) dom.content(traffic, [cost()]);
                             }
                         }, [
-                            ...(!scopes.has(this.scope) ? [E('option', { value: this.scope, selected: true, disabled: true }, 'Проверьте выбор заново')] : []),
+                            ...(!scopes.has(this.scope) ? [E('option', { value: this.scope, selected: true, disabled: true }, 'Выберите серверы заново')] : []),
                             ...[...scopes].map(([value, label]) => value === 'all' ? allOption :
                                 E('option', { value, selected: this.scope === value ? true : null }, [label]))
                         ])]),
@@ -1631,9 +1762,9 @@ return view.extend({
                     traffic,
                     E('div', { 'class': 'stk-buttons' }, [
                         shortlist,
-                        E('small', {}, 'Для замера скорости по задержке HTTPS GET'),
-                        ...(retry.length ? [button('Повторить ошибки', () => this.retryFailed(retry), unavailable('measurement'))] : []),
-                        ...(picked.length ? [button('Снять выбор', () => {
+                        E('small', {}, 'По наименьшей задержке HTTPS GET'),
+                        ...(retry.length ? [button('Повторить неудачные замеры', () => this.retryFailed(retry), unavailable('measurement'))] : []),
+                        ...(picked.length ? [button('Снять отметки', () => {
                             this.picks.clear(); this.scope = 'all'; this.scopeMembers = null; this.redraw();
                         }, disabled)] : [])
                     ]),
@@ -1649,13 +1780,13 @@ return view.extend({
                 nodes.length ? serverSections() :
                     E('div', {}, [
                         E('p', {}, 'Серверов пока нет.'),
-                        button('Прочитать текущий MAIN', () => this.operation('seed'), unavailable('selector'))
+                        button('Загрузить серверы из MAIN', () => this.operation('seed'), unavailable('selector'))
                     ]),
                 E('div', { 'class': 'stk-history' }, [
                     (this.uptimeReportPanel ??= uptimePanel()), this.statisticsPanel(nodes), this.diagnosticsPanel(s),
                     this.details('maintenance', 'Обслуживание роутера', [
                         E('div', { 'class': 'stk-buttons' }, [button('Ресурсы и отчёт', () => this.inspect(false)),
-                            button('Сбросить замеры', () => this.confirmReset(), disabled)])
+                            button('Очистить результаты замеров', () => this.confirmReset(), disabled)])
                     ])
                 ])
             ])
@@ -1684,10 +1815,10 @@ return view.extend({
             window.addEventListener('storage', changed);
         }
         poll.add(async () => {
-            if (this.running || this.localBusy) return;
+            if (this.container.isConnected === false || this.running || this.localBusy) return;
             const token = this.batchToken, statusRevision = this.statusRevision;
             try {
-                const state = await status(token || '');
+                const state = await status('');
                 if (!this.running && !this.localBusy && this.batchToken === token && this.statusRevision === statusRevision) this.redraw(state, true);
             } catch (_) { /* Keep the last successful state during a transient RPC failure. */ }
         }, 3);

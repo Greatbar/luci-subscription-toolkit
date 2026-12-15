@@ -3,7 +3,7 @@
 set -eu
 umask 077
 base=/tmp/podkop-tools
-prepared_token=
+subscription_token=
 for private_dir in "$base" /etc/podkop-tools; do
     if [ -L "$private_dir" ] || { [ -e "$private_dir" ] && { [ ! -d "$private_dir" ] || [ "$(ls -nd "$private_dir" | awk '{print $3}')" != 0 ]; }; }; then
         printf '{"ok":false,"error":"unsafe_state_directory"}\n'; exit 1
@@ -50,7 +50,15 @@ case "${1:-}" in
         token=$(printf '%s' "$2" | jq -er '.token | select(type == "string" and length == 64)')
         case "$token" in *[!a-f0-9]*) exit 2;; esac
         ;;
-    source|seed|migrate|fetch|check|health|due|restore|rollback) [ "$#" -eq 1 ] ;;
+    source|seed|migrate|check|health|due|restore|rollback) [ "$#" -eq 1 ] ;;
+    fetch)
+        if [ "$#" -ne 1 ]; then
+            [ "$#" -eq 2 ] && [ "${#2}" -eq 64 ] || exit 2
+            case "$2" in *[!a-f0-9]*) exit 2;; esac
+            subscription_token=$2
+            set -- fetch
+        fi
+        ;;
     apply-prepared)
         [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || exit 1
         [ "${#2}" -eq 64 ]
@@ -58,7 +66,7 @@ case "${1:-}" in
         if [ "$#" -eq 3 ]; then
             [ "${#3}" -eq 64 ]
             case "$3" in *[!a-f0-9]*) exit 2;; esac
-            prepared_token=$3
+            subscription_token=$3
         fi
         ;;
     apply|apply-verified|select|speed|latency|service)
@@ -72,7 +80,7 @@ reject() {
     if [ "$1" = batch ] || [ "$1" = quality ]; then
         printf '{"token":"%s","state":"failed","done":0,"error":"%s"}\n' "$token" "$2" > "$base/batch-$token.json"
     fi
-    if [ -n "$prepared_token" ]; then prepared_error=$2; fi
+    if [ -n "$subscription_token" ]; then subscription_error=$2; fi
     printf '{"ok":false,"error":"%s"}\n' "$2"
     exit 1
 }
@@ -83,7 +91,7 @@ priority_family=
 priority_owner=0
 job_acquired=0
 scheduler_reason=
-prepared_error=
+subscription_error=
 prepared_output="$base/.apply-response-$$"
 queued_at=$(date +%s)
 monotime() { read task_uptime task_idle < /proc/uptime; printf '%s\n' "${task_uptime%%.*}"; }
@@ -125,27 +133,29 @@ scheduler_receipt() {
         logger -t podkop-tools "task=$task_kind result=receipt_failed"
     fi
 }
-prepared_receipt() {
-    local error ok receipt temporary
-    error=$prepared_error
-    if [ "$task_exit" -eq 124 ]; then error=apply_timeout; fi
+subscription_receipt() {
+    local error ok receipt temporary kind output
+    kind=$1
+    output=$2
+    error=${subscription_error:-$scheduler_reason}
+    if [ "$task_exit" -eq 124 ]; then error=${kind}_timeout; fi
     if [ -n "$error" ]; then
         ok=false
-    elif [ "$task_exit" -eq 0 ] && jq -se 'length == 1 and .[0].ok == true' "$prepared_output" >/dev/null 2>&1; then
+    elif [ "$task_exit" -eq 0 ] && jq -se 'length == 1 and .[0].ok == true' "$output" >/dev/null 2>&1; then
         ok=true
     else
         ok=false
-        error=$(jq -ser 'select(length == 1) | .[0] | select(.ok == false) | .error | strings | select(length > 0 and length <= 64)' "$prepared_output" 2>/dev/null) || error=operation_failed
+        error=$(jq -ser 'select(length == 1) | .[0] | select(.ok == false) | .error | strings | select(length > 0 and length <= 64)' "$output" 2>/dev/null) || error=operation_failed
         case "$error" in ''|*[!a-z0-9_]*) error=operation_failed ;; esac
     fi
-    receipt="$base/apply-result-$prepared_token.json"
-    temporary="$base/.apply-result-$prepared_token-$$"
-    if jq -n --arg token "$prepared_token" --argjson ok "$ok" --arg error "$error" \
+    receipt="$base/$kind-result-$subscription_token.json"
+    temporary="$base/.$kind-result-$subscription_token-$$"
+    if jq -n --arg token "$subscription_token" --argjson ok "$ok" --arg error "$error" \
         '{token:$token,ok:$ok,error:(if $ok then null else $error end)}' > "$temporary" && mv -f "$temporary" "$receipt"; then
-        ls -1t "$base"/apply-result-*.json 2>/dev/null | sed -n '49,$p' | while IFS= read -r old_receipt; do rm -f "$old_receipt"; done
+        ls -1t "$base"/$kind-result-*.json 2>/dev/null | sed -n '49,$p' | while IFS= read -r old_receipt; do rm -f "$old_receipt"; done
     else
         rm -f "$temporary"
-        logger -t podkop-tools 'task=apply-prepared result=receipt_failed'
+        logger -t podkop-tools "task=$task_kind result=receipt_failed"
     fi
 }
 finish_task() {
@@ -161,10 +171,13 @@ finish_task() {
     fi
     if [ -n "$priority_family" ]; then
         scheduler_receipt
+        if [ -n "$subscription_token" ]; then
+            subscription_receipt fetch "$base/scheduler/.response-$priority_family-$$"
+        fi
         rm -f "$base/scheduler/.response-$priority_family-$$"
         if [ "$priority_owner" = 1 ]; then rm -f "$base/waiting-$priority_family"; fi
-    elif [ -n "$prepared_token" ]; then
-        prepared_receipt
+    elif [ -n "$subscription_token" ]; then
+        subscription_receipt apply "$prepared_output"
         rm -f "$prepared_output"
     fi
     exit "$task_exit"
@@ -249,10 +262,13 @@ cleanup() {
     if [ "$task_kind" = batch ] || [ "$task_kind" = quality ]; then rm -f "$base/cancel-$token"; fi
 }
 job_acquired=1
+if [ -n "$subscription_token" ]; then
+    printf '%s\n' "$subscription_token" > "$base/job/subscription-token"
+fi
 result_file=
 if [ -n "$priority_family" ]; then
     result_file="$base/scheduler/.response-$priority_family-$$"
-elif [ -n "$prepared_token" ]; then
+elif [ -n "$subscription_token" ]; then
     result_file=$prepared_output
 fi
 if [ -n "$result_file" ]; then

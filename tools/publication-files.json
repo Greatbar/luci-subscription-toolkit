@@ -20,6 +20,8 @@
   "docs/superpowers/plans/2026-10-12-fast-server-checks.md",
   "docs/superpowers/plans/2026-12-12-diagnostics.md",
   "docs/superpowers/plans/2026-12-12-resilience.md",
+  "docs/superpowers/plans/2026-12-14-subscription-progress.md",
+  "docs/superpowers/plans/2026-12-14-subscription-reliability.md",
   "htdocs/luci-static/resources/view/podkop-tools/dashboard.js",
   "htdocs/luci-static/resources/view/podkop-tools/settings.js",
   "package-lock.json",
