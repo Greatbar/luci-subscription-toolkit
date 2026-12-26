@@ -108,6 +108,27 @@ function transfer_time(measurement) {
     let estimate = measurement.delay + 1024 * 1024 * 8 / (measurement.mbps * 1000);
     return nonnegative_measurement(estimate) ? estimate : null;
 }
+// Nearest-rank upper quartile of delays or lower quartile of throughput.
+// With just two readings the less optimistic one wins.
+export function conservative_sample(values, speed) {
+    if (!length(values)) return null;
+    sort(values, (a,b) => a < b ? -1 : a > b ? 1 : 0);
+    return values[int(((speed ? 1 : 3) * length(values) - 1) / 4)];
+};
+export function best_result(nodes, metrics, speed, active) {
+    let best = null, fastest = null;
+    for (let node in nodes) {
+        let sample = metrics[node.id];
+        if (!nonnegative_measurement(sample?.delay)) continue;
+        let estimate = speed ? transfer_time(sample) : sample.delay;
+        if (!nonnegative_measurement(estimate)) continue;
+        if (!best || estimate < fastest || (estimate == fastest && node.id == active)) {
+            best = node;
+            fastest = estimate;
+        }
+    }
+    return best;
+};
 export function performance_better(active, candidate, config) {
     let current = transfer_time(active), next = transfer_time(candidate);
     return current != null && next != null && next < current && latency_improves(current, next, config);
@@ -136,15 +157,16 @@ export function performance_target(nodes, active, cursor, metrics) {
 };
 export function latency_target(nodes, active, metrics, deferred, cursor, config) {
     let candidates = filter(nodes, n => n.id != active && !deferred[n.id]);
-    let best = rank_by_latency(candidates, metrics)[0], current = metrics[active]?.delay;
-    if (best && nonnegative_measurement(current) && metrics[best.id].delay < current &&
-        latency_improves(current, metrics[best.id].delay, config)) return { node: best, cursor };
-
     for (let offset = 0; offset < length(nodes); offset++) {
         let position = (cursor + offset) % length(nodes), node = nodes[position];
         if (node.id != active && !deferred[node.id] && !metrics[node.id])
             return { node, cursor: (position + 1) % length(nodes) };
     }
+
+    let best = rank_by_latency(candidates, metrics)[0], current = metrics[active]?.delay;
+    if (best && nonnegative_measurement(current) && metrics[best.id].delay < current &&
+        latency_improves(current, metrics[best.id].delay, config)) return { node: best, cursor };
+
     return null;
 };
 export function latency_better(active, candidate, config) {

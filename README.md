@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.6.2
+# LuCI Subscription Toolkit — v0.6.3
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -91,8 +91,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.6.2-r1.apk`,
-`luci-subscription-toolkit-0.6.2-r1-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.6.3-r1.apk`,
+`luci-subscription-toolkit-0.6.3-r1-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -109,7 +109,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.6.2-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.6.3-r1.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does
@@ -202,14 +202,33 @@ there is no automatic DIRECT fallback for PROXY. Recovery defaults to three
 consecutive failed HTTPS probes covering at least two minutes, followed by a
 confirmation probe.
 
+### Recommendations and scheduled selection
+
+Run a complete latency test on all servers to see a recommendation. When speed
+is selected, the ranking estimates the time to transfer 1 MiB including latency.
+A selected service check must pass. Excluded and incomplete results are skipped.
+The ranking uses the upper quartile of latency and lower quartile of throughput
+from up to five recent comparable readings. A single sample cannot show variation.
+Recommendations expire within 15 minutes. Only an explicit click on the switch
+button changes the active server from this result.
+
 The dashboard's automatic server selection is optional. It compares recent
 HTTPS latency on the same endpoint and can use a saved speed measurement as a
 tiebreaker. Enable **Учитывать скорость при автовыборе** in Settings to use
 fresh latency and throughput to estimate the transfer time for 1 MiB. The
-router checks the active server and one eligible candidate at a time. Every
+default mode checks the active server and one eligible candidate at a time. Every
 30 minutes at most, the pair of speed checks uses up to 4 MiB per server.
 If a candidate fails the HTTPS control check, the router checks another
 candidate on the next eligible tick while keeping the download allowance.
+For a daily survey, also enable **Проверять все разрешённые серверы**.
+The router checks all eligible profiles in small groups and retests the winner
+against the active server. Both comparisons must clear the improvement thresholds.
+An excluded active profile suspends the survey. Downloads are limited to 1, 2 or
+4 MiB each, subject to the lower common download cap. With 26 eligible servers
+at 4 MiB per download, the daily maximum is 112 MiB excluding protocol overhead.
+An interrupted survey cannot restart after a reboot on the same day. If the
+configured window closes before confirmation, the current server stays active.
+
 Automatic checks use applied settings. The dashboard shows why a speed
 comparison could not run. Both measurements must succeed and the candidate
 must meet the configured improvement thresholds. Switching can change the
@@ -279,12 +298,12 @@ shows the median and range beside the latest result. A failure ends that metric'
 A download defaults to 4 MiB and 6 seconds per server, capped at 16 MiB and 15 seconds.
 Rates exclude time to first byte. Samples require at least 256 KiB and 0.5 seconds,
 except that a complete download of the configured byte cap can finish earlier.
-Speed-aware selection uses recent manual measurements to prioritize promising
+The default paired mode uses recent manual measurements to prioritize promising
 candidates, alternating with the regular queue. A candidate must win again under
 the same conditions at the next eligible comparison within 48 hours. The 30-minute
 interval still permits at most two pairs during a one-hour daily window.
 
-Speed-aware selection also rechecks the estimated 1 MiB transfer time with up
+The paired mode also rechecks the estimated 1 MiB transfer time with up
 to three recent successful manual speeds for the candidate, using the current
 latency. If two samples from the last 30 minutes fail to clear the configured
 improvement threshold against the active server, the provisional win is

@@ -5,7 +5,7 @@ import * as maintenance from '/usr/libexec/podkop-tools/maintenance.uc';
 import * as sections from '/usr/libexec/podkop-tools/sections.uc';
 import * as journal from '/usr/libexec/podkop-tools/journal.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
-import { ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, auto_selection_window, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event, nonnegative_measurement } from '/usr/libexec/podkop-tools/policy.uc';
+import { best_result, conservative_sample, ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, auto_selection_window, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event, nonnegative_measurement } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore } from '/usr/libexec/podkop-tools/statistics.uc';
 import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
@@ -80,6 +80,9 @@ function best_latency_enabled(settings) {
 }
 function auto_speed_enabled(settings) {
     return settings?.get('podkop_tools', 'main', 'auto_speed_enabled') == '1';
+}
+function full_speed_enabled(settings) {
+    return auto_speed_enabled(settings) && cfg('auto_speed_full', '0', settings) == '1';
 }
 function priorities() { let p=ctx.get('podkop_tools','main','priority_ids') ?? []; return type(p)=='array'?p:[p]; }
 function automatic_exclusions(config, accepted, latest) {
@@ -539,9 +542,10 @@ function reset_tests() {
         delete progress.pending;
         save(auto_path, progress);
     }
-    if (index(['short_sample_pending', 'comparison_pending', 'candidate_unstable'], status.auto_speed?.reason) >= 0) delete status.auto_speed;
+    if (index(['survey_pending','survey_complete','survey_unavailable','short_sample_pending', 'comparison_pending', 'candidate_unstable'], status.auto_speed?.reason) >= 0) delete status.auto_speed;
     save(TMP + '/tests.json', retained);
     save(TMP + '/quality.json', recent_sample(report?.started_at, now, 59) ? { started_at: report.started_at } : {});
+    fs.unlink(TMP + '/survey.json');
     delete status.batch;
     delete status.measurement;
     save(TMP + '/status.json', status);
@@ -584,6 +588,12 @@ function measurement_window(item, kind, now) {
     push(rows,[at,value]);
     return rows;
 }
+function ranking_sample(item, now, speed) {
+    let delays = map(measurement_window(item, 'latency', now), row => row[1]);
+    let rates = speed ? map(measurement_window(item, 'speed', now), row => row[1]) : [];
+    return { delay: conservative_sample(delays, false), mbps: conservative_sample(rates, true),
+        short_sample: speed && !!item.short_sample, samples: length(delays) };
+}
 function remember_measurement(item, kind, at, comparable) {
     let rows = comparable ? measurement_window(item, kind, at) : [];
     if (length(rows)) item[kind + '_history'] = slice(rows, max(0, length(rows)-4));
@@ -598,6 +608,7 @@ function measurement_summary(item, kind, now) {
         median: (values[int((count-1)/2)] + values[int(count/2)]) * 0.5 };
 }
 function write_latency_test(item, node, result, basis, endpoint, at) {
+    delete item.batch_token;
     let profile = canonical(node.outbound);
     let comparable = same_latency_context(item, profile, endpoint) && item.latency_basis == basis;
     remember_measurement(item, 'latency', at, result.ok && comparable);
@@ -1540,6 +1551,117 @@ function repeated_slow_transfers(candidate, test, now, active, delay, config) {
     }
     return slow >= 2;
 }
+function priority_waiting() {
+    for (let family in ['fetch','due']) {
+        let marker = trim(fs.readfile(TMP + '/waiting-' + family) ?? '');
+        if (!match(marker,/^[0-9]+ [0-9]+$/)) continue;
+        let fields = split(marker,' ');
+        let proc = fs.readfile('/proc/' + fields[0] + '/stat');
+        if (proc && split(proc,' ')[21] == fields[1]) return true;
+    }
+    return false;
+}
+function write_speed_test(item, node, result, at) {
+    delete item.batch_token;
+    let profile = canonical(node.outbound), context = speed_context();
+    let comparable = item.profile_signature == profile && item.speed_context == context;
+    remember_measurement(item, 'speed', at, !result.error && comparable);
+    if (!result.error || !comparable) delete item.speed_ok_at;
+    else if (!item.error && item.mbps != null) item.speed_ok_at = item.at;
+    for (let field in ['mbps', 'bytes', 'seconds', 'limit', 'short_sample', 'error', 'curl_code', 'http_status']) delete item[field];
+    for (let field, value in result) item[field] = value;
+    item.at = at; item.profile_signature = profile; item.speed_context = context;
+}
+// One daily allowance survives reboot. The resumable survey itself stays in
+// RAM, and an interrupted slice cannot spend its allowance a second time.
+function daily_survey(state, active, eligible, config, contents) {
+    if (length(eligible) < 2 || !length(filter(eligible, n => n.id == active.id)))
+        return auto_speed_issue('no_candidate');
+    let calendar = localtime(time()), day = sprintf('%04d-%02d-%02d', calendar.year, calendar.mon, calendar.mday);
+    let marker = BASE + '/survey-day.json', path = TMP + '/survey.json';
+    let reserved = load(marker), survey = load(path);
+    if (reserved == day && survey?.day == day && survey.done) return;
+    if (reserved != null && (type(reserved) != 'string' || reserved > day ||
+        (reserved == day && (survey?.day != day || survey.running))))
+        return auto_speed_issue('survey_interrupted');
+    let started = monotime();
+    if (!speed_probe_ready() || priority_waiting()) return auto_speed_issue('router_busy');
+    let cap = min(number('speed_bytes',4194304,262144,16777216), number('auto_speed_mib',4,1,4) * 1048576);
+    let seconds = min(number('speed_seconds',6,2,15),6), timeout = number('probe_timeout_seconds',5,1,5);
+    let url = speed_endpoint(cap), endpoint = health_endpoint();
+    check_url(url); check_url(endpoint);
+    let same_config = () => fs.readfile(SETTINGS) == contents && best_latency_enabled(ctx);
+    if (!same_config()) return auto_speed_issue('settings_changed');
+    let key = hash(canonical([contents,active.id,map(eligible, n => [n.id,n.outbound])]));
+    if (reserved != day) {
+        survey = { day, key, cursor: 0, results: {}, start: time() };
+        save(marker, day);
+    }
+    if (survey.key != key || !recent_sample(survey.start,time(),3600))
+        return auto_speed_issue('survey_interrupted');
+    let tests = active_tests(state.nodes), paired = load(TMP + '/auto-speed.json');
+    let cooling = id => manual_cooldown(tests[id], time()) || auto_cooldown(id, paired);
+    let comparable = cap == number('speed_bytes',4194304,262144,16777216) && seconds == number('speed_seconds',6,2,15);
+    let open = () => {
+        let local = localtime(time());
+        return local.year == calendar.year && local.mon == calendar.mon && local.mday == calendar.mday &&
+            auto_selection_window(cfg('auto_select_hour','anytime'), local, null).allowed;
+    };
+    let measure = node => {
+        let probe = strict_measure(node, timeout, endpoint);
+        if (!probe.ok || !open() || !same_config()) return null;
+        let item = tests[node.id] ??= {};
+        write_latency_test(item, node, probe, 'isolated', endpoint, time());
+        item.speed_started_at = time();
+        let rate = measure_speed(node, url, seconds, cap), at = time();
+        if (comparable) write_speed_test(item, node, rate, at);
+        if (rate.error || !nonnegative_measurement(rate.mbps) || !rate.mbps) return null;
+        let sample = ranking_sample(item, at, comparable);
+        if (!comparable) sample.mbps = rate.mbps;
+        return { sample, delay: probe.delay, mbps: rate.mbps };
+    };
+    execution_deadline = started + 32;
+    let winner = survey.cursor == length(eligible) ? best_result(eligible, survey.results, true, active.id) : null;
+    if (winner && winner.id != active.id && (cooling(active.id) || cooling(winner.id))) return;
+    survey.running = true;
+    save(path, survey);
+    if (survey.cursor < length(eligible)) {
+        for (let i=0; i<8 && survey.cursor < length(eligible); i++) {
+            if (execution_deadline - monotime() < timeout + seconds + 2 || priority_waiting() || !open() || !same_config()) break;
+            let node = eligible[survey.cursor];
+            if (cooling(node.id)) break;
+            let result = measure(node);
+            if (result) survey.results[node.id] = { ...result.sample, raw: { delay: result.delay, mbps: result.mbps } };
+            survey.cursor++;
+        }
+        save(TMP + '/tests.json', tests);
+        survey.running = false;
+        save(path, survey);
+        status_update({ auto_speed:{reason:'survey_pending',done:survey.cursor,total:length(eligible),at:time()} });
+        return;
+    }
+    let reference = survey.results[active.id];
+    survey.done = true;
+    survey.running = false;
+    save(path, survey);
+    if (!reference || length(keys(survey.results)) < 2) return auto_speed_issue('survey_unavailable');
+    if (!winner || winner.id == active.id || !performance_better(reference, survey.results[winner.id], config))
+        return auto_speed_issue('survey_complete');
+    if (!performance_better(reference.raw, survey.results[winner.id].raw, config))
+        return auto_speed_issue('candidate_unstable');
+    // Only the two finalists get another transfer. A short sample can
+    // nominate the winner, but cannot by itself authorize a switch.
+    if (!open() || !same_config()) return auto_speed_issue('survey_interrupted');
+    let current = measure(active);
+    let next = current && open() && same_config() ? measure(winner) : null;
+    save(TMP + '/tests.json', tests);
+    if (!current || !next) return auto_speed_issue('survey_unavailable');
+    if (!performance_better(current, next, config)) return auto_speed_issue('candidate_unstable');
+    if (!same_config() || !open() || active_hold(active.id) || priority_waiting())
+        return auto_speed_issue('survey_interrupted');
+    activate_verified(state, active.id, winner, 'best_latency', null, committed_settings());
+    auto_speed_issue(null);
+}
 function compare_auto_speed(state, active, eligible, config, settings_contents) {
     if (fs.readfile(SETTINGS) != settings_contents) return auto_speed_issue('settings_changed');
     let path = TMP + '/auto-speed.json', started = monotime(), progress;
@@ -1634,35 +1756,50 @@ function compare_best_latency(state, active, health_state, now, config, eligible
         }
         if (same_test && test.latency_error && recent_sample(test.latency_at, now, 120)) deferred[node.id] = true;
     }
-    // A missing active sample prevents ranking against it. Continue filling
-    // gaps in reserve observations while the active measurement is deferred.
-    if (deferred[active.id]) delete metrics[active.id];
-    let plan = latency_target(eligible, active.id, metrics, deferred, health_state.latency_cursor ?? 0, config);
-    let target = plan?.node;
-    if (!target && (metrics[active.id] || deferred[active.id])) return;
-
-    execution_deadline = monotime() + 30;
+    // Finish discovery before nominating a winner. Spend at most one bounded
+    // slice per health tick and keep a local probe failure separate from a failed HTTPS request.
+    if (deferred[active.id] || !speed_probe_ready()) return;
+    for (let id in deferred) delete metrics[id];
+    for (let id, metric in metrics) metric.delay = ranking_sample(tests[id], now, false).delay;
     let seconds = number('probe_timeout_seconds', 5, 1, 5);
-    let b = target ? strict_measure(target, seconds, endpoint) : null;
-    let a = !deferred[active.id] && (b?.ok || !metrics[active.id]) ? strict_measure(active, seconds, endpoint) : null;
-    let measured = false, at = time();
-    for (let pair in [[active, a], [target, b]]) {
-        let node = pair[0], result = pair[1];
-        if (!result) continue;
+    execution_deadline = monotime() + 30;
+    let dirty = false;
+    let measure = node => {
+        let result = strict_measure(node, seconds, endpoint), at = time();
         if (result.ok == null) {
             unavailable[node.id] = { latency_profile_signature: canonical(node.outbound), latency_endpoint: endpoint,
                 latency_dns: bootstrap_context(), latency_timeout: seconds, latency_at: at };
         } else {
             write_latency_test(tests[node.id] ??= {}, node, result, 'isolated', endpoint, at);
             delete unavailable[node.id];
-            measured = true;
+            dirty = true;
         }
+        if (!result.ok) deferred[node.id] = true;
+        else metrics[node.id] = { delay: ranking_sample(tests[node.id], at, false).delay, speed: metrics[node.id]?.speed };
+        return result;
+    };
+    if (!metrics[active.id]) measure(active);
+    let target, a, b;
+    for (let count = 0; count <= 12 && !deferred[active.id]; count++) {
+        let plan = latency_target(eligible, active.id, metrics, deferred, health_state.latency_cursor ?? 0, config);
+        if (!plan || priority_waiting()) break;
+        target = plan.node;
+        if (metrics[target.id]) {
+            if (execution_deadline - monotime() < 2 * seconds + 1) break;
+            b = measure(target);
+            if (b.ok) a = measure(active);
+            break;
+        }
+        if (count == 12 || execution_deadline - monotime() < seconds + 1) break;
+        health_state.latency_cursor = plan.cursor;
+        measure(target);
     }
-    if (measured) save(TMP + '/tests.json', tests);
+    if (dirty) save(TMP + '/tests.json', tests);
     health_state.latency_unavailable = unavailable;
-    if (plan) health_state.latency_cursor = plan.cursor;
     save(TMP + '/health-v2.json', health_state);
-    if (a?.ok && b?.ok && b.delay < a.delay && latency_improves(a.delay, b.delay, config))
+    if (a?.ok && b?.ok && latency_improves(a.delay, b.delay, config) &&
+        rank_by_latency(eligible, metrics)[0]?.id == target.id &&
+        best_latency_enabled() && !auto_speed_enabled(committed_settings()))
         activate_verified(state, active.id, target, 'best_latency');
 }
 function recovery_fetch(progress, now, reserve_seconds) {
@@ -1868,7 +2005,14 @@ function check_active(speed_settings_contents) {
     }
     if (!target && config.best_latency) {
         if (!timed_selection(meta, committed_settings(), time()).allowed) return;
-        if (settings != null) compare_auto_speed(state, active, eligible, config, speed_settings_contents);
+        if (settings != null && full_speed_enabled(settings)) {
+            try { daily_survey(state, active, eligible, config, speed_settings_contents); }
+            catch (e) {
+                stop_probe();
+                auto_speed_issue(e.message == 'invalid_settings' ? 'invalid_settings' : 'survey_interrupted');
+            }
+        }
+        else if (settings != null) compare_auto_speed(state, active, eligible, config, speed_settings_contents);
         else compare_best_latency(state, active, health_state, now, config, eligible);
         return;
     }
@@ -1903,17 +2047,8 @@ function check_active(speed_settings_contents) {
     }
 }
 
-function write_speed_test(item, node, result, at) {
-    let profile = canonical(node.outbound), context = speed_context();
-    let comparable = item.profile_signature == profile && item.speed_context == context;
-    remember_measurement(item, 'speed', at, !result.error && comparable);
-    if (!result.error || !comparable) delete item.speed_ok_at;
-    else if (!item.error && item.mbps != null) item.speed_ok_at = item.at;
-    for (let field in ['mbps', 'bytes', 'seconds', 'limit', 'short_sample', 'error', 'curl_code', 'http_status']) delete item[field];
-    for (let field, value in result) item[field] = value;
-    item.at = at; item.profile_signature = profile; item.speed_context = context;
-}
 function write_service_test(item, result) {
+    delete item.batch_token;
     if (result.ok || item.service?.profile_signature != result.profile_signature || item.service?.context != result.context)
         delete item.service_ok_at;
     else if (item.service?.ok) item.service_ok_at = item.service.at;
@@ -2000,16 +2135,6 @@ function batch_curl(key, proxy, url, seconds, cap, body) {
         'max-time = ' + seconds + '\nmax-filesize = ' + cap + '\nheader = "Accept-Encoding: identity"\n' +
         'output = ' + curl_escape(body) + '\nwrite-out = "%{json}"\n';
     if (fs.writefile(JOB + '/' + key + '.cfg', content) == null || !fs.chmod(JOB + '/' + key + '.cfg', 0600)) die('state_write_failed');
-}
-function priority_waiting() {
-    for (let family in ['fetch','due']) {
-        let marker = trim(fs.readfile(TMP + '/waiting-' + family) ?? '');
-        if (!match(marker,/^[0-9]+ [0-9]+$/)) continue;
-        let fields = split(marker,' ');
-        let proc = fs.readfile('/proc/' + fields[0] + '/stat');
-        if (proc && split(proc,' ')[21] == fields[1]) return true;
-    }
-    return false;
 }
 // Publish only fully written queue entries. Workers read the limit under
 // their claim lock, so the parent replaces the file instead of truncating it.
@@ -2196,6 +2321,8 @@ function batch(request) {
     let tests = active_tests(state.nodes), jobs = [], speed_jobs = [], completed = {}, errors = {};
     let receipt = { token: request.token, state: 'running', done: 0, total: length(nodes), started_at: time(), errors,
         successful:0, failed:0, skipped:0, remaining:length(nodes)*length(request.kinds) };
+    if (seen.latency && length(nodes) > 1 && length(nodes) == length(state.nodes))
+        receipt.ranking = { speed: !!seen.speed, service: !!seen.service };
     let auto_progress = seen.speed ? load(TMP + '/auto-speed.json') : null;
     if (seen.latency) receipt.latency = {};
     fs.writefile(JOB + '/batch-token', request.token + '\n');
@@ -2244,6 +2371,7 @@ function batch(request) {
             result = sample(metrics, code, cap, 262144, 0.5);
             write_speed_test(item, node, result, time());
         }
+        if (receipt.ranking) item.batch_token = receipt.token;
         tests[node.id] = item; dirty++;
         let failure = job.kind == 'latency' ? item.latency_error : result.error;
         if (failure) {
@@ -2329,9 +2457,29 @@ function visible_test(node, value, endpoint, speed_key, service_key, now) {
         test.service.stale = !current || test.service.expired;
         delete test.service.profile_signature; delete test.service.context; delete test.service.configuration_hash;
     }
+    delete test.batch_token;
     delete test.latency_profile_signature; delete test.profile_signature; delete test.latency_basis;
     delete test.latency_endpoint; delete test.latency_dns; delete test.latency_timeout; delete test.speed_context;
     return test;
+}
+// A finished measurement is advice only. Never invoke the selector from a batch or a status poll.
+function batch_recommendation(batch, nodes, tests, active, applied, pending, settings, now) {
+    let kinds = batch?.ranking;
+    if (!kinds || !settings || batch.state != 'finished' || batch.remaining || batch.total != length(nodes) ||
+        !recent_sample(batch.finished_at, now, 900)) return null;
+    let excluded = automatic_exclusions(settings, applied, pending), metrics = {};
+    for (let node in nodes) {
+        let id = node.id, test = node.test, raw = tests[id];
+        // Do not mix a completed comparison with a different roster, probe context or a later test.
+        if (raw?.batch_token != batch.token || test.latency_stale || test.latency_method != 'isolated') return null;
+        if (!automatic_allowed(node, excluded) || test.latency_error || batch.errors?.[id]) continue;
+        if (kinds.service && (!test.service?.ok || test.service.stale)) continue;
+        if (kinds.speed && (test.speed_stale || test.error || !(test.mbps > 0))) continue;
+        metrics[id] = ranking_sample(raw, now, kinds.speed);
+    }
+    let winner = best_result(nodes, metrics, kinds.speed, active);
+    if (!winner) return null;
+    return { id: winner.id, ...metrics[winner.id], compared: length(keys(metrics)), total: length(nodes) };
 }
 function public_status() {
     // The worker writes its receipt after publishing the subscription state.
@@ -2351,6 +2499,7 @@ function public_status() {
     status.service_name = match(service_url, /^https:\/\/web\.telegram\.org\//) ? 'Telegram Web' : match(service_url, /^https:\/\/([^\/]+)/)?.[1] ?? 'Проверка HTTPS';
     status.fetch_result = fetch_result;
     status.apply_result = apply_result;
+    let latest_batch = status.batch;
     if (valid_token) status.batch = load(TMP + '/batch-' + token + '.json');
     let tests = latency_tests();
     status.speed_next_at = 0; // Retained RPC field: there is no global speed cooldown.
@@ -2366,7 +2515,7 @@ function public_status() {
     let high_latency = status.enabled && !best_latency && cfg('priority_recovery', '1', policy_settings) == '1' &&
         cfg('latency_enabled', '0', policy_settings) == '1';
     status.policy = { latency_enabled: high_latency, best_latency_enabled: best_latency,
-        auto_speed_enabled: auto_speed,
+        auto_speed_enabled: auto_speed, auto_speed_full: full_speed_enabled(settings),
         auto_select_hour: cfg('auto_select_hour', 'anytime', settings),
         auto_select_window_open: timed_selection(selection, settings, time()).allowed,
         cooldown_until: (selection.last_switch ?? 0) + number('cooldown_seconds', 600, 0, 86400, policy_settings) };
@@ -2378,6 +2527,10 @@ function public_status() {
     }
     status.selected_id = state.selected_id; status.last_apply = state.last_apply;
     if (!compare_speed || !status.enabled) status.auto_speed = null;
+    if (status.auto_speed?.reason == 'survey_pending' &&
+        (!status.policy.auto_speed_full || !status.policy.auto_select_window_open ||
+            !recent_sample(status.auto_speed.at, time(), 3600)))
+        status.auto_speed = status.policy.auto_speed_full ? { reason: 'survey_interrupted' } : null;
     status.pending = pending != null; status.count = length(state.nodes ?? []); status.pending_count = length(pending?.nodes ?? []);
     status.pending_version = pending?.source_hash;
     status.pending_stale = pending != null && !current_pending(pending);
@@ -2417,6 +2570,8 @@ function public_status() {
         }
         return { id: n.id, name: n.name, source_group, selected: n.id == status.selected_id, test };
     });
+    status.recommendation = batch_recommendation(latest_batch, status.nodes, tests, status.selected_id,
+        state.nodes ?? [], pending?.nodes, settings, now);
     status.quality_long_supported = supports_long_download();
     status.quality_direct_supported = status.quality_long_supported && status.speed_bytes >= 4194304;
     status.quality_upload_enabled = !!cfg('upload_url','');

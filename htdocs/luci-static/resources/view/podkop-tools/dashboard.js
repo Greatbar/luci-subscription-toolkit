@@ -396,6 +396,9 @@ function directResult(sample) {
 }
 
 const autoSpeedReasons = {
+    survey_complete: 'Проверка завершена. Активный сервер сохранён.',
+    survey_interrupted: 'Полный замер прерван. Следующая попытка завтра.',
+    survey_unavailable: 'Недостаточно данных для сравнения.',
     candidate_unstable: 'Кандидат дважды показал недостаточную скорость в недавних замерах. Переключение отложено.',
     comparison_pending: 'Кандидат быстрее. Для переключения нужно повторное сравнение.',
     short_sample_pending: "Короткая выборка. Для переключения нужно повторное подтверждение преимущества.",
@@ -413,7 +416,10 @@ const autoSpeedReasons = {
 };
 function autoSpeedStatus(s) {
     if (s.enabled !== true || s.policy?.best_latency_enabled !== true || s.policy?.auto_speed_enabled !== true) return null;
-    const { reason, detail } = s.auto_speed ?? {};
+    const { reason, detail, done, total } = s.auto_speed ?? {};
+    if (reason === 'survey_pending')
+        return count(done) !== null && count(total) > 0 && done <= total
+            ? 'Ночной замер · проверено ' + done + ' из ' + total : 'Идёт ночной замер…';
     if (typeof reason !== 'string' || !Object.hasOwn(autoSpeedReasons, reason)) return null;
     const message = autoSpeedReasons[reason];
     return typeof detail === 'string' && detail !== 'speed_failed' && Object.hasOwn(measurementErrors, detail)
@@ -498,7 +504,7 @@ function diagnosticReport(s, resources) {
         'validation_failed','generation_failed','generation_timeout','apply_rolled_back','rollback_failed','state_write_failed'];
     const code = value => !value ? null : errors.includes(value) ? value : 'other';
     return {
-        toolkit: '0.6.2-r1', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
+        toolkit: '0.6.3-r1', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
         enabled: flag(s.enabled), compatible: flag(s.compatible), servers: s.nodes?.length || 0,
         control_ok: flag(s.control?.ok), delay_ms: metric(s.control?.delay), failures: count(s.control?.failures),
         fetch_error: code(s.fetch_error), fetch_stage_error: code(s.fetch_stage_error), apply_error: code(s.last_apply_error),
@@ -641,8 +647,9 @@ return view.extend({
         const doc = this.container.ownerDocument, active = doc?.activeElement;
         // Replacing a focused select closes its native picker, including on mobile.
         if (background && active?.tagName === 'SELECT' && this.container.contains(active)) {
-            // Subscription progress and errors live outside the focused picker.
+            // Keep actions outside the focused picker in sync with the current status.
             dom.content(this.summaryPanel, this.summaryContent(this.state));
+            dom.content(this.recommendationPanel, this.recommendationContent(this.state));
             this.redrawPending = true;
             return;
         }
@@ -757,6 +764,19 @@ return view.extend({
         ])]);
     },
     serverName: function(node) { return this.marks?.get(node.id)?.alias || node.name; },
+    serverLabeler: function(nodes) {
+        // Keep duplicate labels tied to accepted MAIN positions even in filtered views.
+        const counts = new Map(), positions = new Map();
+        for (const [index, node] of nodes.entries()) {
+            positions.set(node.id, index + 1);
+            const name = this.serverName(node);
+            counts.set(name, (counts.get(name) ?? 0) + 1);
+        }
+        return node => {
+            const name = this.serverName(node);
+            return counts.get(name) > 1 ? '№' + positions.get(node.id) + ' ' + name : name;
+        };
+    },
     syncMarks: function() {
         if (!this.localMarksOnly) this.marks = loadMarks() ?? this.marks;
     },
@@ -885,16 +905,27 @@ return view.extend({
         }
     },
     showBestLatencyHelp: function() {
-        const criteria = this.state.policy?.auto_speed_enabled
-            ? 'Toolkit сравнивает серверы по расчётному времени загрузки 1 МиБ. В расчёт входят задержка и скорость. Перед переключением сервер должен дважды опередить активный. Замеры расходуют до 8 МиБ раз в 30 минут.'
-            : 'Toolkit может перейти на сервер с заметно меньшей задержкой после проверки доступности. Чтобы учитывать и скорость, включите эту опцию в настройках.';
-        const hour = this.state.policy?.auto_select_hour;
+        const { auto_speed_enabled: speed, auto_speed_full: full, auto_select_hour: hour } = this.state.policy || {};
         const window = /^(?:[0-9]|1[0-9]|2[0-3])$/.test(hour) ? String(hour).padStart(2, '0') : null;
+        let schedule = window ? 'По времени роутера ' + window + ':00–' + window + ':59.' : 'Плановый выбор разрешён в любое время.';
+        let criteria;
+        if (speed && full) {
+            if (window) schedule += ' Все замеры и переключение проходят в пределах этого часа.';
+            criteria = 'Раз в сутки роутер проверяет все разрешённые серверы по задержке и скорости. Затем повторяет замер для победителя и активного сервера. До 4 МиБ за одно скачивание.';
+        } else {
+            if (window) schedule += ' Одна попытка планового переключения за сутки.';
+            if (window && speed) schedule += ' За час можно запустить до двух пар замеров скорости.';
+            criteria = 'Роутер проверяет разрешённые серверы небольшими группами. ' + (speed
+                ? 'Кандидат должен дважды обойти активный сервер по расчётному времени загрузки 1 МиБ. Расход до 8 МиБ раз в 30 минут.'
+                : 'После проверки доступности можно перейти на сервер с заметно меньшей задержкой. Учёт скорости включается в настройках.');
+        }
         ui.showModal('Автоматический выбор сервера', [
-            E('p', {}, window ? 'Окно по времени роутера ' + window + ':00–' + window + ':59. Одна попытка планового переключения за сутки.' +
-                (this.state.policy.auto_speed_enabled ? ' За час можно запустить до двух пар замеров скорости.' : '') : 'Плановый выбор разрешён в любое время.'),
-            E('p', {}, criteria + ' При переключении могут измениться внешний IP и страна.'),
-            E('p', {}, 'Аварийное переключение, возврат на предпочтительный сервер, переключение при высокой задержке и обновление подписки регулируются отдельно.'),
+            E('p', {}, schedule),
+            E('p', {}, criteria),
+            E('p', {}, 'При переключении могут измениться внешний IP и страна. Восстановление связи, возврат, переключение при высокой задержке и обновление подписки настраиваются отдельно.'),
+            E('strong', {}, 'Рекомендация после полной проверки'),
+            E('p', {}, 'Выберите «Все серверы» и «Задержка». Если добавить скорость, сравним расчётное время загрузки 1 МиБ. При проверке сервиса учитываются только успешные ответы.'),
+            E('p', {}, 'Для оценки стабильности берём верхний квартиль задержки и нижний квартиль скорости по 1–5 свежим замерам. Кнопка «Переключиться» меняет сервер сразу. Расписание автовыбора сохраняется.'),
             E('div', { 'class': 'stk-buttons right' }, [button('Закрыть', ui.hideModal)])
         ]);
     },
@@ -1361,33 +1392,57 @@ return view.extend({
             ])] : [])
         ];
     },
+    recommendedServer: function(s) {
+        const result = s.recommendation;
+        if (this.running || s.batch?.state === 'running' || !result?.id || metric(result.delay) === null ||
+            !count(result.compared) || count(result.total) < result.compared || !count(result.samples)) return null;
+        return s.nodes?.find(n => n.id === result.id);
+    },
+    recommendationContent: function(s, labelFor) {
+        const node = this.recommendedServer(s);
+        if (!node) return [];
+        const result = s.recommendation;
+        const name = (labelFor || this.serverLabeler(s.nodes))(node);
+        const metrics = [number(result.delay) + ' мс'];
+        if (metric(result.mbps) !== null)
+            metrics.push(number(result.mbps) + ' Мбит/с' + (result.short_sample ? ' (короткая выборка)' : ''));
+        metrics.push('Сравнили ' + result.compared + ' из ' + result.total, 'Замеров задержки ' + result.samples);
+        const disabled = !this.canWrite || this.localBusy || s.busy || capabilityBlocked(s, 'switch');
+        const active = node.selected || s.selected_id === node.id;
+        const action = active ? E('strong', {}, 'Уже активен') : button('Переключиться', () => {
+            const current = this.recommendedServer(this.state);
+            if (current?.id !== node.id || current.selected || this.state.selected_id === node.id) return;
+            return this.operation('select', node.id);
+        }, disabled);
+        // A refresh must not redirect keyboard focus to a different server's switch button.
+        if (!active) action.id = 'stk-recommend-' + node.id;
+        return [E('div', { 'class': 'stk-recommendation' }, [
+            E('div', { role: 'status' }, [
+                'Рекомендуем ', E('strong', {}, [name]),
+                E('div', {}, [metrics.join(' · ')])
+            ]),
+            action
+        ])];
+    },
     content: function(s) {
         const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
         const unavailable = capability => disabled || capabilityBlocked(s, capability);
         const autoSpeedIssue = autoSpeedStatus(s);
         const nodes = s.nodes || [], active = nodes.find(n => n.selected), serviceName = s.service_name || 'Telegram Web';
-        const groups = new Map(), nameCounts = new Map(), serverNumbers = new Map();
+        const groups = new Map(), labelFor = this.serverLabeler(nodes);
         const countries = new Set(), byId = new Map(), visible = new Set();
         if (!sourceFilterValid(nodes, this.filters)) {
             this.filters.group = 'unavailable';
             this.filters.members = null;
         }
-        for (const [index, node] of nodes.entries()) {
-            // Keep duplicate labels tied to accepted MAIN positions even in filtered views.
+        for (const node of nodes) {
             byId.set(node.id, node);
-            serverNumbers.set(node.id, index + 1);
-            const name = this.serverName(node);
-            nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
             const group = sourceGroup(node);
             if (!groups.has(group)) groups.set(group, []);
             groups.get(group).push(node);
             countries.add(countryCode(node));
             if (this.matchesFilter(node)) visible.add(node.id);
         }
-        const labelFor = n => {
-            const name = this.serverName(n);
-            return nameCounts.get(name) > 1 ? '№' + serverNumbers.get(n.id) + ' ' + name : name;
-        };
         const grouped = groups.size > 1;
         const sections = [...groups].sort(([a], [b]) => (a ?? Infinity) - (b ?? Infinity));
         const sourceLabel = group => group ? 'Подписка ' + group : 'Без указания подписки';
@@ -1591,6 +1646,7 @@ return view.extend({
         ]);
         this.summaryPanel = E('section', { 'class': 'stk-section stk-summary-panel' }, this.summaryContent(s));
         this.progressPanel = this.progress ? E('div', { 'class': 'stk-progress' }, this.progressContent()) : null;
+        this.recommendationPanel = E('div', {}, this.recommendationContent(s, labelFor));
         return E('div', { 'class': 'stk-dashboard' }, [
             E('style', {}, `
                 .stk-dashboard { --stk-border: color-mix(in srgb, currentColor 23%, transparent); }
@@ -1734,6 +1790,12 @@ return view.extend({
                 .stk-dashboard .stk-latency-medium { --stk-latency-color: #c48120; }
                 .stk-dashboard .stk-latency-high { --stk-latency-color: #da5555; }
                 .stk-dashboard .stk-progress { margin-top: 12px; }
+                .stk-dashboard .stk-recommendation {
+                    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+                    margin-top: 10px; padding: 10px 12px; border-radius: 6px; background: rgba(34,134,110,.075);
+                }
+                .stk-dashboard .stk-recommendation > div { flex: 1 1 24rem; overflow-wrap: anywhere; }
+                .stk-dashboard .stk-recommendation > div > div { margin-top: 3px; font-size: .9em; }
                 .stk-dashboard .stk-card progress, .stk-dashboard .stk-progress progress { display: block; width: min(100%, 24rem); height: .5rem; margin: .4em 0 0; }
                 .stk-dashboard .stk-card progress:indeterminate {
                     appearance: none; border: 0; border-radius: .25rem;
@@ -1761,11 +1823,12 @@ return view.extend({
                     .stk-dashboard #stk-display, .stk-dashboard #stk-display label { width: 100%; justify-content: space-between; }
                     .stk-dashboard #stk-display select { width: 60%; }
                     .stk-dashboard .stk-test-panel { padding: 10px; margin-top: 8px; }
+                    .stk-dashboard .stk-test-panel .cbi-button { word-break: normal; text-wrap: balance; }
                     .stk-dashboard .stk-test-bar { gap: 6px; }
                     .stk-dashboard .stk-test-bar > :first-child { width: 100%; justify-content: space-between; }
                     .stk-dashboard #stk-test-scope { width: 58%; }
                     .stk-dashboard .stk-controls .stk-test-choice { padding: 4px 6px; flex: 1 1 auto; justify-content: center; }
-                    .stk-dashboard .stk-test-bar > button { width: 100%; }
+                    .stk-dashboard .stk-test-bar > button, .stk-dashboard .stk-recommendation > button { width: 100%; }
                     .stk-dashboard .cbi-button, .stk-dashboard .stk-controls .stk-test-choice, .stk-dashboard select { min-height: 40px; }
                     .stk-dashboard .stk-auto-help { min-width: 40px; }
                     .stk-dashboard .stk-auto-selection { flex-wrap: nowrap; }
@@ -1845,6 +1908,7 @@ return view.extend({
                     ])] : []),
                     ...(picked.length === 2 ? [comparison()] : []),
                     ...(this.progressPanel ? [this.progressPanel] : []),
+                    this.recommendationPanel,
                     this.qualityPanel(s, active, unavailable('measurement'))
                 ]),
                 ...(nodes.length && !visible.size ? [E('p', {}, 'По фильтру серверов нет.')] : []),

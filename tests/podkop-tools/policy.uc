@@ -53,9 +53,21 @@ let partial = { a: { delay: 300 }, b: { delay: 500 } };
 let discovery = latency_target(nodes, 'a', partial, {}, 0, {});
 check(discovery.node.id == 'c' && discovery.cursor == 3, 'partial_measurements_discover_unmeasured_reserve');
 check(latency_target(nodes, 'a', partial, { c: true }, 0, {}).node.id == 'd', 'deferred_reserve_does_not_block_discovery');
-check(latency_target(nodes, 'a', { a: { delay: 300 }, b: { delay: 50 }, c: { delay: 100 } }, { b: true }, 0, {}).node.id == 'c',
+check(latency_target(nodes, 'a', { a: { delay: 300 }, b: { delay: 50 }, c: { delay: 100 }, d: { delay: 200 } }, { b: true }, 0, {}).node.id == 'c',
     'deferred_cached_winner_does_not_block_next_winner');
 check(latency_target(nodes, 'a', partial, {}, discovery.cursor, {}).node.id == 'd', 'discovery_advances_round_robin');
+check(latency_target(nodes, 'a', {a:{delay:500},b:{delay:300},c:{delay:200}}, {}, 0, {}).node.id=='d',
+    'measure_last_unknown_before_committing_to_a_cached_winner');
+check(policy.conservative_sample([100,300,120,110,400],false)==300 &&
+    policy.conservative_sample([100,300,120,110,400],true)==110 &&
+    policy.conservative_sample([20,70],false)==70 && policy.conservative_sample([20,70],true)==20,
+    'conservative_quartiles_for_small_windows');
+let ratings = { a:{delay:377,mbps:73.3}, b:{delay:263,mbps:64.1}, c:{delay:277,mbps:105.9}, d:{delay:32} };
+check(policy.best_result(nodes, ratings, true, 'a').id=='c' &&
+    policy.best_result(nodes, ratings, false, 'a').id=='d', 'rank_all_comparable_profiles_by_one_mib_or_delay');
+check(policy.best_result(eligible, ratings, true, 'a').id=='b','ranking_respects_exclusions_and_missing_speed');
+check(policy.best_result(nodes, {a:{delay:30},b:{delay:30}}, false, 'b').id=='b','prefer_active_on_tie');
+check(!policy.best_result(nodes, {a:{delay:null},b:{delay:17,mbps:0}}, true, 'a'),'no_eligible_result');
 let o=null;
 for(let t in [0,60,120])o=observe(o,'signature',t,false,null,{});
 check(o.confirmed && o.failures==3,'three_failures_over120');

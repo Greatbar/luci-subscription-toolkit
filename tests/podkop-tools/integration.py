@@ -309,6 +309,9 @@ def fingerprint():return dex('sha256sum','/etc/config/podkop','/etc/sing-box/con
 def performance_scenarios(endpoint):
     backend = '/usr/libexec/podkop-tools/backend.uc'
     budget = '/tmp/podkop-tools/auto-speed.json'
+    survey_day = '/etc/podkop-tools/survey-day.json'
+    survey_cache = (budget, '/tmp/podkop-tools/survey.json', '/tmp/podkop-tools/tests.json',
+                    '/tmp/podkop-tools/health-v2.json')
     trace = '/tmp/fixture-performance-trace'
     fail = '/tmp/fixture-performance-failure'
     control_fail = '/tmp/fixture-performance-control-failure'
@@ -382,6 +385,14 @@ let command = ARGV[0]''', 1)
     def bandwidth_attempt_at():
         payload = dex('cat', budget, check=False)
         return json.loads(payload.stdout).get('at') if payload.returncode == 0 else None
+
+    def clear_survey_limits():
+        # Leave the persistent daily budget intact while removing all shorter guards.
+        dex('rm', '-f', *survey_cache)
+        meta = json.loads(dex('cat', journal).stdout)
+        meta.update(last_switch=int(time.time()) - 601, transitions=[])
+        meta.pop('auto_select_day', None)
+        write(journal, json.dumps(meta))
 
     try:
         write(backend, compared)
@@ -479,8 +490,48 @@ let command = ARGV[0]''', 1)
                status['selection_origin'] == 'best_latency' and status['last_switch_reason'] == 'best_latency' and
                fingerprint() == before and pid() == old_pid)
         uci('podkop_tools.main.bootstrap_port', original_port)
+
+        # Germany remains excluded. Only the two eligible profiles may spend the nightly budget.
+        task('select', active)
+        clear_survey_limits()
+        dex('rm', '-f', trace, survey_day)
+        uci('podkop_tools.main.speed_bytes', 4194304)
+        uci('podkop_tools.main.speed_seconds', 6)
+        hour = int(dex('date', '+%H').stdout)
+        uci('podkop_tools.main.auto_select_hour', (hour - 1) % 24)
+        uci('podkop_tools.main.auto_speed_full', 1)
+        task('health')
+        record('nightly_survey_waits_for_window', public()['selected_id'] == active and
+               dex('test', '!', '-e', trace, check=False).returncode == 0 and
+               dex('test', '!', '-e', survey_day, check=False).returncode == 0)
+        uci('podkop_tools.main.auto_select_hour', int(dex('date', '+%H').stdout))
+        next_health()
+        pair = ['14501 4194304', '14502 4194304']
+        record('nightly_survey_measures_every_eligible_server_before_switching',
+               sorted(dex('cat', trace).stdout.splitlines()) == pair and public()['selected_id'] == active)
+        next_health()
+        record('nightly_survey_obeys_per_server_download_cooldown', sorted(dex('cat', trace).stdout.splitlines()) == pair)
+        results = json.loads(dex('cat','/tmp/podkop-tools/tests.json').stdout)
+        for test in results.values():
+            if 'speed_started_at' in test:
+                test['speed_started_at'] -= 61
+        write('/tmp/podkop-tools/tests.json', json.dumps(results))
+        next_health()
+        downloads = dex('cat', trace).stdout.splitlines()
+        status = public()
+        record('nightly_survey_confirms_winner_against_active_within_budget',
+               sorted(downloads[2:]) == pair and status['selected_id'] == status['preferred_id'] == candidate and
+               status['selection_origin'] == 'best_latency' and fingerprint() == before and pid() == old_pid and
+               endpoint not in json.dumps(status) and UUID not in json.dumps(status))
+        clear_survey_limits()
+        assert dex('test', '-s', survey_day).returncode == 0
+        task('health')
+        record('nightly_survey_daily_budget_survives_cache_cleanup',
+               dex('cat', trace).stdout.splitlines() == downloads and public()['selected_id'] == candidate)
     finally:
         write(backend, original)
+        dex('rm', '-f', trace, fail, control_fail, draft_requested, close_result, settings_change,
+            survey_day, *survey_cache)
 
 def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
     before, initial_pid, status = fingerprint(), pid(), public()
@@ -663,7 +714,58 @@ def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
     ports = [p['outbounds'][0]['settings']['vnext'][0]['port']
              for p in state['profiles'] if p['remarks'] != down['name']]
     start_exit(ports)
-    receipt = batch([other['id'], down['id']], ['latency'])
+    ids = [other['id'], active, down['id']]
+    tests_path = '/tmp/podkop-tools/tests.json'
+    saved_tests = dex('cat', tests_path).stdout
+
+    def full_latency():
+        assert counts(batch(ids, ['latency'])) == (2, 1, 0, 0)
+        view = public()
+        pick = view['recommendation']
+        assert pick['id'] in (active, other['id']) and pick['compared'] == 2 and pick['total'] == len(ids)
+        assert view['selected_id'] == active and view['preferred_id'] == status['preferred_id']
+
+    task('best-latency-set', '1')
+    try:
+        # With one fresh measurement per live server the score is the estimated time for one MiB.
+        # Speed jobs are sequential. Make the first (non-active) server distinctly faster.
+        state['fast_first'] = True
+        uci('podkop_tools.main.speed_url', endpoint + '/ranking?bytes={bytes}')
+        assert counts(batch(ids, ['speed', 'service', 'latency'])) == (6, 2, 1, 0)
+        view = public()
+        live = {n['id']: n['test'] for n in view['nodes'] if n['id'] != down['id']}
+        winner = min(live, key=lambda i: live[i]['latency'] + 8 * 1048576 / (1000 * live[i]['mbps']))
+        pick = view['recommendation']
+        record('mixed_full_batch_recommends_without_selecting',
+               view['policy']['best_latency_enabled'] and view['selected_id'] == active and
+               view['preferred_id'] == status['preferred_id'] and pick['id'] == winner == other['id'] and
+               pick['delay'] == live[winner]['latency'] and pick['mbps'] == live[winner]['mbps'] and
+               pick['short_sample'] and live[winner]['short_sample'] and pick['samples'] == 1 and
+               pick['compared'] == 2 and pick['total'] == len(ids))
+        uci('podkop_tools.main.speed_url', endpoint + '/download?bytes={bytes}')
+        record('changed_speed_endpoint_invalidates_recommendation', public().get('recommendation') is None)
+        full_latency()
+        task('latency', active)
+        record('new_measurement_invalidates_recommendation', public().get('recommendation') is None)
+        full_latency()
+        # Keep the local HTTPS replies pending until the worker has received the cancellation.
+        token = os.urandom(32).hex()
+        state['health_gate'] = threading.Event()
+        try:
+            assert rpc('batch', dict(token=token, ids=ids, kinds=['latency'], speed_bytes=0))['ok']
+            wait_for(token, 'running')
+            assert rpc('cancel', {'token': token})['ok']
+        finally:
+            state.pop('health_gate').set()
+        wait_for(token, 'cancelled')
+        record('cancelled_batch_invalidates_recommendation', public().get('recommendation') is None)
+        full_latency()
+        receipt = batch([other['id'], down['id']], ['latency'])
+        record('partial_batch_invalidates_recommendation', public().get('recommendation') is None)
+    finally:
+        state.pop('fast_first', None)
+        write(tests_path, saved_tests)
+        task('best-latency-set', str(int(status['policy']['best_latency_enabled'])))
     waiting = '/tmp/podkop-tools/waiting-due'
     try:
         # Simulate the scheduler marker of a still-live process in the namespace.
@@ -864,16 +966,28 @@ let command = ARGV[0]""",1)
             dex('rm','-f','/tmp/podkop-tools/health-v2.json','/tmp/fixture-unknown-sweden','/tmp/fixture-latency-trace')
             task('health')
             trace=dex('cat','/tmp/fixture-latency-trace').stdout.splitlines()
-            stale=next(n['test'] for n in public()['nodes'] if n['id']==sweden)
+            fresh=next(n['test'] for n in public()['nodes'] if n['id']==sweden)
             record('auto_latency_ignores_measurements_from_previous_endpoint',
-                   auto_picked_germany() and trace==['Германия','Латвия'] and stale['latency_stale'] and
-                   'latency_endpoint' not in stale and 'latency_dns' not in stale)
+                   auto_picked_germany() and trace==['Швеция','Германия','Латвия'] and
+                   not fresh['latency_stale'] and fresh['latency']==450 and
+                   'latency_endpoint' not in fresh and 'latency_dns' not in fresh)
 
             task('select',selected);allow_auto_switch()
             dex('rm','-f','/tmp/podkop-tools/health-v2.json','/tmp/fixture-slow-sweden','/tmp/fixture-latency-trace')
             meta=read('/etc/podkop-tools/selection.json')
             meta['transitions']=[]
             write('/etc/podkop-tools/selection.json',json.dumps(meta))
+            # Germany already beats Latvia, but the unmeasured server is faster than both.
+            seed_latency(('Латвия','Германия'))
+            task('health')
+            trace=dex('cat','/tmp/fixture-latency-trace').stdout.splitlines()
+            status=public()
+            record('auto_latency_checks_unmeasured_server_before_selecting_cached_candidate',
+                   trace==['Швеция','Швеция','Латвия'] and status['selected_id']==sweden and
+                   status['preferred_id']==sweden and status['selection_origin']=='best_latency' and
+                   fingerprint()==before and pid()==old_pid)
+            task('select',selected);allow_auto_switch()
+            dex('rm','-f','/tmp/fixture-latency-trace')
             seed_latency(measured)
             dex('uci','add_list','podkop_tools.main.automatic_excluded_ids='+sweden)
             dex('uci','commit','podkop_tools')
@@ -1273,6 +1387,8 @@ def main():
                     return
                 self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
             if self.path.startswith('/health'):
+                gate=state.get('health_gate')
+                if gate is not None:gate.wait(5)
                 self.send_response(204);self.end_headers();return
             if self.path.startswith('/service'):
                 mode=state['service_mode'];body=b'<html><title>Telegram Web</title><meta content="https://web.telegram.org/k/"><script type="module"></script></html>'
@@ -1297,7 +1413,7 @@ def main():
                             time.sleep(.015625)
                         self.wfile.write(block)
                     return
-                if path == '/performance':
+                if path == '/performance' or (path == '/ranking' and state.pop('fast_first', False)):
                     self.wfile.write(os.urandom(size));return
                 # Deliberately slow enough to hit the TIME cap with a valid sample.
                 for _ in range(size//16384):
@@ -1419,7 +1535,8 @@ def main():
             start=time.monotonic()
             task('batch',json.dumps({'ids':[n['id'] for n in nodes],'kinds':['latency'],'speed_bytes':0,'token':token}))
             elapsed=time.monotonic()-start
-            receipt=task('status',token)['batch']
+            view=task('status',token)
+            receipt=view['batch']
             live_names={name for name,_ in pairs[:3]}
             record('latency_batch_keeps_successful_and_failed_measurements',
                    receipt['state']=='finished' and receipt['done']==len(nodes) and
@@ -1427,6 +1544,11 @@ def main():
                    set(receipt['latency'])=={n['id'] for n in nodes} and all(
                        type(receipt['latency'][n['id']]) is int if n['name'] in live_names else receipt['latency'][n['id']] is None
                        for n in nodes))
+            pick=view['recommendation']
+            fastest=min(value for value in receipt['latency'].values() if value is not None)
+            record('full_latency_recommends_fastest_live_server',
+                   pick['delay']==receipt['latency'][pick['id']]==fastest and pick['samples']==1 and
+                   pick['total']==len(nodes) and pick['compared']==len(live_names) and not pick.get('mbps'))
             print(f'PASS real latency batch: {len(nodes)} local profiles in {elapsed:.2f} seconds',flush=True)
             return
         if '--ownership' in sys.argv:
@@ -1443,7 +1565,14 @@ def main():
             recovery_scenarios(state,start_exit,endpoint)
             return
         if '--performance' in sys.argv:
-            performance_scenarios(endpoint)
+            path = '/etc/config/podkop_tools'
+            saved_config = dex('cat', path).stdout
+            try:
+                performance_scenarios(endpoint)
+            finally:
+                dex('uci', 'revert', 'podkop_tools', check=False)
+                write(path, saved_config)
+            record('performance_restores_test_configuration', dex('cat', path).stdout == saved_config)
             return
         def set_source(url):
             r=subprocess.run(['docker','exec','-i',MAIN,'/usr/libexec/rpcd/podkop-tools','call','source'],input=json.dumps({'url':url}),capture_output=True,text=True)

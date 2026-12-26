@@ -1,15 +1,15 @@
 [
   {
     "source": "htdocs/luci-static/resources/view/podkop-tools/dashboard.js",
-    "target": "www/luci-static/resources/view/podkop-tools/servers-v23.js",
+    "target": "www/luci-static/resources/view/podkop-tools/servers-v24.js",
     "mode": 420,
-    "sha256": "843501a559fe20892465bf65089037a66dd4d88d93b30943b8e568bc8b718027"
+    "sha256": "27e33b7ebf6402b7d3318861f85753c65303c87b21c870a821a9b73407cc5b0c"
   },
   {
     "source": "htdocs/luci-static/resources/view/podkop-tools/settings.js",
-    "target": "www/luci-static/resources/view/podkop-tools/settings-v8.js",
+    "target": "www/luci-static/resources/view/podkop-tools/settings-v9.js",
     "mode": 420,
-    "sha256": "128c1423ce0987585d20f70b75d4399fbabcddc7dc9b89ac8a79d5334a5d147e"
+    "sha256": "72e593e677938b62cd4086a25bc670d508143f84905830d6afd8f16b640e54a3"
   },
   {
     "source": "root/etc/config/podkop_tools",
@@ -39,7 +39,7 @@
     "source": "root/usr/libexec/podkop-tools/backend.uc",
     "target": "usr/libexec/podkop-tools/backend.uc",
     "mode": 420,
-    "sha256": "63deeb0738f4e273b87f3ae9853d285090eb4c119739baf26c7152854e9c7840"
+    "sha256": "02d20f7696dd8816306e799332435cf39b4dab8270cfd51d8edf1dc81e7d61db"
   },
   {
     "source": "root/usr/libexec/podkop-tools/boot",
@@ -75,7 +75,7 @@
     "source": "root/usr/share/luci/menu.d/luci-app-subscription-toolkit.json",
     "target": "usr/share/luci/menu.d/luci-app-subscription-toolkit.json",
     "mode": 420,
-    "sha256": "77dcbcd043e0af96769e6cc990e6670f3a0b7bb3c94af4c22913e6a183fafe7e"
+    "sha256": "d572050940c6f101d94dde59bc8ba03d4975ae197d50d425a6b6935b2bae735a"
   },
   {
     "source": "root/usr/share/podkop-tools/compat.sha256",
@@ -129,7 +129,7 @@
     "source": "root/usr/libexec/podkop-tools/policy.uc",
     "target": "usr/libexec/podkop-tools/policy.uc",
     "mode": 420,
-    "sha256": "2c51ffc855cc6f4ce9e2a5b1db078b6018a5f9f8487ce42a0885f9cbac28c921"
+    "sha256": "c00e31f5abb083be5011f813ce1872929a3ddf814888c13408be5f9aaf100ff3"
   },
   {
     "source": "root/usr/libexec/podkop-tools/statistics.uc",

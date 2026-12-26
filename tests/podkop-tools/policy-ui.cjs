@@ -164,6 +164,13 @@ function harness() {
   const automaticSpeed = h.options.find(o => o.name === 'auto_speed_enabled');
   assert.equal(automaticSpeed?.type, 1, 'settings expose speed-aware automatic selection');
   assert.equal(automaticSpeed?.default, '0', 'scheduled speed tests require opt-in');
+  const full = h.options.find(o => o.name === 'auto_speed_full');
+  assert.equal(full.default,'0','existing installations stay on the paired comparison');
+  assert.equal(full.retain,true);
+  const limit = h.options.find(o => o.name === 'auto_speed_mib');
+  assert.deepEqual(limit.values.map(([value]) => value),['1','2','4']);
+  assert.equal(limit.default,'4');
+  assert.equal(limit.retain,true);
   const applyHour = h.options.find(o => o.name === 'apply_hour');
   assert.deepEqual(applyHour.values.map(([value]) => value), Array.from({length:24}, (_, i) => String(i)));
   for (const value of ['0','00','08','23']) assert.equal(applyHour.validate('main',value),true);

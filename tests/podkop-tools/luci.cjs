@@ -94,6 +94,67 @@ function env(write=true,localStorage) {
     [['best_latency_set',true],['best_latency_set',false],['best_latency_set',false]]);
   button(autoTree,'?').attrs.click();
   assert.match(text(automatic.modal.tree),/внешний IP.*стран/);
+  {
+    const job=env(), view=job.load('dashboard'), s=job.state, [active,other]=s.nodes;
+    s.policy.auto_select_hour='4';
+    const page=view.render(await view.load());
+    const result=(tree=page)=>walk(tree).find(n=>n.attrs.class==='stk-recommendation');
+    const change=()=>button(result(),'Переключиться');
+    const selections=()=>job.requests.filter(r=>r.method==='select');
+    const winner={id:other.id,delay:36,mbps:21.5,short_sample:true,compared:2,total:2,samples:3};
+    assert.equal(result(),undefined);
+    job.hooks.request=method=>{if(method==='batch') s.recommendation=winner;};
+    await button(page,'Запустить проверку').attrs.click();
+    assert.ok(result(),'a full batch can recommend a server');
+    assert.ok(text(result()).includes(other.name),'the server name is rendered as text');
+    assert.match(text(result()),/36 мс.*21,5 Мбит\/с.*короткая выборка.*Сравнили 2 из 2.*Замеров задержки 3/);
+    assert.equal(selections().length,0,'a recommendation never switches servers automatically');
+    view.marks.set(other.id,{alias:active.name});
+    view.redraw();
+    assert.ok(text(result()).includes('№2 '+active.name),'aliases use the same duplicate numbering as cards');
+    const old=change();
+    page.ownerDocument={activeElement:picker};page.contains=el=>el===picker;
+    s.recommendation={...winner,id:active.id,mbps:null};
+    await job.polls[0]();
+    assert.equal(change(),undefined);
+    assert.match(text(result()),/Уже активен/);
+    assert.doesNotMatch(text(result()),/Мбит|выборка/);
+    await old.attrs.click();
+    assert.equal(selections().length,0,'a stale button cannot switch to an earlier winner');
+    page.ownerDocument.activeElement=null;
+    s.recommendation={...winner,id:'f'.repeat(64)};
+    await job.polls[0]();
+    assert.equal(result(),undefined,'removed servers cannot be recommended');
+    s.recommendation=winner;
+    s.busy=true;
+    await job.polls[0]();
+    assert.ok(change().disabled);
+    s.busy=false;
+    s.compatibility={capabilities:{switch:{available:false}}};
+    await job.polls[0]();
+    assert.ok(change().disabled);
+    await change().attrs.click();
+    assert.equal(selections().length,0);
+    delete s.compatibility;
+    const readOnly=env(false).load('dashboard');
+    assert.ok(button(result(readOnly.render(s)),'Переключиться').disabled);
+    await job.polls[0]();
+    const testing=button(page,'Запустить проверку').attrs.click();
+    assert.equal(result(),undefined,'the next measurement immediately hides the old recommendation');
+    await testing;
+    await change().attrs.click();
+    assert.deepEqual(selections().map(r=>r.args),[[other.id]]);
+    assert.ok(!job.requests.some(r=>r.method==='best_latency_set'));
+    button(page,'?').attrs.click();
+    assert.match(text(job.modal.tree),/04:00–04:59/);
+    assert.match(text(job.modal.tree),/небольшими группами/);
+    assert.match(text(job.modal.tree),/Все серверы.*Задержка.*1 МиБ.*только успешные ответы/);
+    assert.match(text(job.modal.tree),/верхний квартиль задержки.*нижний квартиль скорости/);
+    assert.match(text(job.modal.tree),/Переключиться/);
+    s.recommendation=null;
+    await job.polls[0]();
+    assert.equal(result(),undefined);
+  }
   const h=env(), v=h.load('dashboard'), tree=v.render(await v.load());
   assert.ok(text(tree).includes('Серверы и подписка'));
   const restored=env(), restoredView=restored.load('dashboard');
@@ -198,6 +259,36 @@ function env(write=true,localStorage) {
     const polls=lost.requests.filter(r=>r.method==='status').length;
     assert.ok(polls>=390&&polls<=420,'wait for both the lock timeout and the task watchdog');
     assert.match(lost.modal.notification,/не удалось подтвердить результат/i);
+  }
+  {
+    const job=env(), view=job.load('dashboard');
+    const policy={best_latency_enabled:true,auto_speed_enabled:true,auto_speed_full:true,auto_select_hour:'4'};
+    Object.assign(job.state,{enabled:true,policy,auto_speed:{reason:'survey_pending',done:0,total:11}});
+    const page=view.render(await view.load());
+    const message=()=>text(walk(page).find(n=>n.attrs.id==='stk-auto-speed-status'));
+    assert.equal(message(),'Ночной замер · проверено 0 из 11');
+    button(page,'?').attrs.click();
+    assert.match(text(job.modal.tree),/04:00–04:59/);
+    assert.match(text(job.modal.tree),/раз в сутки.*все разрешённые серверы.*задержк.*скорост/i);
+    assert.match(text(job.modal.tree),/победител.*активн.*4 МиБ/);
+    assert.doesNotMatch(text(job.modal.tree),/двух пар|8 МиБ|небольшими группами/);
+    for (const [reason,label] of [
+      ['survey_pending','Ночной замер · проверено 3 из 11'],
+      ['survey_complete','Проверка завершена. Активный сервер сохранён.'],
+      ['survey_interrupted','Полный замер прерван. Следующая попытка завтра.'],
+      ['survey_unavailable','Недостаточно данных для сравнения.']
+    ]) {
+      job.state.auto_speed={reason,done:3,total:11};
+      await job.polls[0]();
+      assert.equal(message(),label);
+    }
+    policy.auto_select_hour='anytime';
+    button(page,'?').attrs.click();
+    assert.doesNotMatch(text(job.modal.tree),/04:00|в пределах часа|двух пар/);
+    policy.auto_speed_full=false;
+    policy.auto_select_hour='4';
+    button(page,'?').attrs.click();
+    assert.match(text(job.modal.tree),/двух пар.*небольшими группами.*8 МиБ/);
   }
   {
     const series=env(), dashboard=series.load('dashboard'), first=series.state.nodes[0];

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3 — 2026-12-26
+
+- Recommend a server after a complete latency test. Include speed and service results when selected. Keep switching manual from this view.
+- Check unmeasured profiles before confirming the latency winner. Reduce the influence of unusually optimistic samples.
+- Add an optional daily speed survey with 1, 2 or 4 MiB per download, automatic exclusions and a separate confirmation of both finalists.
+- Preserve the existing schedule, pause, recovery policy and paired speed mode. Reload LuCI tabs after upgrading.
+
 ## 0.6.2 — 2026-12-26
 
 - Compact the server summary and measurement controls. Group filters and display options on small screens.
