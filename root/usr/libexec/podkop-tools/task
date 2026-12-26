@@ -12,6 +12,24 @@ for private_dir in "$base" /etc/podkop-tools; do
     chmod 700 "$private_dir"
 done
 case "${1:-}" in
+    import-report)
+        [ "$#" -eq 2 ] || exit 2
+        case "$2" in [1-8]) ;; *) exit 2;; esac
+        exec ucode /usr/libexec/podkop-tools/backend.uc import-report "$2" ;;
+    site-via)
+        [ "$#" -eq 3 ] && [ "${#2}" -eq 64 ] && [ "${#3}" -le 16 ] || exit 2
+        case "$2" in *[!a-f0-9]*) exit 2;; esac
+        case "$3" in ''|*[!a-z]*) exit 2;; esac ;;
+    site-check)
+        [ "$#" -eq 2 ] && [ "${#2}" -le 16 ] || exit 2
+        case "$2" in ''|*[!a-z]*) exit 2;; esac
+        # Serialize with routing jobs, without touching measurements or running rollback.
+        exec 9>"$base/job.lock"
+        if ! flock -n 9; then printf '{"ok":false,"error":"busy"}\n'; exit 0; fi
+        if [ -f /etc/podkop-tools/transaction.json ]; then
+            printf '{"ok":false,"error":"recovery_required"}\n'; exit 0
+        fi
+        exec timeout -s TERM 7 ucode /usr/libexec/podkop-tools/backend.uc site-check "$2" ;;
     statistics)
         [ "$#" -eq 3 ] && [ "${#2}" -eq 64 ]
         case "$2" in *[!a-f0-9]*) exit 2;; esac
@@ -180,6 +198,10 @@ finish_task() {
         subscription_receipt apply "$prepared_output"
         rm -f "$prepared_output"
     fi
+    if [ "$job_acquired" = 1 ] && [ -f "$base/notify.pending" ]; then
+        exec 9>&- 8>&-
+        timeout -s TERM -k 1 6 ucode /usr/libexec/podkop-tools/notify-worker.uc </dev/null >/dev/null 2>&1 &
+    fi
     exit "$task_exit"
 }
 trap finish_task EXIT
@@ -222,7 +244,7 @@ started_at=$(date +%s)
 started_mono=$(monotime)
 # Measurement commands must not recover an interrupted MAIN transaction.
 # Leave recovery to an explicit maintenance operation; never reload for a metric.
-case "$1" in migrate|service|speed|latency|batch|quality|apply-prepared|apply-verified|hold|reset-tests)
+case "$1" in migrate|site-via|service|speed|latency|batch|quality|apply-prepared|apply-verified|hold|reset-tests)
     if [ -f /etc/podkop-tools/transaction.json ]; then
         reject "$1" recovery_required
     fi ;;
@@ -253,7 +275,7 @@ cleanup() {
     fi
     # Downloads and settings writes never restore an interrupted MAIN.
     # Leave the marker and recovery to an explicit maintenance operation.
-    case "$task_kind" in source|fetch|check|best-latency-set|reset-tests|hold) ;; *)
+    case "$task_kind" in source|fetch|check|site-via|best-latency-set|reset-tests|hold) ;; *)
         if [ -f /etc/podkop-tools/transaction.json ]; then
             timeout -s TERM 150 ucode /usr/libexec/podkop-tools/backend.uc rollback 8>&- >/dev/null 2>&1 || :
         fi ;;

@@ -88,7 +88,7 @@ function groupSettings(section) {
             }
             #cbi-podkop_tools .cbi-value-field { min-width: 0; margin: 0; }
             #cbi-podkop_tools .cbi-value-description {
-                max-width: 72ch; margin-top: 4px; line-height: 1.45;
+                max-width: 72ch; margin-top: 4px; line-height: 1.45; overflow-wrap: anywhere;
             }
             #cbi-podkop_tools [data-name$="_url"] .cbi-value-field > div:first-child,
             #cbi-podkop_tools .cbi-dynlist { width: min(100%, 36rem); }
@@ -169,6 +169,9 @@ return view.extend({
         [1, 2, 3, 4, 6, 8, 12, 24].forEach(h => o.value(String(h), h + ' ч'));
         o = s.option(form.ListValue, 'health_minutes', 'Интервал проверки доступности');
         o.value('1', '1 мин'); o.default = '1';
+        o = s.option(form.Flag, 'telegram_enabled', 'Уведомления в Telegram',
+            'Об отказах, смене сервера и сбоях подписки. Задайте реквизиты по SSH в /etc/podkop-tools/telegram.json. Владелец root, права 0600.');
+        o.default = '0'; o.rmempty = false;
         o = s.option(form.Value, 'pending_max_age_hours', 'Срок хранения ожидающей версии, ч',
             'По истечении срока роутер удалит ожидающую версию подписки. Подтвердить её вручную без повторной загрузки можно в течение 5 минут после проверки.');
         o.datatype = 'range(1,72)'; o.default = '12';
@@ -231,6 +234,12 @@ return view.extend({
         o = s.option(form.Flag, 'exclude_ru_automatic', 'Пропускать RU-серверы при автовыборе',
             'Действует для серверов с меткой [RU] или флагом 🇷🇺 в подписке. Ручной выбор в Toolkit остаётся доступен.');
         o.default = '0'; o.rmempty = false;
+        o = s.option(form.Flag, 'stability_enabled', 'Учитывать стабильность',
+            'Для недельной оценки нужно 20 проб HTTPS. Если за последние сутки есть хотя бы 8 проб, сутки и неделя учитываются поровну. В каждом периоде нужны пробы в 3 разных часах. Штраф за ошибки до 50 %.');
+        o.default = '0'; o.rmempty = false;
+        o = s.option(form.Flag, 'quarantine_enabled', 'Карантин нестабильных серверов',
+            'После трёх ошибок HTTPS подряд за 6 ч сервер пропускается при плановом выборе на 6 ч. При повторе в течение суток пауза увеличивается до 12 ч, затем до 24 ч. Ручной выбор и восстановление связи доступны.');
+        o.default = '0'; o.rmempty = false;
         o = s.option(form.Flag, 'auto_speed_enabled', 'Учитывать скорость при автовыборе',
             'Включите автовыбор на странице серверов. По умолчанию сравнивается одна пара серверов, до 8 МиБ раз в 30 минут.');
         o.default = '0'; o.rmempty = false;
@@ -246,6 +255,9 @@ return view.extend({
         o.value('anytime', 'В любое время');
         addHours(o);
         o.default = 'anytime'; o.rmempty = false;
+        o = s.option(form.Flag, 'verify_switch_enabled', 'Вернуть прежний сервер при ухудшении связи',
+            'Если через 15 минут связь ухудшится, роутер перепроверит оба сервера и сможет один раз вернуть прежний до конца выбранного часа. В режиме «В любое время» возврат отключён.');
+        o.default = '0'; o.rmempty = false;
 
         o = s.option(form.Flag, 'latency_enabled', 'Переключать при высокой задержке',
             'Резерв должен пройти HTTPS-пробу и снизить задержку на оба заданных порога.');

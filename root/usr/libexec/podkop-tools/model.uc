@@ -42,51 +42,235 @@ function normalized_outbound(out) {
     return { ...out, tls };
 }
 
-function include_unique_profile(nodes, skipped, seen, node) {
+// Only known labels and ordinal positions may reach the public import report.
+const import_protocols = ['vless', 'vmess', 'trojan', 'shadowsocks', 'shadowsocksr', 'hysteria', 'hysteria2',
+    'tuic', 'wireguard', 'socks', 'http', 'anytls', 'other'];
+const import_reasons = ['unsupported_protocol', 'unsupported_transport', 'unsupported_transport_options',
+    'unsupported_vless_encryption', 'vless_fm', 'vless_encryption_fm', 'unsupported_security',
+    'unsupported_tls_fingerprint', 'unrepresentable_stock_uri', 'invalid_vless_uri', 'unsupported_vless_uri_option',
+    'invalid_peer', 'invalid_display_name', 'missing_reality_key', 'duplicate_connection', 'other'];
+
+function protocol_label(protocol, version) {
+    if (type(protocol) != 'string') return 'other';
+    if (protocol == 'hy2' || (protocol == 'hysteria' && version == 2)) return 'hysteria2';
+    if (protocol == 'ss') return 'shadowsocks';
+    if (protocol == 'ssr') return 'shadowsocksr';
+    if (protocol == 'wg') return 'wireguard';
+    return index(import_protocols, protocol) >= 0 ? protocol : 'other';
+}
+
+function provider_result(format, profiles) {
+    // Keep source positions separate from nodes and their stable identity.
+    return { nodes: [], skipped: [], positions: [],
+        report: { format, profiles, total: 0, accepted: 0, without_fragment: 0, reasons: {}, rejected: [] } };
+}
+
+function note_rejection(report, position, reason) {
+    report.reasons[reason] = (report.reasons[reason] ?? 0) + 1;
+    // One Xray profile may contain many outbounds. Always count all of them.
+    if (length(report.rejected) < 256) push(report.rejected, { ...position, reason });
+}
+
+function reject_connection(result, position, reason) {
+    // Preserve the private snapshot codes for older readers.
+    push(result.skipped, reason == 'vless_fm' ? 'unsupported_transport_options' :
+        reason == 'vless_encryption_fm' ? 'unsupported_vless_encryption' : reason);
+    result.report.total++;
+    note_rejection(result.report, position, reason);
+}
+
+function include_unique_profile(nodes, seen, node) {
     let signature = canonical(normalized_outbound(node.outbound));
     let duplicate = seen[signature];
     if (duplicate) {
         // Preserve the RU marker even if the preferred display name lacks it.
         if (ru_name(node.name) && !ru_name(duplicate.name)) duplicate.name = '[RU] ' + duplicate.name;
-        push(skipped, 'duplicate_connection');
-        return;
+        return false;
     }
     require_value(length(nodes) < 128, 'subscription_server_limit');
     seen[signature] = node;
     push(nodes, node);
+    return true;
 }
 
-function parse_xray_configs(configs, allow_empty) {
+function add_connection(result, seen, position, node) {
+    if (!include_unique_profile(result.nodes, seen, node))
+        return reject_connection(result, position, 'duplicate_connection');
+    push(result.positions, position);
+    result.report.total++;
+    result.report.accepted++;
+    if (position.without_fragment) result.report.without_fragment++;
+}
+
+// An exporter may serialize empty masks by default. Unknown settings and
+// actual mask chains must never be silently discarded.
+function needs_final_mask(mask) {
+    if (mask == null) return false;
+    if (type(mask) != 'object') return true;
+    for (let k, v in mask)
+        if ((k != 'tcp' && k != 'udp') || type(v) != 'array' || length(v)) return true;
+    return false;
+}
+
+// Earlier versions used the regular VLESS connection for these Xray feeds.
+// Only continue an unambiguous existing profile from the same subscription.
+function existing_name_counts(configs, previous_names) {
+    let counts = {};
+    for (let name in previous_names ?? []) {
+        if (type(name) != 'string' || !length(trim(name))) continue;
+        name = trim(name);
+        counts[name] = exists(counts, name) ? -1 : 0;
+    }
+    if (!length(keys(counts))) return counts;
+    // Include ordinary outbounds too. An extra masked peer must not borrow
+    // an existing name after its original connection has matched by address.
+    for (let profile in configs) {
+        if (type(profile?.outbounds) != 'array') continue;
+        for (let ob in profile.outbounds) {
+            if (ob?.protocol != 'vless') continue;
+            let name = profile.remarks ?? ob.tag;
+            if (type(name) != 'string') continue;
+            name = trim(name);
+            if (exists(counts, name) && counts[name] >= 0) counts[name]++;
+        }
+    }
+    return counts;
+}
+
+function known_fragment(mask, name, counts) {
+    if (type(mask) != 'object' || type(mask.tcp) != 'array' || length(mask.tcp) != 1 ||
+        length(filter(keys(mask), k => k != 'tcp' && k != 'udp')) ||
+        (exists(mask, 'udp') && (type(mask.udp) != 'array' || length(mask.udp)))) return false;
+    let rule = mask.tcp[0];
+    return type(rule) == 'object' && rule.type == 'fragment' && length(keys(rule)) == 2 &&
+        type(rule.settings) == 'object' && length(keys(rule.settings)) > 0 &&
+        type(name) == 'string' && counts[trim(name)] == 1;
+}
+
+function hy2_host(value) {
+    if (type(value) != 'string' || !length(value) || length(value) > 253 ||
+        index(value,chr(0)) >= 0 || match(value,/[^a-zA-Z0-9.-]/)) return false;
+    let labels = split(value,'.'), numeric = match(value,/^[0-9.]+$/);
+    if (numeric && length(labels) != 4) return false;
+    for (let label in labels) {
+        if (!length(label) || length(label) > 63 || match(label,/^-|-$/)) return false;
+        if (numeric && (length(label) > 3 || match(label,/^0[0-9]/) || int(label) > 255)) return false;
+    }
+    return true;
+}
+
+// Exact untagged sing-box output. Podkop decodes the complete URI before
+// splitting it and cannot safely represent delimiters in a password or SNI.
+export function valid_hysteria2(out) {
+    return type(out) == 'object' && length(keys(out)) == 5 && out.type === 'hysteria2' &&
+        hy2_host(out.server) && type(out.server_port) == 'int' && out.server_port > 0 && out.server_port <= 65535 &&
+        type(out.password) == 'string' && length(out.password) > 0 && length(out.password) <= 256 &&
+        index(out.password,chr(0)) < 0 && !match(out.password,/[^a-zA-Z0-9._~-]/) &&
+        type(out.tls) == 'object' && length(keys(out.tls)) == 2 && out.tls.enabled === true &&
+        hy2_host(out.tls.server_name);
+};
+
+// A feed can copy a connection URI or a UUID into remarks, a tag or a link
+// fragment. Older snapshots may already contain such names. Keep their private
+// identity intact and redact the label on read-only surfaces.
+export function public_label(name) {
+    if (type(name) != 'string') return null;
+    if (index(name, '://') >= 0 || match(name, /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/))
+        return ru_name(name) ? '[RU] Server' : 'Server';
+    return name;
+};
+
+export function safe_hy2_label(name, password) {
+    return type(name) == 'string' && length(trim(name)) > 0 && length(name) <= 256 &&
+        index(name,chr(0)) < 0 && !match(name,/[[:cntrl:]]/) && index(name,'://') < 0 &&
+        type(password) == 'string' && index(name,password) < 0;
+};
+
+function native_hysteria2(ob, name) {
+    let peer = ob.settings, stream = ob.streamSettings;
+    if (ob.protocol !== 'hysteria' || length(keys(ob)) != (exists(ob,'tag') ? 4 : 3) ||
+        (exists(ob,'tag') && type(ob.tag) != 'string') ||
+        type(peer) != 'object' || length(keys(peer)) != 3 || peer.version !== 2 ||
+        type(stream) != 'object' || length(keys(stream)) != 4 ||
+        stream.network !== 'hysteria' || stream.security !== 'tls' ||
+        type(stream.tlsSettings) != 'object' || length(keys(stream.tlsSettings)) != 1 ||
+        type(stream.hysteriaSettings) != 'object' || length(keys(stream.hysteriaSettings)) != 2 ||
+        stream.hysteriaSettings.version !== 2) return null;
+    let outbound = {type:'hysteria2',server:peer.address,server_port:peer.port,password:stream.hysteriaSettings.auth,
+        tls:{enabled:true,server_name:stream.tlsSettings.serverName}};
+    // Apply the new label restriction on import only. Existing private
+    // snapshots must still serialize to the same URI for validation.
+    if (!valid_hysteria2(outbound) || !safe_hy2_label(name,outbound.password) || public_label(name) !== name) return null;
+    return { name, outbound };
+}
+
+function parse_xray_configs(configs, allow_empty, previous_names, native_hy2) {
     require_value(type(configs) == 'array' && length(configs) > 0, 'invalid_root');
     require_value(length(configs) <= 256, 'subscription_input_limit');
-    let nodes = [], skipped = [], connections = {};
-    for (let profile in configs) {
+    let names = existing_name_counts(configs, previous_names);
+    let result = provider_result('json', length(configs)), connections = {};
+    for (let i, profile in configs) {
         require_value(type(profile) == 'object' && type(profile.outbounds) == 'array', 'invalid_profile');
-        for (let ob in profile.outbounds) {
+        for (let j, ob in profile.outbounds) {
             require_value(type(ob) == 'object', 'invalid_outbound');
             if (index(['freedom', 'blackhole', 'dns'], ob.protocol) >= 0) continue;
-            if (ob.protocol != 'vless') { push(skipped, 'unsupported_protocol'); continue; }
-            let stream = ob.streamSettings ?? {}, network = stream.network ?? 'tcp';
-            if (index(['tcp', 'grpc', 'ws'], network) < 0) { push(skipped, 'unsupported_transport'); continue; }
-            let ws = network == 'ws' ? websocket_transport(stream.wsSettings) : null;
-            if (stream.sockopt?.dialerProxy || stream.grpcSettings?.multiMode ||
-                (network == 'ws' && !ws) ||
-                (network == 'tcp' && (stream.tcpSettings?.header?.type ?? 'none') != 'none')) {
-                push(skipped, 'unsupported_transport_options'); continue;
+            let position = { record: i + 1, outbound: j + 1, protocol: protocol_label(ob.protocol, ob.settings?.version) };
+            if (ob.protocol != 'vless') {
+                let node = native_hy2 === true ? native_hysteria2(ob,profile.remarks ?? ob.tag) : null;
+                if (node) add_connection(result,connections,position,node);
+                else reject_connection(result,position,'unsupported_protocol');
+                continue;
             }
-            let peers = ob.settings?.vnext, peer = peers?.[0], users = peer?.users, user = users?.[0];
-            require_value(type(peers) == 'array' && length(peers) == 1 && type(users) == 'array' && length(users) == 1, 'ambiguous_account');
+            let stream = ob.streamSettings ?? {}, network = stream.network ?? 'tcp';
+            // New Xray exports put the sole peer and account directly in settings.
+            // Never guess which account wins if a provider mixes both encodings.
+            let settings = ob.settings ?? {}, peers = settings.vnext;
+            let flat = settings.address != null || settings.id != null || settings.port != null;
+            if (flat && peers != null) die('ambiguous_account');
+            let peer = flat ? settings : peers?.[0], users = peer?.users;
+            let user = flat ? settings : users?.[0];
+            let name = profile.remarks ?? ob.tag;
+            // A mixed export can still declare encryption at the flat level.
+            // Never drop that requirement when checking a legacy vnext user.
+            let encrypted = (user?.encryption ?? 'none') != 'none' || (settings.encryption ?? 'none') != 'none';
+            if (needs_final_mask(stream.finalmask) || needs_final_mask(stream.finalMask)) {
+                if (encrypted || flat || stream.finalMask != null || index(['tcp','grpc'], network) < 0 ||
+                    !known_fragment(stream.finalmask, name, names)) {
+                    reject_connection(result, position, encrypted ? 'vless_encryption_fm' : 'vless_fm');
+                    continue;
+                }
+                position.without_fragment = true;
+            }
+            if (network == 'raw') network = 'tcp';
+            if (index(['tcp', 'grpc', 'ws'], network) < 0) { reject_connection(result, position, 'unsupported_transport'); continue; }
+            let ws = network == 'ws' ? websocket_transport(stream.wsSettings) : null;
+            if (ob.proxySettings?.tag || stream.sockopt?.dialerProxy || stream.grpcSettings?.multiMode ||
+                (network == 'ws' && !ws) ||
+                (network == 'tcp' && ((stream.tcpSettings?.header?.type ?? 'none') != 'none' ||
+                    (stream.rawSettings?.header?.type ?? 'none') != 'none'))) {
+                reject_connection(result, position, 'unsupported_transport_options'); continue;
+            }
+            if (flat) {
+                require_value(users == null, 'ambiguous_account');
+                require_value(type(settings.address) == 'string' && match(settings.address, /^[][a-zA-Z0-9._:-]+$/) &&
+                    type(user.encryption) == 'string' && length(user.encryption) > 0, 'invalid_peer');
+                if (settings.reverse || (user.flow && user.flow != 'xtls-rprx-vision')) {
+                    reject_connection(result, position, 'unsupported_transport_options'); continue;
+                }
+            } else require_value(type(peers) == 'array' && length(peers) == 1 && type(users) == 'array' && length(users) == 1, 'ambiguous_account');
             require_value(type(peer.address) == 'string' && length(peer.address) > 0 && !match(peer.address, /[[:space:][:cntrl:]]/) &&
                 type(peer.port) == 'int' && peer.port > 0 && peer.port < 65536 &&
                 type(user.id) == 'string' && match(user.id, /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/), 'invalid_peer');
             // The stock Podkop selector splits the server and port at the first colon.
-            if (index(peer.address, ':') >= 0) { push(skipped, 'unrepresentable_stock_uri'); continue; }
-            if ((user.encryption ?? 'none') != 'none') { push(skipped, 'unsupported_vless_encryption'); continue; }
-            if (ws && user.flow) { push(skipped, 'unsupported_transport_options'); continue; }
+            if (index(peer.address, ':') >= 0) { reject_connection(result, position, 'unrepresentable_stock_uri'); continue; }
+            if (encrypted) {
+                reject_connection(result, position, 'unsupported_vless_encryption'); continue;
+            }
+            if (ws && user.flow) { reject_connection(result, position, 'unsupported_transport_options'); continue; }
             let out = { type: 'vless', server: peer.address, server_port: peer.port, uuid: lc(user.id) };
             if (user.flow) out.flow = user.flow;
             let security = stream.security ?? 'none';
-            if (index(['none', 'tls', 'reality'], security) < 0) { push(skipped, 'unsupported_security'); continue; }
+            if (index(['none', 'tls', 'reality'], security) < 0) { reject_connection(result, position, 'unsupported_security'); continue; }
             if (security != 'none') {
                 let tls = (security == 'reality' ? stream.realitySettings : stream.tlsSettings) ?? {};
                 let fingerprint = tls.fingerprint ?? '';
@@ -95,13 +279,13 @@ function parse_xray_configs(configs, allow_empty) {
                     (fingerprint !== '' && index(['chrome', 'firefox', 'edge', 'safari', '360', 'qq', 'ios', 'android',
                         'random', 'randomized', 'chrome_psk', 'chrome_psk_shuffle', 'chrome_padding_psk_shuffle',
                         'chrome_pq', 'chrome_pq_psk'], fingerprint) < 0)) {
-                    push(skipped, 'unsupported_tls_fingerprint'); continue;
+                    reject_connection(result, position, 'unsupported_tls_fingerprint'); continue;
                 }
                 // Podkop splits ALPN on commas and interpolates each token into JSON.
                 if (tls.alpn != null && (type(tls.alpn) != 'array' || length(filter(tls.alpn, value =>
                     type(value) != 'string' || !length(value) || length(value) > 255 || index(value, chr(0)) >= 0 ||
                     match(value, /[,"\\=&?#%+[:space:][:cntrl:]]/))))) {
-                    push(skipped, 'unrepresentable_stock_uri'); continue;
+                    reject_connection(result, position, 'unrepresentable_stock_uri'); continue;
                 }
                 out.tls = { enabled: true };
                 // Podkop omits an empty SNI so sing-box can use the server address.
@@ -119,13 +303,17 @@ function parse_xray_configs(configs, allow_empty) {
                 out.transport = { type: 'grpc', ...(service_name !== '' ? { service_name } : {}) };
             }
             if (ws) out.transport = ws;
-            let name = profile.remarks ?? ob.tag;
-            require_value(type(name) == 'string' && length(trim(name)) > 0 && length(name) <= 256 && !match(name, /[[:cntrl:]]/), 'invalid_display_name');
-            include_unique_profile(nodes, skipped, connections, { name, outbound: out });
+            require_value(type(name) == 'string' && length(trim(name)) > 0 && length(name) <= 256 &&
+                index(name, chr(0)) < 0 && !match(name, /[[:cntrl:]]/), 'invalid_display_name');
+            if (public_label(name) !== name) {
+                reject_connection(result, position, 'invalid_display_name');
+                continue;
+            }
+            add_connection(result, connections, position, { name, outbound: out });
         }
     }
-    require_value(allow_empty || length(nodes) > 0, 'empty_compatible_set');
-    return { nodes, skipped };
+    require_value(allow_empty || length(result.nodes) > 0, 'empty_compatible_set');
+    return result;
 }
 
 function subscription_urls(config) {
@@ -135,14 +323,26 @@ function subscription_urls(config) {
 }
 
 function merge_subscriptions(downloads) {
-    let nodes = [], skipped = [], seen = {};
+    let nodes = [], skipped = [], seen = {}, reports = [];
     for (let download in downloads) {
         for (let reason in download.skipped) push(skipped, reason);
-        for (let node in download.nodes) {
-            include_unique_profile(nodes, skipped, seen, node);
+        let source = download.report;
+        let report = source ? { ...source, reasons: { ...source.reasons }, rejected: [...source.rejected] } : null;
+        for (let i, node in download.nodes) {
+            if (include_unique_profile(nodes, seen, node)) continue;
+            push(skipped, 'duplicate_connection');
+            if (report) {
+                report.accepted--;
+                if (download.positions[i].without_fragment) report.without_fragment--;
+                note_rejection(report, download.positions[i], 'duplicate_connection');
+            }
+        }
+        if (report) {
+            sort(report.rejected, (a, b) => a.record == b.record ? a.outbound - b.outbound : a.record - b.record);
+            push(reports, report);
         }
     }
-    return { nodes, skipped };
+    return { nodes, skipped, reports };
 }
 
 function matched_ids(previous, incoming, legacy_primary_source_key, preview) {
@@ -159,7 +359,7 @@ function matched_ids(previous, incoming, legacy_primary_source_key, preview) {
     for (let i = 0; i < length(incoming); i++) {
         if (assigned[i]) continue;
         let current = incoming[i];
-        let same_name = n => trim(n.name) == trim(current.name);
+        let same_name = n => n.outbound.type == current.outbound.type && trim(n.name) == trim(current.name);
         let remaining = filter(incoming, (n, j) => !assigned[j] && n.source_key == current.source_key && same_name(n));
         let available = filter(previous, old => !consumed[old.id] && same_name(old));
         let matches = filter(available, old => old.source_key == current.source_key);
@@ -230,7 +430,13 @@ function plan(previous, incoming, selected, hash, fallback, legacy_primary_sourc
 }
 
 function render_proxy_uri(node, legacy_sni) {
-    let o = node.outbound, query = { encryption: 'none', type: o.transport?.type ?? 'tcp', security: o.tls?.reality ? 'reality' : o.tls?.enabled ? 'tls' : 'none' };
+    let o = node.outbound;
+    if (o.type == 'hysteria2') {
+        require_value(valid_hysteria2(o) && safe_hy2_label(node.name, o.password), 'unrepresentable_stock_uri');
+        return 'hysteria2://' + o.password + '@' + o.server + ':' + o.server_port +
+            '/?sni=' + o.tls.server_name + '#' + encode(node.name);
+    }
+    let query = { encryption: 'none', type: o.transport?.type ?? 'tcp', security: o.tls?.reality ? 'reality' : o.tls?.enabled ? 'tls' : 'none' };
     if (o.flow) query.flow = o.flow;
     if (o.tls?.enabled) {
         if (legacy_sni || (o.tls.server_name ?? '') !== '') query.sni = o.tls.server_name;
@@ -338,15 +544,16 @@ function link_profile(link) {
             'path', 'host', 'headerType', 'serviceName', 'mode', 'fm'], kv[0]) >= 0, 'unsupported_vless_uri_option');
         let value = decode_component(kv[1]);
         // Stock Podkop decodes the URI before splitting query fields.
-        require_value(index(value, '=') < 0 || kv[0] == 'fm', 'unrepresentable_stock_uri');
+        require_value(index(value, '=') < 0 || kv[0] == 'fm' || kv[0] == 'encryption', 'unrepresentable_stock_uri');
         options[kv[0]] = value;
     }
     let network = options.type == 'raw' ? 'tcp' : options.type ?? 'tcp';
     let security = options.security ?? 'none', flow = options.flow ?? '';
+    if (exists(options,'fm')) die((options.encryption ?? 'none') != 'none' ? 'vless_encryption_fm' : 'vless_fm');
     require_value(index(['tcp', 'ws', 'grpc'], network) >= 0, 'unsupported_transport');
     require_value(index(['none', 'tls', 'reality'], security) >= 0, 'unsupported_security');
     require_value((options.encryption ?? 'none') == 'none', 'unsupported_vless_encryption');
-    require_value(!options.fm && (!flow || flow == 'xtls-rprx-vision') &&
+    require_value((!flow || flow == 'xtls-rprx-vision') &&
         (network != 'ws' || !flow) &&
         (network == 'ws' || !(options.path || options.host)) &&
         (network == 'grpc' ? index(['', 'gun'], options.mode ?? '') >= 0 : !(options.mode || options.serviceName)) &&
@@ -368,35 +575,62 @@ function link_profile(link) {
             grpcSettings: { serviceName: options.serviceName ?? '' } } }] };
 }
 
-function parse_links(raw) {
-    let lines = [], has_vless = false;
+function provider_lines(raw, allow_empty) {
+    let lines = [], has_vless = false, known = false, uri_list = allow_empty;
     for (let input in split(raw, '\n')) {
         let line = trim(input);
         if (!length(line) || substr(line, 0, 1) == '#') continue;
         if (substr(line, 0, 8) == 'vless://') has_vless = true;
+        if (uri_list && !has_vless) {
+            let scheme = match(line, /^([a-z0-9+.-]+):\/\/[^[:space:]]+/);
+            if (!scheme) uri_list = false;
+            else if (index(['other', 'http'], protocol_label(scheme[1])) < 0) known = true;
+        }
         if (length(lines) < 257) push(lines, line);
         if (has_vless && length(lines) > 256) die('subscription_input_limit');
     }
-    require_value(has_vless, 'invalid_json');
-    let downloads = [];
-    for (let line in lines) {
-        if (!match(line, /^vless:\/\//)) { push(downloads, { nodes: [], skipped: ['unsupported_protocol'] }); continue; }
-        try {
-            let parsed = parse_xray_configs([link_profile(line)], true);
-            if (length(parsed.nodes)) proxy_uri(parsed.nodes[0]);
-            push(downloads, parsed);
-        } catch (e) { push(downloads, { nodes: [], skipped: [e.message] }); }
-    }
-    let merged = merge_subscriptions(downloads);
-    require_value(length(merged.nodes) > 0, 'empty_compatible_set');
-    return merged;
+    require_value(has_vless || (uri_list && known), 'invalid_json');
+    require_value(length(lines) <= 256, 'subscription_input_limit');
+    return lines;
 }
 
-function parse_provider(raw) {
+function parse_links(lines, format, allow_empty) {
+    let result = provider_result(format, length(lines)), seen = {};
+    for (let i, line in lines) {
+        let position = { record: i + 1, protocol: protocol_label(split(line, ':', 2)[0]) };
+        if (!match(line, /^vless:\/\//)) {
+            reject_connection(result, position, 'unsupported_protocol');
+            continue;
+        }
+        let node;
+        try {
+            let parsed = parse_xray_configs([link_profile(line)], true);
+            if (!length(parsed.nodes)) {
+                reject_connection(result, position, parsed.report.rejected[0].reason);
+                continue;
+            }
+            node = parsed.nodes[0];
+            proxy_uri(node);
+        } catch (e) {
+            // Never disclose a native decoder exception or provider-supplied text.
+            reject_connection(result, position, index(import_reasons, e.message) >= 0 ? e.message : 'invalid_vless_uri');
+            continue;
+        }
+        // The global node limit must fail the whole import, not skip one line.
+        add_connection(result, seen, position, node);
+    }
+    require_value(allow_empty || length(result.nodes) > 0, 'empty_compatible_set');
+    return result;
+}
+
+function provider_document(raw, allow_empty) {
     require_value(length(raw) <= 2097152, 'body_too_large');
-    let value = trim(raw), configs, json_input = true;
+    let value = trim(raw), configs, json_input = true, format = 'uri';
     try { configs = json(value); } catch (e) { json_input = false; }
-    if (json_input) return parse_xray_configs(configs);
+    if (json_input) {
+        if (type(configs) == 'object' && type(configs.outbounds) == 'array') configs = [configs];
+        return { format:'json', configs };
+    }
     let compact = replace(value, /[[:space:]]/g, '');
     if (match(compact, /^[A-Za-z0-9+\/_-]+={0,2}$/)) {
         compact = replace(replace(compact, /-/g, '+'), /_/g, '/');
@@ -404,9 +638,36 @@ function parse_provider(raw) {
         let decoded = b64dec(compact);
         require_value(type(decoded) == 'string', 'invalid_json');
         value = decoded;
+        format = 'base64';
     }
-    return parse_links(value);
+    return { format, lines:provider_lines(value, allow_empty) };
 }
 
-export { transfer_error, canonical, encode, decode, parse_provider, reconcile, plan, proxy_uri, legacy_proxy_uri, normalized_outbound,
+function parse_provider(raw, allow_empty, previous_names, native_hy2) {
+    let doc = provider_document(raw, allow_empty);
+    return doc.lines ? parse_links(doc.lines, doc.format, allow_empty) :
+        parse_xray_configs(doc.configs, allow_empty, previous_names, native_hy2);
+}
+
+// Private input for offline validation only. Never include a record in the
+// public report, a managed node, the selector or an error. Read it again from
+// the source so even a grandfathered fragment keeps its exact settings.
+export function provider_record(raw, record, outbound) {
+    require_value(type(record) == 'int' && record >= 1 && record <= 256, 'invalid_record');
+    let doc = provider_document(raw, true);
+    if (doc.lines) {
+        require_value(outbound == null && record <= length(doc.lines), 'invalid_record');
+        return doc.lines[record-1];
+    }
+    require_value(type(doc.configs) == 'array' && length(doc.configs) <= 256, 'invalid_record');
+    let entries = doc.configs[record-1]?.outbounds;
+    require_value(type(entries) == 'array', 'invalid_record');
+    if (outbound == null && length(entries) == 1) outbound = 1;
+    require_value(type(outbound) == 'int' && outbound >= 1 && outbound <= length(entries) &&
+        type(entries[outbound-1]) == 'object', 'invalid_record');
+    return entries[outbound-1];
+};
+
+export { transfer_error, canonical, encode, decode, parse_provider, import_protocols, import_reasons,
+    reconcile, plan, proxy_uri, legacy_proxy_uri, normalized_outbound,
     subscription_urls, merge_subscriptions, sample, service_sample, deferred_gate };

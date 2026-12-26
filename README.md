@@ -1,4 +1,4 @@
-# LuCI Subscription Toolkit — v0.6.3
+# LuCI Subscription Toolkit — v0.8.3
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
@@ -62,10 +62,22 @@ checks do not certify OpenWrt 25.12.2 on ARM hardware. The addon does not replac
 sing-box, upgrade dependencies or firmware. Particular profiles may need optional
 build capabilities such as uTLS/Reality.
 
-The subscription format is a JSON array of Xray configurations, using `remarks`
-and compatible VLESS outbounds: TCP/gRPC with TLS/Reality (synthetic tests also
-use security=none). URI/base64 lists, XHTTP and arbitrary provider formats are not
-supported. Provider inbounds, DNS and routing are never imported.
+Toolkit reads Xray JSON objects or arrays and plain or Base64-encoded VLESS
+link lists. It accepts both legacy `settings.vnext` and flat VLESS settings.
+Compatible profiles use TCP (including RAW), gRPC or supported WebSocket options
+with TLS or Reality. Provider inbounds, DNS and routing are never imported.
+Strict Hysteria 2 JSON profiles require a native generator and sing-box built
+with `with_quic`. Staging verifies the exact generated output. XHTTP and VLESS
+encryption stay outside MAIN. See the [offline profile lab](docs/COMPATIBILITY.md).
+Toolkit does not install Xray-core. New profiles with FinalMask are skipped.
+For an existing, uniquely named profile in the same subscription, a single TCP
+fragment rule in a TCP or gRPC `vnext` profile retains the previous connection
+without fragmentation. The report counts these connections. Check their reachability
+before applying changes.
+
+Use plain display names. Toolkit skips VLESS entries whose name contains a
+connection URL or a UUID. Older names with those values are hidden in the
+server list, history and uptime reports. The private configuration stays intact.
 
 ## Managed and independent sections
 
@@ -91,8 +103,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.6.3-r1.apk`,
-`luci-subscription-toolkit-0.6.3-r1-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.8.3-r2.apk`,
+`luci-subscription-toolkit-0.8.3-r2-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -109,7 +121,7 @@ this publication's scope.
 Transfer your **locally built and verified** APK to the router, then run there:
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.6.3-r1.apk
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.8.3-r2.apk
 ```
 
 `--allow-untrusted` is required for this unsigned local APK. Installation does
@@ -135,6 +147,18 @@ UTC days on the router, capped at 2 MiB in total. Older data can expire before 1
 reboot can discard observations made since the last snapshot.
 
 ## Configure a subscription
+
+After checking a subscription, open **Подходит … из …** in the summary to see
+per-source format, compatible connections and rejection counts. Identical
+connections count once in source order. A JSON profile may contain several
+outbounds. Direct, blocking and DNS outbounds are ignored. If a feed contains
+no compatible connection, Toolkit blocks staging and keeps the existing list.
+
+**Какие записи пропущены?** groups skipped records by protocol and reason.
+Records are numbered from one, ignoring comments and blank lines in link lists.
+In JSON the number after the dot is the outbound position. Details cover up
+to 256 skipped connections per source. Totals include all records. The next
+download, changing sources or rebooting clears the report from RAM.
 
 Each source can contain up to 256 input entries. The combined list can contain
 up to 128 distinct compatible servers. If either limit is exceeded, Toolkit
@@ -166,7 +190,10 @@ Review hidden and excluded rows and the traffic limit before starting. The top-t
 action selects up to three profiles with the lowest fresh isolated HTTPS latency
 and prepares a speed test. Start it explicitly. Retry sends only failed probe kinds
 to the affected servers. A speed retry skipped during cooldown remains available for manual retry.
-Last-success times are shown per metric. In a combined multi-server batch,
+Server cards show latency and speed, sharing a timestamp when the last successes coincide.
+See **Подробности**, the table or the comparison for Telegram Web or the configured service
+through that server. The separate Telegram card above the list tests access from the router.
+In a combined multi-server batch,
 two transport failures before any HTTP response on different URLs skip that
 server's speed download. This leaves its cooldown and last reading intact.
 A separate speed test or single-server check still attempts the download.
@@ -204,9 +231,33 @@ confirmation probe.
 
 ### Recommendations and scheduled selection
 
+In the summary, **Проверить** tests latency and the configured HTTPS service
+on the active server. The ≈ symbol marks a short speed sample. The HTTPS delay
+comes from a control probe within the last ten minutes. When absent, a fresh
+server measurement is labelled **Задержка**. Open **Замеры** for
+batch options and channel diagnostics. A server card runs the selected tests.
+
+**Почему выбран?** shows the last confirmed choice and its time when known.
+An external change is dated when observed. After a confirmed daily switch,
+the summary compares estimated transfer time for 1 MiB using the two finalists'
+repeat measurements, including latency. Opening the report also requests
+the active server's seven-day HTTPS success rate, sample count and coverage.
+The summary keeps the result for up to five minutes. Scheduled selection reads
+candidate history independently of the report.
+
+**Сравнить результаты** compares the winner, runner-up and active server when
+measurements are available. **Итоги автовыбора** under **Почему выбран?** shows the last daily survey,
+including finalist measurements, thresholds, confirmation and decision.
+The report is marked stale after a day or when settings or profiles change.
+Starting a new survey replaces it. A reboot or measurement reset clears it
+without restoring the daily allowance.
+
 Run a complete latency test on all servers to see a recommendation. When speed
 is selected, the ranking estimates the time to transfer 1 MiB including latency.
 A selected service check must pass. Excluded and incomplete results are skipped.
+**Сравнить результаты** groups skipped servers by reason, counting each once.
+The leader shows separate sample counts for latency and speed. The ≈ symbol
+marks a short download used in the estimate.
 The ranking uses the upper quartile of latency and lower quartile of throughput
 from up to five recent comparable readings. A single sample cannot show variation.
 Recommendations expire within 15 minutes. Only an explicit click on the switch
@@ -221,8 +272,11 @@ default mode checks the active server and one eligible candidate at a time. Ever
 If a candidate fails the HTTPS control check, the router checks another
 candidate on the next eligible tick while keeping the download allowance.
 For a daily survey, also enable **Проверять все разрешённые серверы**.
-The router checks all eligible profiles in small groups and retests the winner
-against the active server. Both comparisons must clear the improvement thresholds.
+The router checks all eligible profiles in small groups. It uses the results
+to find the highest ranked candidate that clears the improvement thresholds
+on both the aggregate and the latest measurements. The report shows how many
+higher ranked candidates missed a threshold. Only this finalist and the active
+server are retested. A failed confirmation keeps the current server active.
 An excluded active profile suspends the survey. Downloads are limited to 1, 2 or
 4 MiB each, subject to the lower common download cap. With 26 eligible servers
 at 4 MiB per download, the daily maximum is 112 MiB excluding protocol overhead.
@@ -236,6 +290,61 @@ public IP address and country.
 Select an hour under **Окно планового автовыбора** to allow one planned
 switch attempt per router-local calendar day. The default is **В любое время**.
 Emergency recovery and deferred subscription updates have separate policies.
+
+Two optional rules use existing HTTPS control probes for planned selection.
+Both are off by default and require no extra downloads.
+
+- **Учитывать стабильность** requires at least 20 probes across three or
+  more hourly buckets in the last 168 hours. With eight or more probes across
+  three hours in the last 24 hours, the daily and weekly failure rates carry
+  equal weight. The penalty is capped at 50%. Missing probes
+  are ignored and servers with too little history receive no penalty. Both raw
+  and adjusted measurements must clear the configured improvement thresholds.
+- **Карантин нестабильных серверов** excludes a server from planned selection
+  for six hours after its third consecutive failed control probe within six hours.
+  Repeated episodes within a day of release extend the next quarantine to
+  12 hours and then 24 hours. The tier resets after one quiet day. Servers in
+  quarantine appear last in each group and can be hidden. The active server remains the baseline.
+  Monitoring and the full daily survey continue. Rebooting or changing Toolkit
+  settings or the applied profiles clears the in-memory quarantine.
+
+Manual choices and recommendations, emergency recovery and failback remain available.
+
+### Checking a decision
+
+Open **Почему выбран? → Решения за 7 дней** for the last scheduled decision
+per day and the change in median HTTPS latency after 15 minutes. Each side
+needs at least three recent control probes. The optional return policy
+(`verify_switch_enabled`, off by default) requires three degraded probes and
+two successful head-to-head confirmations inside the original scheduled hour.
+It reuses the finalists' speeds when applicable. It never schedules a second
+download or a second return. Manual selection, a hold, a configuration change,
+a confirmed outage or a restart cancels the observation.
+
+After a full manual run, **Сравнить результаты → Повторить топ-2** runs the
+currently checked tests for both finalists. The table uses only those new
+results.
+
+Open **Подробности** on a card or table row to repeat one measurement using
+the button next to its result. Click the pencil next to the server name.
+Use the checkmark or Enter to save, or the cross or Esc to cancel. Save an
+empty name to restore the subscription name. The checkbox at the bottom
+excludes this server from group tests. Both preferences are local to this browser.
+Click or tap outside the dialog to close it and discard any unsaved name.
+
+**Подробности → Проверить сайт** sends one HTTPS HEAD through that
+server. It cannot fall back to a direct connection. Both actions preserve the
+active selector. The top-level site cards still check the router's own path.
+
+### Telegram notifications
+
+Off by default. Over SSH, create `/etc/podkop-tools/telegram.json` as root
+with mode 0600 inside the private directory (0700). Set the JSON string field
+`token` and numeric `chat_id`. Keep credentials out of shell arguments and
+backups private. Enable **Уведомления в Telegram** in settings. Only fixed
+messages for outages, switches and subscription failures leave the router.
+Events from one job are combined, with a 15-minute cooldown per event and no
+retries on delivery failure.
 
 From a root shell, pass the exact `pending_version` from `task status` as the
 argument to `task apply-verified`. The command fetches and checks the approved
@@ -266,6 +375,19 @@ preserving cooldowns, settings, counters and availability history. Orphaned
 cancel markers are removed under the next exclusive task lock.
 
 ## Updates and diagnosis
+
+On **Серверы**, click a site card for a single check or **Проверить все** to check
+YouTube, Telegram Web, X, ChatGPT, Google, Instagram and Discord in sequence.
+Opening the dashboard sends no probes. The controls require write permission.
+**Фильтры и вид** opens the server filters, view options and sorting.
+
+The router resolves an IPv4 address using local DNS, then sends one HTTPS HEAD
+request without following redirects. The cards show time to first byte in
+milliseconds, excluding the separate DNS lookup. **Подробности проверки сайтов**
+shows the DNS result, HTTP status and any errors. Results stay in the page for
+up to five minutes and clear on an active server change. Checks leave server
+selection untouched. Browser DNS, a separate VPN, login and media playback can
+all affect access from a particular device.
 
 The addon does not run `apk update/upgrade`, pin official packages or patch their
 files. After updating Podkop/sing-box, recheck the operations you use; unknown

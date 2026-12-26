@@ -3,12 +3,26 @@
 set -eu
 case "$1" in
 list)
-    printf '%s\n' '{"source":{"url":"","urls":[]},"source_get":{},"status":{"token":""},"progress":{"token":""},"quality_direct":{"id":"","token":"","speed_bytes":0,"direct_bytes":0},"quality":{"id":"","token":"","speed_bytes":0,"upload":false,"extended":false},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{"token":""},"apply":{"version":""},"apply_prepared":{"version":"","token":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{},"history":{},"maintenance":{},"hold":{"id":"","hours":0},"reset_tests":{"confirm":false}}'
+    printf '%s\n' '{"source":{"url":"","urls":[]},"source_get":{},"status":{"token":""},"progress":{"token":""},"quality_direct":{"id":"","token":"","speed_bytes":0,"direct_bytes":0},"quality":{"id":"","token":"","speed_bytes":0,"upload":false,"extended":false},"statistics":{"id":"","period":""},"uptime":{"start":"","end":""},"best_latency_set":{"enabled":true},"seed":{},"fetch":{"token":""},"apply":{"version":""},"apply_prepared":{"version":"","token":""},"select":{"id":""},"speed":{"id":""},"latency":{"id":""},"service":{"id":""},"batch":{"ids":[],"kinds":[],"speed_bytes":0,"token":""},"cancel":{"token":""},"schedule":{},"history":{},"import_report":{"source":0},"site_check":{"site":""},"site_via":{"id":"","site":""},"maintenance":{},"hold":{"id":"","hours":0},"reset_tests":{"confirm":false}}'
     ;;
 call)
     case "$2" in
         history|maintenance)
             exec /usr/libexec/podkop-tools/task "$2" ;;
+        import_report)
+            source=$(jq -ser 'select(length == 1) | .[0].source | numbers | select(. >= 1 and . <= 8 and . == floor)' 2>/dev/null) || exit 2
+            exec /usr/libexec/podkop-tools/task import-report "$source" ;;
+        site_via)
+            request=$(jq -ser 'select(length == 1) | .[0] |
+                select(.id | type == "string" and length == 64 and
+                    (explode | all((. >= 48 and . <= 57) or (. >= 97 and . <= 102)))) |
+                select(.site | type == "string" and length > 0 and length <= 16 and
+                    (explode | all(. >= 97 and . <= 122))) | .id + ":" + .site' 2>/dev/null) || exit 2
+            exec /usr/libexec/podkop-tools/task site-via "${request%%:*}" "${request#*:}" ;;
+        site_check)
+            site=$(jq -ser 'select(length == 1) | .[0].site | strings |
+                select(length > 0 and length <= 16 and (explode | all(. >= 97 and . <= 122)))' 2>/dev/null) || exit 2
+            exec /usr/libexec/podkop-tools/task site-check "$site" ;;
         reset_tests)
             # LuCI may supply session metadata alongside the declared argument.
             jq -se 'length == 1 and .[0].confirm == true' >/dev/null 2>&1 || exit 2

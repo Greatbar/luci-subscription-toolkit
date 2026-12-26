@@ -4,7 +4,7 @@ import { uptime_event, uptime_snapshot, uptime_report } from '/usr/libexec/podko
 let count = 0;
 function assert(ok, msg) { if (!ok) die(msg); count++; }
 let day = int(time() / 86400), now = day * 86400 + 3600;
-let a = { id: sprintf('%064x', 1), name: 'First node' };
+let a = { id: sprintf('%064x', 1), name: 'First node https://example.invalid/private' };
 let b = { id: sprintf('%064x', 2), name: 'Second node' };
 let start = now - 600;
 uptime_event(a, start, true, 60);
@@ -14,6 +14,7 @@ uptime_event(b, start + 70, true, 60);
 let report = uptime_report('' + start, '' + now, now);
 let first = filter(report.rows, row => row.id == a.id)[0];
 let second = filter(report.rows, row => row.id == b.id)[0];
+assert(first.name == 'Server' && second.name == b.name, 'legacy_uptime_label_redacted');
 assert(first.used == 30 && first.up == 30, 'confirmed_switch_closes_previous_interval');
 assert(second.unknown == 30 && second.down == 10 && second.up == 90, 'measurement_and_confirmation_intervals');
 assert(second.used == 130 && report.untracked == 440, 'long_gap_is_not_attributed_to_last_node');

@@ -39,9 +39,13 @@ function lock() {
 function hours() {
     return sort(filter(fs.lsdir(DIR) ?? [], n => !!match(n, /^[0-9]+\.json$/)), (a, b) => int(a) - int(b));
 }
-function read(path) {
+function read(path, expected) {
     if (!safe(path, SHARD)) return null;
-    try { return json(fs.readfile(path, SHARD)); } catch (e) { return null; }
+    try {
+        let text = fs.readfile(path, SHARD);
+        if (expected != null && length(text) != expected) return null;
+        return json(text);
+    } catch (e) { return null; }
 }
 function valid_id(id) { return type(id) == 'string' && length(id) >= 1 && length(id) <= 128 && !!match(id, /^[a-zA-Z0-9_-]+$/); }
 function valid_dictionary(ids) {
@@ -63,15 +67,19 @@ function valid_order(order, ids) {
     }
     return length(order) == length(filter(ids, id => id != null));
 }
+function valid_row(r) {
+    if (type(r) != 'array' || length(r) != 8) return false;
+    for (let i, value in r) {
+        if ((i == 3 || i == 4) && value == null) continue;
+        let t = type(value);
+        if ((t != 'int' && t != 'double') || value < 0 || value > 1e15) return false;
+    }
+    return r[1] <= r[0] && r[7] <= r[1];
+}
 function valid_data(data, ids) {
     if (type(data) != 'object' || length(keys(data)) > 256) return false;
     for (let id, r in data) {
-        if (!match(id, /^[0-9]+$/) || '' + int(id) != id || int(id) >= 256 || (ids && !ids[int(id)]) || type(r) != 'array' || length(r) != 8) return false;
-        for (let i = 0; i < 8; i++) {
-            if ((i == 3 || i == 4) && r[i] == null) continue;
-            if ((type(r[i]) != 'int' && type(r[i]) != 'double') || r[i] < 0 || r[i] > 1e15) return false;
-        }
-        if (r[1] > r[0] || r[7] > r[1]) return false;
+        if (!match(id, /^[0-9]+$/) || '' + int(id) != id || int(id) >= 256 || (ids && !ids[int(id)]) || !valid_row(r)) return false;
     }
     return true;
 }
@@ -181,6 +189,68 @@ function history_query(id, period) {
     } catch (e) { q.truncated = true; }
     return q;
 }
+// Read each indexed hour once for all candidates. Gaps and switch-only rows
+// contribute no samples. A broken index must never favour a partial result.
+function week_counts(m, ids, end) {
+    if (type(m) != 'object' || !valid_dictionary(m.ids) || !valid_order(m.order, m.ids) ||
+        type(m.sizes) != 'object' || length(keys(m.sizes)) > 720 || type(m.bytes) != 'int') return {};
+    let bytes = 0, wanted = {}, by_slot = {}, totals = {};
+    for (let hour, size in m.sizes) {
+        if (!match(hour, /^(0|[1-9][0-9]*)$/) || type(size) != 'int' || size <= 0 || size > SHARD) return {};
+        bytes += size;
+    }
+    if (bytes != m.bytes || bytes > LIMIT - META_RESERVE) return {};
+    for (let id in ids) wanted[id] = true;
+    // Canonical decimal keys only, without re-parsing each slot per hour.
+    for (let i, id in m.ids) by_slot[i] = id;
+    for (let hour = max(0, end - 167); hour <= end; hour++) {
+        let size = m.sizes['' + hour];
+        if (!size) continue;
+        let data = read(DIR + '/' + hour + '.json', size);
+        if (type(data) != 'object' || length(keys(data)) > 256) return {};
+        for (let slot, row in data) {
+            let id = by_slot[slot];
+            if (!id || !valid_row(row) || type(row[0]) != 'int' || type(row[1]) != 'int') return {};
+            if (!wanted[id] || !row[0]) continue;
+            let t = totals[id] ??= { attempts:0, successes:0, hours:0 };
+            t.attempts += row[0]; t.successes += row[1]; t.hours++;
+            if (hour >= end - 23) {
+                let day = t.day ??= { attempts:0, successes:0, hours:0 };
+                day.attempts += row[0]; day.successes += row[1]; day.hours++;
+            }
+        }
+    }
+    return totals;
+}
+function history_week(ids, now) {
+    if (!valid_dictionary(ids) || !length(ids) || index(ids, null) >= 0 ||
+        type(now) != 'int' || now < 0 || now > time()) return {};
+    let guard, index_file;
+    try {
+        for (let path in [BASE, DIR]) {
+            let st = fs.lstat(path);
+            if (st?.type != 'directory' || st.uid != 0 || (st.mode & 077)) return {};
+        }
+        let lock_path = BASE + '/history.lock', path = DIR + '/meta';
+        if (!safe(lock_path, 64)) return {};
+        guard = fs.open(lock_path, 'r');
+        if (!guard) return {};
+        if (!guard.lock('sn') || !safe(path, SHARD)) { guard.close(); return {}; }
+        // Writers replace meta atomically. Pin its inode, but never hold the
+        // lock across the scan. Discard the result if a writer intervened.
+        let inode = fs.lstat(path).inode;
+        index_file = fs.open(path, 'r');
+        if (!index_file || !guard.lock('u')) die('history_busy');
+        let result = week_counts(json(index_file.read(SHARD)), ids, int(now / 3600));
+        if (!guard.lock('sn') || fs.lstat(path)?.inode !== inode) result = {};
+        guard.close(); index_file.close();
+        return result;
+    } catch (e) {
+        if (guard) guard.close();
+        if (index_file) index_file.close();
+        return {};
+    }
+}
 function history_snapshot(now) {
     let f, out;
     try {
@@ -287,4 +357,4 @@ function history_restore() {
         if (f) f.close(); return false;
     }
 }
-export { history_record, history_query, history_snapshot, history_restore };
+export { history_record, history_query, history_week, history_snapshot, history_restore };

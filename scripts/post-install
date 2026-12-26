@@ -3,7 +3,11 @@
 # Copyright (C) 2026 LuCI Subscription Toolkit contributors
 set -eu
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
-chmod 600 /etc/config/podkop_tools /etc/config/podkop_tools_subscription
+# Repeating chmod changes ctime and invalidates the quarantine even when the
+# protected settings survived an upgrade unchanged. Still enforce 0600 on error.
+for config in /etc/config/podkop_tools /etc/config/podkop_tools_subscription; do
+    ucode -e 'exit(require("fs").stat(ARGV[0])?.mode === 0600 ? 0 : 1)' "$config" || chmod 600 "$config"
+done
 # One-time v0.2 schedule migration; never changes enabled/apply policy or MAIN.
 if [ "$(uci -q get podkop_tools.main.policy_version)" != 2 ]; then
     uci set podkop_tools.main.health_minutes=1

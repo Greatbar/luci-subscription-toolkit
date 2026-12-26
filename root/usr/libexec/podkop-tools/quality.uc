@@ -3,12 +3,52 @@
 // one at a time. ICMP is a separate router observation, never a VLESS metric.
 import * as fs from 'fs';
 import { sample } from '/usr/libexec/podkop-tools/model.uc';
+import { nonnegative_measurement } from '/usr/libexec/podkop-tools/policy.uc';
 
 const JOB = '/tmp/podkop-tools/job';
 const CONFIG = JOB + '/quality.cfg', METRICS = JOB + '/quality.metrics';
 
 const NORMAL_MAX = 4194304, LONG_MAX = 8388608;
 export const DIRECT_BUDGET = 33554432;
+
+function survey_metric(item) {
+    if (!nonnegative_measurement(item?.delay) || !nonnegative_measurement(item?.mbps) || !item.mbps) return null;
+    let metric = { delay: item.delay, mbps: item.mbps };
+    if (item.short_sample === true) metric.short_sample = true;
+    return metric;
+}
+
+// Keep the worker's private context and all but the two finalists out of status.
+// Closing the window ends a pending survey, never a previously recorded decision.
+export function survey_report(survey, stale, interrupted) {
+    if (type(survey?.results) != 'object' || !match(survey.active_id ?? '', /^[a-f0-9]{64}$/) ||
+        (survey.winner_id != null && !match(survey.winner_id, /^[a-f0-9]{64}$/))) return null;
+    for (let key in ['start','at','total','cursor','improvement_ms','improvement_percent'])
+        if (type(survey[key]) != 'int' || survey[key] < 0) return null;
+    let compared = length(keys(survey.results));
+    if (survey.total > 128 || survey.cursor > survey.total || compared > survey.cursor) return null;
+    if (survey.quarantined != null && (type(survey.quarantined) != 'int' ||
+        survey.quarantined < 0 || survey.quarantined > survey.total)) return null;
+    if (survey.bypassed != null && (type(survey.bypassed) != 'int' ||
+        survey.bypassed < 0 || survey.bypassed > max(0, compared - 2))) return null;
+    for (let value in [survey.active_penalty_percent, survey.winner_penalty_percent])
+        if (value != null && (!nonnegative_measurement(value) || value > 50)) return null;
+    let reason = survey.reason ?? ((stale || interrupted) ? 'interrupted' : 'pending');
+    if (index(['pending','interrupted','unavailable','active_best','margin','unstable',
+        'confirmation_failed','unconfirmed','switched','switch_failed','quarantine','stability'],reason) < 0) return null;
+    let active = survey.results[survey.active_id], winner = survey.results[survey.winner_id];
+    return {
+        start: survey.start, at: survey.at, total: survey.total, done: survey.cursor, compared, reason, stale,
+        improvement_ms: survey.improvement_ms, improvement_percent: survey.improvement_percent,
+        quarantined: survey.quarantined, bypassed: survey.bypassed,
+        active_penalty_percent: survey.active_penalty_percent,
+        winner_penalty_percent: survey.winner_penalty_percent,
+        active_id: survey.active_id, winner_id: survey.winner_id,
+        active: survey_metric(active), winner: survey_metric(winner),
+        raw_active: survey_metric(active?.raw), raw_winner: survey_metric(winner?.raw),
+        confirm_active: survey_metric(survey.confirm_active), confirm_winner: survey_metric(survey.confirm_winner)
+    };
+};
 
 export function download_cap(limit, extended) {
     return extended ? min(3 * limit, LONG_MAX) : min(limit, NORMAL_MAX);

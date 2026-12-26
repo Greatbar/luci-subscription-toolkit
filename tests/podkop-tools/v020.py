@@ -64,6 +64,13 @@ def routing_contracts():
  observed_state.records[slow].delay=50;
  observed_state.at=now-60;observed_state.mono=monotime()-60;winner=null;check_active();
  observed_state.at=now-60;observed_state.mono=monotime()-60;check_active();checks.recheck_winner=winner;
+ // Without a challenger the weekly aggregate must still survive until the next health tick.
+ let last_week=null;
+ save=(path,value)=>{if(path==TMP+'/health-v2.json') last_week=value.weekly?.at;};
+ policy_config=()=>({best_latency:best,stability_enabled:true});
+ observed_state.records={};
+ observed_state.at=now-60;observed_state.mono=monotime()-60;check_active();
+ checks.cached=last_week!=null;
  best=true;winner=null;meta.preferred_id=fast;meta.reason='outage';
  observed_state.at=now-60;observed_state.mono=monotime()-60;observed_state.preferred_at=now;
  check_active();checks.refresh=refreshes;
@@ -74,6 +81,7 @@ def routing_contracts():
  check('recovery_never_appends_129th_profile',result['overflow']==0 and result['boundary']==128)
  check('first_slow_reserve_does_not_hide_eligible_fast_reserve',result['winner']=='latency-node3')
  check('fresh_recheck_rejection_allows_next_eligible_reserve',result['recheck_winner']=='latency-node3')
+ check('high_latency_without_candidate_saves_weekly_cache',result['cached'])
  check('reserve_refresh_runs_outside_selection_window',result['refresh']==1)
 
 def speed_selection_contracts():
@@ -238,8 +246,21 @@ def custom(state,start_exit,endpoint):
  l.task('restore');check('boot_completes_own_intent_without_new_preference',l.public()['preferred_id']==main)
  # Even after three recent non-emergency transitions, hard failure may use another reserve.
  state['mode']='valid';start_exit((14501,14503));l.task('select',main)
+ l.uci('podkop_tools.main.stability_enabled',1)
+ l.uci('podkop_tools.main.quarantine_enabled',1)
+ driver("""
+ let state=state_seed(), active=actual_selection(state), now=time();
+ for(let node in state.nodes) if(node.id!=active)
+     for(let age in [180,120,60]) record_quarantine(state,node.id,now-age,false);
+ print('{}');
+ """)
+ blocked={n['id'] for n in l.public()['nodes'] if (n.get('quarantine_until') or 0)>time.time()}
+ check('all_reserves_under_quarantine',blocked=={n['id'] for n in nodes if n['id']!=main})
  driver("let m=load(BASE+'/selection.json');m.transitions=[time()-3,time()-2,time()-1];m.last_switch=time();save(BASE+'/selection.json',m);print('{}');")
  prime(main);l.task('health');check('emergency_not_blocked_by_nonemergency_limit',l.public()['selected_id']!=main and l.public()['preferred_id']==main)
+ check('emergency_can_use_quarantined_reserve',l.public()['selected_id'] in blocked)
+ l.uci('podkop_tools.main.quarantine_enabled',0)
+ l.uci('podkop_tools.main.stability_enabled',0)
  # Provider rotates the preferred/current ID: update same ID before reserve.
  start_exit((14501,14503,14504));l.task('select',main)
  next(p for p in state['profiles'] if p['remarks']=='Латвия')['outbounds'][0]['settings']['vnext'][0]['port']=14504

@@ -26,7 +26,7 @@ export function main_profiles(config) {
     validate_tags(config);
     return map(group_members(config, 'main-out'), tag => {
         let nodes = filter(config.outbounds ?? [], o => o.tag == tag);
-        if (length(nodes) != 1 || nodes[0].type != 'vless') die('routing_changed');
+        if (length(nodes) != 1 || index(['vless','hysteria2'], nodes[0].type) < 0) die('routing_changed');
         return nodes[0];
     });
 };

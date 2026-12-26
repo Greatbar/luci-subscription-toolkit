@@ -261,6 +261,18 @@ activate_verified(accepted,current,target,'outage',pending);
     status=public()
     record('mixed_formats_stage_union_with_one_duplicate',version and status['pending_count']==5 and status['skipped']==1 and
            TOKEN not in json.dumps(status) and fingerprint()==before and pid()==old_pid)
+    def report(source):
+        response=dex('ubus','call','podkop-tools','import_report',json.dumps({'source':source})).stdout
+        assert TOKEN not in response and endpoint not in response and UUID not in response
+        return json.loads(response)
+    summary=status['import_summary']
+    details=report(2)
+    record('import_counts_cross_source_duplicates_without_leaking_profiles',
+           [(r['format'],r['total'],r['accepted']) for r in summary['sources']]==
+           [('json',3,3),('base64',2,1),('json',1,1)] and not summary['blocked'] and
+           details['revision']==summary['revision'] and details['rejected']==[
+             {'record':1,'outbound':None,'protocol':'vless','reason':'duplicate_connection'}] and
+           not report(4)['ok'] and 'rejected' not in json.dumps(summary))
     record('identical_save_and_invalid_urls_preserve_pending',save_sources({'urls':combined})['ok'] and
            not save_sources({'urls':[primary,secondary.replace('https:', 'http:', 1)]})['ok'] and
            not save_sources({'urls':[primary,primary]})['ok'] and stored()['urls']==combined and public()['pending_version']==version)
@@ -268,6 +280,7 @@ activate_verified(accepted,current,target,'outage',pending);
     failed=task('fetch',check=False)
     record('partial_failure_invalidates_pending_but_keeps_working_MAIN',failed['error']=='subscription_unavailable_or_invalid' and
            not public()['pending'] and fingerprint()==before and pid()==old_pid and public()['selected_id']==selected)
+    record('failed_download_clears_previous_import_report',not public()['import_summary'] and not report(2)['ok'])
     blocked=task('apply-prepared',version,check=False)
     record('partial_failure_blocks_prepared_apply',not blocked['ok'] and fingerprint()==before and pid()==old_pid and public()['count']==3)
     assert save_sources({'urls':combined})['ok']
@@ -279,7 +292,58 @@ activate_verified(accepted,current,target,'outage',pending);
            not any(updated.get(key) for key in ('fetch_error','fetch_stage_error','last_apply_error','last_apply_attempt',
                                                'apply_blocked_reason','apply_trigger','skipped','downloaded_count')) and
            stored()['urls']==[primary,third] and fingerprint()==before and pid()==old_pid)
+    good_third=state['extra_sources']['/sub-third']
+    state['extra_sources']['/sub-third']=[{'remarks':TOKEN,'outbounds':[
+        {'protocol':'hysteria','settings':{'version':2}}, {'protocol':TOKEN}]}]
+    requests=sum(state['counts'].values())
+    blocked=task('fetch',check=False)
+    record('incompatible_source_does_not_exhaust_fallback_budget',sum(state['counts'].values())==requests+2)
+    rejected=report(2)
+    view=public()
+    record('incompatible_source_explains_block_and_preserves_MAIN',
+           blocked.get('error')=='subscription_incompatible' and view['import_summary']['blocked'] and
+           not view['pending'] and view['import_summary']['sources'][1]['accepted']==0 and
+           [row['protocol'] for row in rejected['rejected']]==['hysteria2','other'] and
+           TOKEN not in json.dumps(view) and pid()==old_pid and fingerprint()==before and view['selected_id']==selected)
+    # Reproduce an Xray JSON feed plus a Base64 feed, without any real endpoints.
+    main=copy.deepcopy(good)
+    host=main[0]['outbounds'][0]['settings']['vnext'][0]['address']
+    fragment={'tcp':[{'type':'fragment','settings':{'packets':'tlshello','length':'50-150','interval':'10-20'}}]}
+    main[0]['outbounds'][0].setdefault('streamSettings',{})['finalmask']=fragment
+    for i in range(9):
+        main.append({'remarks':f'flat-{i}', 'outbounds':[{'protocol':'vless',
+            'settings':{'address':host,'port':15100+i,'id':UUID,'encryption':'none'},
+            'streamSettings':{'network':'raw'}}]})
+    main.append({'remarks':TOKEN,'outbounds':[{'protocol':'hysteria','settings':{'version':2}}]})
+    links=[]
+    for i in range(25):
+        encryption='none' if i < 21 else 'fixture'
+        extra='&fm=fixture' if 15 <= i < 21 or i == 24 else ''
+        links.append(f'vless://{UUID}@{host}:{15200+i}?type=tcp&encryption={encryption}{extra}#link-{i}')
+    state['profiles']=main
+    state['extra_sources']['/sub-third']=base64.b64encode('\n'.join(links).encode())
+    task('fetch')
+    view=public()
+    summary=view['import_summary']
+    rejected=report(2)
+    record('all_38_records_accounted_for_without_activation',
+           [(r['total'],r['accepted']) for r in summary['sources']]==[(13,12),(25,15)] and
+           [r['without_fragment'] for r in summary['sources']]==[1,0] and
+           summary['sources'][1]['reasons']=={'vless_fm':6,'unsupported_vless_encryption':3,'vless_encryption_fm':1} and
+           report(1)['rejected'][0]['protocol']=='hysteria2' and len(rejected['rejected'])==10 and
+           view['pending_count']==27 and view['skipped']==11 and view['pending_confirmable'] and
+           not summary['blocked'] and TOKEN not in json.dumps(view) and
+           view['count']==len(good) and fingerprint()==before and pid()==old_pid)
+    state['extra_sources']['/sub-third']=[copy.deepcopy(main[0])]
+    task('fetch',check=False)
+    other=public()['import_summary']
+    record('known_fragment_kept_only_for_its_own_subscription',
+           other['blocked'] and other['sources'][1]['reasons']=={'vless_fm':1} and
+           other['sources'][1]['without_fragment']==0 and fingerprint()==before and pid()==old_pid)
+    state['profiles']=good
+    state['extra_sources']['/sub-third']=good_third
     assert save_sources({'urls':combined})['ok']
+    record('changed_sources_drop_import_details',not public()['import_summary'] and not report(2)['ok'])
     state['extra_sources']['/sub-extra']=[copy.deepcopy(state['extra_sources']['/sub-third'][0])]
     profile=state['extra_sources']['/sub-extra'][0]
     profile['remarks']='/sub-extra'
@@ -306,6 +370,47 @@ activate_verified(accepted,current,target,'outage',pending);
 def pid():return dex('pgrep','-f',r'^/usr/bin/sing-box run -c /etc/sing-box/config.json').stdout.strip()
 def fingerprint():return dex('sha256sum','/etc/config/podkop','/etc/sing-box/config.json').stdout
 
+def mixed_profiles(state, server, start_exit):
+    # Real stock Podkop generation, TLS/QUIC loopback and rollback. The
+    # example password is generated for one test and never printed.
+    secret = os.urandom(18).hex()
+    start_exit([14501,14502,14503], secret)
+    original = public()['selected_id']
+    state['profiles'].append({'remarks':'QUIC test','outbounds':[{
+        'protocol':'hysteria','settings':{'version':2,'address':server,'port':19443},
+        'streamSettings':{'network':'hysteria','security':'tls','tlsSettings':{'serverName':server},
+                          'hysteriaSettings':{'version':2,'auth':secret}}}]})
+    before, initial_pid = fingerprint(), pid()
+    task('fetch')
+    preview = public()
+    record('mixed_subscription_stages_four_native_nodes',
+           preview['pending_count'] == 4 and not preview.get('fetch_stage_error') and
+           secret not in json.dumps(preview) and fingerprint()==before and pid()==initial_pid)
+    task('apply')
+    status = public()
+    node = next(n for n in status['nodes'] if n['name']=='QUIC test')
+    live = json.loads(dex('cat','/etc/sing-box/config.json').stdout)
+    outbound = next(o for o in live['outbounds'] if o['type']=='hysteria2')
+    record('native_hysteria_preserves_credentials_and_tls',
+           outbound['password']==secret and outbound['tls']=={'enabled':True,'server_name':server} and
+           secret not in json.dumps(status) and status['selected_id']==original)
+    stable, running = fingerprint(), pid()
+    task('latency',node['id'])
+    sample = next(n['test'] for n in public()['nodes'] if n['id']==node['id'])
+    record('isolated_quic_latency_preserves_main', sample.get('latency') is not None and
+           not sample.get('latency_error') and stable==fingerprint() and running==pid())
+    task('select',node['id'])
+    task('health')
+    check = public()
+    record('mixed_selector_control_selected', check['selected_id']==node['id'])
+    record('mixed_selector_control_privacy', secret not in json.dumps(check))
+    record('mixed_selector_no_reload', stable==fingerprint() and running==pid())
+    record('mixed_selector_control_reaches_endpoint', check['control']['ok'])
+    task('select',original)
+    task('rollback')
+    record('mixed_selector_rolls_back_to_vless', public()['selected_id']==original and
+           public()['count']==3 and secret not in dex('cat','/etc/config/podkop').stdout)
+
 def performance_scenarios(endpoint):
     backend = '/usr/libexec/podkop-tools/backend.uc'
     budget = '/tmp/podkop-tools/auto-speed.json'
@@ -318,6 +423,11 @@ def performance_scenarios(endpoint):
     draft_requested = '/tmp/fixture-performance-draft-requested'
     close_result = '/tmp/fixture-performance-close'
     settings_change = '/tmp/fixture-performance-settings-change'
+    seed = '/tmp/fixture-performance-policy.uc'
+    quarantine = '/tmp/podkop-tools/quarantine.json'
+    statistics = '/usr/libexec/podkop-tools/statistics.uc'
+    isolated_statistics = '/tmp/fixture-performance-statistics.uc'
+    history = '/tmp/fixture-performance-history'
     original = dex('cat', backend).stdout
     # Keep real VLESS transport, the HTTPS response checks, speed sampling and
     # selector writes. Remove timing noise from the local network fixture.
@@ -342,7 +452,8 @@ get_through = function(outbound, url, file, seconds, cap) {
     if (outbound.server_port == 14501 && fs.stat('/tmp/fixture-performance-failure'))
         response.metrics.http_code = 503;
     if (response.code == 0 && +response.metrics.http_code == 200) {
-        let rate = outbound.server_port == 14502 ? 10 : fs.stat('/tmp/fixture-performance-close') ? 11.5 : 150;
+        let rate = outbound.server_port == 14502 ? 10 : outbound.server_port == 14503 ? 50 :
+            +(fs.readfile('/tmp/fixture-performance-close') ?? '150');
         response.metrics.time_total = +response.metrics.time_starttransfer +
             +response.metrics.size_download * 8.0 / (rate * 1000000.0);
         if (outbound.server_port == 14501 && fs.stat('/tmp/fixture-performance-settings-change')) {
@@ -379,7 +490,9 @@ let command = ARGV[0]''', 1)
 
     def allow_next_comparison():
         cooldown = json.loads(dex('cat', budget).stdout)
-        cooldown['at'] -= 1801
+        # /proc/uptime has centisecond precision. Keep this synthetic timestamp
+        # exactly representable after the ucode JSON round trip across 2**18.
+        cooldown['at'] = round(cooldown['at'] - 1801, 2)
         write(budget, json.dumps(cooldown))
 
     def bandwidth_attempt_at():
@@ -393,6 +506,29 @@ let command = ARGV[0]''', 1)
         meta.update(last_switch=int(time.time()) - 601, transitions=[])
         meta.pop('auto_select_day', None)
         write(journal, json.dumps(meta))
+
+    def expire_probe_cooldown():
+        results = json.loads(dex('cat','/tmp/podkop-tools/tests.json').stdout)
+        for test in results.values():
+            if 'speed_started_at' in test:
+                test['speed_started_at'] -= 61
+        write('/tmp/podkop-tools/tests.json', json.dumps(results))
+
+    def run_survey():
+        clear_survey_limits()
+        dex('rm', '-f', trace, survey_day)
+        assert task('health')['ok']
+        expire_probe_cooldown()
+        next_health()
+        assert fingerprint() == before and pid() == old_pid
+        return public()
+
+    def policy_survey():
+        status = run_survey()
+        assert status['selected_id'] == status['preferred_id'] == active
+        assert sorted(dex('cat', trace).stdout.splitlines()) == pair
+        assert status['survey']['done'] == status['survey']['total'] == 2
+        return status
 
     try:
         write(backend, compared)
@@ -448,7 +584,7 @@ let command = ARGV[0]''', 1)
                bandwidth_attempt_at() == previous_attempt and dex('cat', trace).stdout == first_downloads and
                public().get('auto_speed', {}).get('reason') == 'candidate_https_failed')
         dex('rm', '-f', control_fail)
-        write(close_result, '1')
+        write(close_result, '11.5')
         next_health()
         close_downloads = dex('cat', trace).stdout[len(first_downloads):].splitlines()
         record('auto_speed_small_improvement_does_not_switch',
@@ -509,13 +645,20 @@ let command = ARGV[0]''', 1)
         pair = ['14501 4194304', '14502 4194304']
         record('nightly_survey_measures_every_eligible_server_before_switching',
                sorted(dex('cat', trace).stdout.splitlines()) == pair and public()['selected_id'] == active)
+        interim = public()['survey']
+        record('nightly_survey_reports_progress_without_a_premature_winner',
+               interim['reason'] == 'pending' and interim['active_id'] == active and interim['winner_id'] is None and
+               interim['done'] == interim['total'] == interim['compared'] == 2 and not interim['stale'])
+        survey_file='/tmp/podkop-tools/survey.json'
+        partial=dex('cat',survey_file).stdout
+        write(survey_file,json.dumps({**json.loads(partial),'active_id':candidate}))
+        interrupted=public()
+        record('interrupted_survey_has_consistent_summary_and_progress',
+               interrupted['survey']['reason']=='interrupted' and interrupted['auto_speed']['reason']=='survey_interrupted')
+        write(survey_file,partial)
         next_health()
         record('nightly_survey_obeys_per_server_download_cooldown', sorted(dex('cat', trace).stdout.splitlines()) == pair)
-        results = json.loads(dex('cat','/tmp/podkop-tools/tests.json').stdout)
-        for test in results.values():
-            if 'speed_started_at' in test:
-                test['speed_started_at'] -= 61
-        write('/tmp/podkop-tools/tests.json', json.dumps(results))
+        expire_probe_cooldown()
         next_health()
         downloads = dex('cat', trace).stdout.splitlines()
         status = public()
@@ -523,15 +666,108 @@ let command = ARGV[0]''', 1)
                sorted(downloads[2:]) == pair and status['selected_id'] == status['preferred_id'] == candidate and
                status['selection_origin'] == 'best_latency' and fingerprint() == before and pid() == old_pid and
                endpoint not in json.dumps(status) and UUID not in json.dumps(status))
+        report = status['survey']
+        record('nightly_survey_explains_confirmation_after_window_consumed',
+               report['reason'] == 'switched' and not report['stale'] and report['active_id'] == active and
+               report['winner_id'] == candidate and report['improvement_percent'] == 20 and
+               report['active']['delay'] == 200 and report['winner']['delay'] == 300 and
+               report['confirm_active']['mbps'] < report['confirm_winner']['mbps'] and
+               report['confirm_winner']['short_sample'] is True and
+               report['start'] <= report['at'] and 'context' not in report and 'results' not in report)
+        decision = status['decisions'][0]
+        record('nightly_history_stores_confirmed_switch', decision['reason'] == 'switched' and
+               decision['active_id'] == active and decision['winner_id'] == candidate and
+               decision['switched'] and decision['assessment'] in ('pending', 'insufficient'))
+        uci('podkop_tools.main.improvement_percent', 21)
+        record('nightly_survey_marks_previous_policy_stale', public()['survey']['stale'])
+        uci('podkop_tools.main.improvement_percent', 20)
         clear_survey_limits()
+        assert public()['survey'] is None
         assert dex('test', '-s', survey_day).returncode == 0
         task('health')
         record('nightly_survey_daily_budget_survives_cache_cleanup',
                dex('cat', trace).stdout.splitlines() == downloads and public()['selected_id'] == candidate)
+        defaults = public()['policy']
+        record('optional_ranking_policies_default_off',
+               not defaults['quarantine_enabled'] and not defaults['stability_enabled'])
+        task('select', active)
+        uci('podkop_tools.main.auto_select_hour', int(dex('date', '+%H').stdout))
+        uci('podkop_tools.main.quarantine_enabled', 1)
+        write(seed, original.split('let command = ARGV[0]', 1)[0] + """
+let state = load(BASE + '/state.json'), now = time();
+for (let seconds in [180, 120, 60]) record_quarantine(state, ARGV[0], now - seconds, false);
+print(now - 60 + 6 * 3600);
+""")
+        until = int(dex('ucode', seed, candidate).stdout)
+        status = policy_survey()
+        reserve = next(n for n in status['nodes'] if n['id'] == candidate)
+        record('nightly_survey_measures_but_does_not_select_quarantined_reserve',
+               status['survey']['reason'] == 'quarantine' and status['survey']['quarantined'] == 1 and
+               reserve['quarantine_until'] == until and until > time.time())
+        assert task('select', candidate)['ok']
+        record('manual_selection_allows_quarantined_reserve', public()['selected_id'] == candidate)
+
+        # Isolate the actual hourly store from all observations in earlier scenarios.
+        task('select', active)
+        uci('podkop_tools.main.quarantine_enabled', 0)
+        uci('podkop_tools.main.stability_enabled', 1)
+        uci('podkop_tools.main.improvement_percent', 60)
+        module = dex('cat', statistics).stdout.replace("BASE + '/history'", repr(history), 1)
+        assert repr(history) in module and statistics in compared
+        write(isolated_statistics, module)
+        write(backend, compared.replace(statistics, isolated_statistics))
+        write(seed, f"import {{ history_record }} from '{isolated_statistics}';\n" + """
+let now = time();
+for (let i = 0; i < 20; i++)
+    if (!history_record(ARGV[0], now - (1 + i % 3) * 3600 - i, false, null, null)) die('history_seed');
+""")
+        dex('ucode', seed, candidate)
+        report = policy_survey()['survey']
+        record('nightly_survey_requires_threshold_after_weekly_stability_penalty',
+               report['reason'] == 'stability' and report['winner_id'] == candidate and
+               report['improvement_percent'] == 60 and report['winner_penalty_percent'] == 50)
+        # The unadjusted winner is faster, but its adjusted time exceeds the active one.
+        uci('podkop_tools.main.improvement_percent', 20)
+        uci('podkop_tools.main.quarantine_enabled', 1)
+        write(close_result, '20')
+        report = policy_survey()['survey']
+        # Body time is rounded to whole microseconds, so compare the actual
+        # transfer times rather than assuming exact floating point rates.
+        def transfer_ms(item):
+            return item['delay'] + 8 * 1024 * 1024 / (1000 * item['mbps'])
+        record('nightly_survey_shows_displaced_challenger_and_its_penalty',
+               report['reason'] == 'stability' and report['quarantined'] == 0 and
+               report['winner_id'] == candidate and report['winner_penalty_percent'] == 50 and
+               transfer_ms(report['winner']) < 0.8 * transfer_ms(report['active']) and
+               transfer_ms(report['winner']) * 1.5 > transfer_ms(report['active']))
+
+        # Both Latvia and Sweden now have a 50% penalty. Germany leads on
+        # adjusted time (468 vs 534 ms) but misses the raw 60% cutoff (416 ms).
+        # Only Sweden clears both thresholds and merits a confirmation.
+        dex('uci', 'delete', 'podkop_tools.main.automatic_excluded_ids')
+        uci('podkop_tools.main.quarantine_enabled', 0)
+        uci('podkop_tools.main.improvement_percent', 60)
+        uci('podkop_tools.main.auto_select_hour', int(dex('date', '+%H').stdout))
+        dex('rm', '-f', close_result)
+        dex('ucode', seed, active)
+        status = run_survey()
+        report = status['survey']
+        downloads = dex('cat', trace).stdout.splitlines()
+        record('nightly_survey_skips_adjusted_leader_that_misses_raw_threshold',
+               sorted(downloads[:3]) == pair + ['14503 4194304'] and sorted(downloads[3:]) == pair and
+               report['done'] == report['total'] == report['compared'] == 3 and
+               report['reason'] == 'switched' and report['bypassed'] == 1 and
+               report['active_penalty_percent'] == report['winner_penalty_percent'] == 50 and
+               report['active_id'] == active and report['winner_id'] == candidate and
+               transfer_ms(report['confirm_winner']) < 0.4 * transfer_ms(report['confirm_active']) and
+               status['selected_id'] == status['preferred_id'] == candidate and
+               status['selection_origin'] == 'best_latency')
+        task('select', active)
     finally:
         write(backend, original)
         dex('rm', '-f', trace, fail, control_fail, draft_requested, close_result, settings_change,
-            survey_day, *survey_cache)
+            survey_day, *survey_cache, quarantine, seed, isolated_statistics)
+        dex('rm', '-rf', history)
 
 def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
     before, initial_pid, status = fingerprint(), pid(), public()
@@ -551,6 +787,23 @@ def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
         assert TOKEN not in response and endpoint not in response, 'private data in diagnostic RPC'
         return json.loads(response)
 
+    acl = json.loads(dex('cat', '/usr/share/rpcd/acl.d/luci-app-subscription-toolkit.json').stdout)['luci-app-podkop-tools']
+    read, write_methods = (acl[role]['ubus']['podkop-tools'] for role in ('read', 'write'))
+    record('site_check_write_acl', 'site_check' in write_methods and 'site_check' not in read and 'import_report' in read)
+    record('site_via_write_acl', 'site_via' in write_methods and 'site_via' not in read)
+    assert rpc('site_via', {'site':'unknown','id':active}) == {'ok':False, 'error':'invalid_site'}
+    assert rpc('site_via', {'site':'youtube','id':'0'*64}) == {'ok':False, 'error':'unknown_node'}
+    via = rpc('site_via', {'site':'youtube','id':active})
+    record('isolated_site_failure_keeps_selector', via['ok'] and via['error'] and 'dns' not in via and
+           via['delay_ms'] is None and public()['selected_id'] == active and pid() == initial_pid and fingerprint() == before)
+    assert rpc('site_check', {'site':'unknown'}) == {'ok':False, 'error':'invalid_site'}
+    # The isolated lab has no public DNS. Its only A fixture is TEST-NET-3.
+    for key in ('x', 'google'):
+        site = rpc('site_check', {'site':key})
+        record('site_rpc_no_public_destination_' + key, site['ok'] and site['site'] == key and site['delay_ms'] is None and
+               site['error'] in ('dns_failed','address_blocked') and site['curl_code'] is None and
+               site['http_status'] is None and public()['selected_id'] == active and pid() == initial_pid and fingerprint() == before)
+
     marker = '/tmp/podkop-tools/cancel-' + os.urandom(32).hex()
     write(marker, '')
     write(marker + '.other', 'keep')
@@ -565,7 +818,11 @@ def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
     record('expired_hold', not public().get('hold'))
     assert rpc('hold', {'id': active, 'hours': 3})['ok']
     assert rpc('hold', {'id': active, 'hours': 0})['ok'] and not public().get('hold')
-    for method, params in [('hold', dict(id=active, hours=2)), ('reset_tests', dict(confirm=False)),
+    for method, params in [('site_check', dict(site='x\n')), ('site_check', dict(site='host/path')),
+                           ('site_via', dict(id=active,site='x\n')), ('site_via', dict(id=active+'\n',site='x')),
+                           ('import_report', dict(source=0)), ('import_report', dict(source=9)),
+                           ('import_report', dict(source='1')), ('import_report', dict(source=1.5)),
+                           ('hold', dict(id=active, hours=2)), ('reset_tests', dict(confirm=False)),
                            ('reset_tests', dict(confirm='true')), ('reset_tests', {})]:
         rejected = subprocess.run(
             ['docker','exec','-i',MAIN,'/usr/libexec/rpcd/podkop-tools','call',method],
@@ -776,6 +1033,9 @@ def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
         dex('rm','-f',waiting)
     record('batch_distinguishes_unreachable_profile', counts(receipt) == (1, 1, 0, 0))
     mixed = batch([active, down['id']], ['speed', 'service', 'latency'])
+    pair = mixed['pair']
+    record('pair_uses_only_fresh_successes', set(pair) == {active} and pair[active]['mbps'] > 0 and
+           pair[active]['delay'] >= 0 and pair[active]['service_ok'] and 'short_sample' in pair[active])
     inaccessible = next(n['test'] for n in public()['nodes'] if n['id'] == down['id'])
     record('batch_skips_speed_only_after_two_transport_failures',
            counts(mixed) == (3, 2, 1, 0) and mixed['done'] == 2 and
@@ -1000,22 +1260,38 @@ let command = ARGV[0]""",1)
             task('restore')
             record('boot_preserves_an_explicitly_selected_excluded_profile',public()['selected_id']==sweden)
             task('select',selected)
+            journal='/etc/podkop-tools/selection.json'
+            meta=read(journal)
+            status=public()
+            record('status_reports_confirmed_manual_selection_time',
+                   status['last_switch_reason']=='selected' and status['last_switch_at']==meta['last_switch']>0)
+            try:
+                for invalid in (0, str(meta['last_switch']), int(time.time())+3600):
+                    write(journal,json.dumps(dict(meta,last_switch=invalid)))
+                    assert public()['last_switch_at'] is None
+                write(journal,json.dumps(dict(meta,reason='boot_adopted_unknown')))
+                record('status_omits_unknown_selection_time',public()['last_switch_at'] is None)
+            finally:
+                write(journal,json.dumps(meta))
             prefix=original.split('let command = ARGV',1)[0]
             cold_default='/tmp/fixture-cold-default.uc'
             write(cold_default,prefix+"\napi('/proxies/main-out','PUT',{name:'main-1-out'});\n")
             try:
                 dex('mkdir','-p','/tmp/podkop-tools/job')
                 dex('ucode',cold_default)
-                assert public()['selected_id']==sweden
+                status=public()
+                record('status_hides_previous_selection_before_reconciliation',
+                       status['selected_id']==sweden and status['preferred_id']==selected and
+                       status['last_switch_reason'] is None and status['last_switch_at'] is None and read(journal)==meta)
                 task('health')
                 status=public()
                 record('health_respects_excluded_native_manual_choice_in_observed_runtime',
                        status['selected_id']==sweden and status['preferred_id']==sweden and status['selection_origin']=='external' and
+                       status['last_switch_reason']=='external' and status['last_switch_at']==read(journal)['last_switch'] and
                        fingerprint()==before and pid()==old_pid)
                 task('select',selected)
                 dex('mkdir','-p','/tmp/podkop-tools/job')
                 dex('ucode',cold_default)
-                journal='/etc/podkop-tools/selection.json'
                 meta=read(journal)
                 assert meta.pop('runtime_instance')
                 write(journal,json.dumps(meta))
@@ -1309,10 +1585,16 @@ def main():
     exit_ip='127.0.0.1' if shared else command(['docker','inspect',EXIT,'--format','{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}']).stdout.strip()
     binary=SOURCES/'sing-box-1.14.2-linux-amd64-musl/sing-box'
     cp(binary,'/usr/bin/sing-box',EXIT)
-    def start_exit(ports):
+    def start_exit(ports, hy2=None):
         command(['docker','exec',EXIT,'killall','sing-box'],check=False)
         config={'log':{'disabled':True},'inbounds':[{'type':'vless','tag':'vless-'+str(p),'listen':'0.0.0.0','listen_port':p,'users':[{'uuid':UUID}]} for p in ports],
                 'outbounds':[{'type':'direct','tag':'direct',**({'inet4_bind_address':'127.0.0.2'} if shared else {})}], 'route':{'final':'direct'}}
+        if hy2:
+            cp(cert,'/tmp/test.crt',EXIT)
+            cp(LAB/'fixture.key','/tmp/test.key',EXIT)
+            config['inbounds'].append(dict(type='hysteria2',tag='quic',listen=exit_ip,listen_port=19443,
+                users=[dict(name='test',password=hy2)],
+                tls=dict(enabled=True,certificate_path='/tmp/test.crt',key_path='/tmp/test.key')))
         write('/tmp/exit.json',json.dumps(config),EXIT)
         command(['docker','exec',EXIT,'/usr/bin/sing-box','check','-c','/tmp/exit.json'])
         command(['docker','exec','-d',EXIT,'/usr/bin/sing-box','run','-c','/tmp/exit.json']);time.sleep(.3)
@@ -1322,9 +1604,13 @@ def main():
     state={'profiles':profiles(),'mode':'valid','direct':True,'counts':{},'service_mode':'ok'}
     cert,key=LAB/'fixture.crt',LAB/'fixture.key'
     if not shared: command(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),'-days','1',
-             '-subj','/CN=podkop-tools-test','-addext','subjectAltName=IP:'+gateway])
+             '-subj','/CN=podkop-tools-test','-addext','subjectAltName=IP:'+gateway+',IP:'+exit_ip])
     key.chmod(0o600)
     class Handler(http.server.BaseHTTPRequestHandler):
+        # A QUIC stream can be cancelled by the peer immediately after an
+        # HTTP/1.0 HEAD. Use a persistent HTTP/1.1 connection in this fixture
+        # so the control client reads the complete response before teardown.
+        protocol_version = 'HTTP/1.1' if '--profiles' in sys.argv else 'HTTP/1.0'
         def log_message(self,*args):pass
         def do_HEAD(self):
             if self.path.startswith('/hang'):time.sleep(20)
@@ -1347,7 +1633,9 @@ def main():
                 profiles=extra_sources[path]
                 if profiles is None:
                     self.send_response(503);self.end_headers();return
-                if path == '/sub-extra':
+                if isinstance(profiles,bytes):
+                    body=profiles
+                elif path == '/sub-extra':
                     links=[]
                     for profile in profiles:
                         peer=profile['outbounds'][0]['settings']['vnext'][0]
@@ -1465,6 +1753,9 @@ def main():
         uci('podkop_tools.main.bootstrap_dns',gateway);uci('podkop_tools.main.bootstrap_port',dns_port)
         task('seed');initial_pid=pid();initial_hash=fingerprint()
         record('native_stock_MAIN_seeded',public()['count']==len(pairs))
+        if '--profiles' in sys.argv:
+            mixed_profiles(state,exit_ip,start_exit)
+            return
         if '--diagnostics' in sys.argv:
             # The next suite reuses this container and depends on the package's
             # normal 4 MiB cap. Never leak our smaller cap or POST receiver.

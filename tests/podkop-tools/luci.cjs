@@ -6,14 +6,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '../../htdocs/luci-static/resources/view/podkop-tools');
 function E(tag, attrs={}, children=[]) {
-  return {tag,attrs,textNodes:Array.isArray(children),children:Array.isArray(children)?children:[children],disabled:!!attrs.disabled};
+  const node={tag,attrs,textNodes:Array.isArray(children),children:Array.isArray(children)?children:[children],disabled:!!attrs.disabled,
+    setAttribute(k,v){this.attrs[k]=String(v);}};
+  if(tag==='dialog')Object.assign(node,{showModal(){this.open=true;},close(){this.open=false;attrs.close();}});
+  return node;
 }
 function walk(n) { return !n || typeof n !== 'object' ? [] : [n,...n.children.flatMap(walk)]; }
 function text(n) { return n == null ? '' : typeof n !== 'object' ? String(n) : n.children.map(text).join(' '); }
 function button(n,label) { return walk(n).find(n=>n.tag==='button' && text(n)===label); }
 function openInfo(card) {
-  const panel=walk(card).find(n=>n.tag==='details');
-  panel.attrs.toggle({target:{open:true}});
+  const trigger=walk(card).find(n=>n.tag==='button'&&text(n).trim()==='Подробности');
+  assert.equal(trigger?.attrs['aria-haspopup'],'dialog','details should not expand the server grid');
+  const panel=trigger.attrs.click();
+  assert.ok(panel.open && panel.tag==='dialog');
   return panel;
 }
 function env(write=true,localStorage) {
@@ -25,6 +30,10 @@ function env(write=true,localStorage) {
     if(['latency','service','speed'].includes(spec.method)) {state.measurement={sequence:(state.measurement?.sequence||0)+1,id:args[0],kind:spec.method,ok:args[0]!==state.failId||!!state.failKind&&spec.method!==state.failKind,error:'router_busy'};if(spec.method==='speed'){state.speed_next_at=clock/1000+60;state.nodes.find(n=>n.id===args[0]).test.speed_next_at=state.speed_next_at;}}
     if(spec.method==='batch') { const [ids,kinds,cap,token]=args; state.batch={token,state:'finished',done:ids.length,total:ids.length,errors:state.failId?{[state.failId]:{latency:'router_busy'}}:{}}; }
     if(spec.method==='fetch'&&hooks.fetch)return hooks.fetch(...args);
+    if(spec.method==='statistics'&&hooks.stats)return hooks.stats(...args);
+    if(spec.method==='import_report')return hooks.report(...args);
+    if(spec.method==='site_check')return hooks.site(...args);
+    if(spec.method==='site_via')return hooks.via(...args);
     if(spec.method==='history')return hooks.history?.() ?? {ok:true,preview_version:state.pending_version,
       preview:{added:['Новый узел'],removed:['Старый узел'],changed:[]}};
     if(spec.method==='progress'&&hooks.progress)return hooks.progress(...args);
@@ -41,24 +50,398 @@ function env(write=true,localStorage) {
     Map:class {section(){return {option(type,name){const o={name,type,values:[],value(k,v){this.values.push([k,v]);},load(){return hooks.uci?.[name];},depends(){}};options.push(o);return o;}};} render(){return E('form');}}};
   const args={E,localStorage,view:{extend:x=>x},dom:{content:(n,c)=>{n.children=Array.isArray(c)?c:[c];if(hooks.content)hooks.content(n);}},rpc,poll:{add:f=>polls.push(f)},
     ui:{showModal:(title,children)=>{modal.tree=E('div',{},children);},hideModal:()=>{modal.tree=null;},addNotification(_,node){modal.notification=text(node);}},
-    setTimeout:(resolve,ms)=>{clock+=ms;resolve();},Date:class extends Date {static now(){return clock;}},L:{hasViewPermission:()=>write},document:{addEventListener(){}},form};
+    setTimeout:(resolve,ms)=>{clock+=ms;resolve();},Date:class extends Date {static now(){return clock;}},L:{hasViewPermission:()=>write},
+    document:{addEventListener(){},createElementNS(ns,tag){return Object.assign(E(tag),{
+      setAttribute(k,v){this.attrs[k]=v;}, appendChild(el){this.children.push(el);}
+    });}},form};
   function load(name){return new Function(...Object.keys(args),fs.readFileSync(path.join(root,name+'.js'),'utf8'))(...Object.values(args));}
   return {requests,polls,modal,options,state,load,hooks};
 }
+async function decisionHistory(){
+  const h=env(false),view=h.load('dashboard'),[current,prior]=h.state.nodes;
+  const removed='f'.repeat(64),at=1700000000;
+  prior.name='Резерв';
+  h.state.decisions=[];
+  const tree=view.render(await view.load());
+  const show=async()=>{
+    await button(tree,'Почему выбран?').attrs.click();
+    return text(h.modal.tree);
+  };
+  assert.match(await show(),/За 7 дней решений пока нет/);
+  h.state.decisions=[
+    {at,active_id:prior.id,winner_id:current.id,reason:'switched',switched:true,assessment:'improved',before_ms:170,after_ms:93},
+    {at:at-86400,active_id:removed,winner_id:prior.id,reason:'margin',switched:false},
+    {at:at-172800,active_id:prior.id,winner_id:removed,reason:'switched',switched:true,assessment:'return_failed',before_ms:0,after_ms:null}
+  ];
+  await h.polls[0]();
+  assert.doesNotMatch(text(tree),/Решения за 7 дней/);
+  const report=await show();
+  assert.match(report,/Решения за 7 дней.*Резерв → Швеция.*улучшил.*170 мс.*93 мс/i);
+  assert.match(report,/Сервер вне списка.*кандидат.*Резерв.*меньше порога.*Резерв → Сервер вне списка.*вернуться не удалось.*0 мс/i);
+  assert.ok(!report.includes(removed)&&!report.includes('null'));
+  assert.equal(walk(h.modal.tree).filter(el=>el.tag==='details').length,1);
+  assert.equal(h.requests.filter(r=>r.method==='statistics').length,2);
+  h.state.last_switch_reason='verified_return';
+  await h.polls[0]();
+  assert.match(text(tree),/Возврат после перепроверки/);
+}
+async function repeatFinalists(){
+  const h=env(),view=h.load('dashboard'),[a,b]=h.state.nodes;
+  b.name='Второй';
+  h.state.last_apply=100;
+  h.state.recommendation={id:b.id,runner_up_id:a.id,at:990,total:2,compared:2,delay:1,mbps:480,
+    runner_up:{delay:2,mbps:250},samples:4,active_id:a.id,active:{delay:2,mbps:250}};
+  const tree=view.render(await view.load());
+  const compare=async()=>{
+    view.redraw(h.state);
+    await button(tree,'Сравнить результаты').attrs.click();
+    return button(h.modal.tree,'Повторить топ-2');
+  };
+  const jobs=()=>h.requests.filter(r=>r.method==='batch').map(r=>r.args.slice(0,3));
+  const results=()=>walk(tree).find(el=>el.attrs['aria-label']==='Повтор двух лидеров');
+  assert.ok(await compare(),'a full recommendation offers a repeat');
+  h.state.busy=true;
+  assert.equal((await compare()).disabled,true);
+  h.state.busy=false;
+  h.state.recommendation.runner_up_id=b.id;
+  assert.equal(await compare(),undefined);
+  h.state.recommendation.runner_up_id=a.id;
+  view.tests={latency:true,speed:true,service:true};
+  view.picks.add(b.id);
+  view.scope='chosen';
+  h.state.speed_bytes=0;
+  assert.equal((await compare()).disabled,true);
+  h.state.speed_bytes=4194304;
+  const trigger=await compare();
+  assert.match(text(h.modal.tree),/8 МиБ/);
+  h.hooks.status=()=>({...h.state,nodes:[b]});
+  await trigger.attrs.click();
+  assert.deepEqual(jobs(),[],'a missing finalist must never fall back to another server');
+  h.hooks.status=()=>({...h.state,speed_bytes:8388608});
+  await (await compare()).attrs.click();
+  assert.deepEqual(jobs(),[],'the granted budget cannot increase');
+  h.hooks.status=()=>({...h.state,busy:true});
+  await (await compare()).attrs.click();
+  assert.deepEqual(jobs(),[]);
+  h.hooks.status=()=>({...h.state,recommendation:null});
+  await (await compare()).attrs.click();
+  assert.deepEqual(jobs(),[],'the report expired before dispatch');
+  h.hooks.status=()=>({...h.state,nodes:[a,{...b,test:{speed_next_at:1020}}]});
+  await (await compare()).attrs.click();
+  assert.deepEqual(jobs(),[],'one cooling finalist pauses a two-server speed comparison');
+  assert.match(text(tree),/подождите 20 с/i);
+  h.hooks.status=token=>{
+    if(token)Object.assign(h.state.batch,{pair:{
+      [a.id]:{delay:60,mbps:100,service_ok:true},[b.id]:{delay:80,mbps:50,service_ok:true,short_sample:true}}});
+    return h.state;
+  };
+  await (await compare()).attrs.click();
+  assert.deepEqual(jobs(),[[[b.id,a.id],['latency','service','speed'],4194304]]);
+  assert.match(text(results()),/Второй.*Швеция.*80 мс.*60 мс.*Доступен.*≈ 50 Мбит.*100 Мбит.*247,8 мс.*143,9 мс/);
+  assert.doesNotMatch(text(results()),/480 Мбит|4,5 Мбит/);
+  assert.equal(view.scope,'chosen');assert.deepEqual([...view.picks],[b.id]);
+  view.tests={speed:true};
+  h.hooks.status=token=>{
+    if(token)Object.assign(h.state.batch,{pair:{[b.id]:{mbps:80}},skipped:1,errors:{[a.id]:{speed:'speed_cooldown'}}});
+    return h.state;
+  };
+  await (await compare()).attrs.click();
+  assert.deepEqual(jobs()[1],[[b.id,a.id],['speed'],4194304]);
+  assert.match(text(results()),/80 Мбит.*пауза в минуту/);
+  assert.doesNotMatch(text(results()),/1 МиБ| мс|4,5 Мбит|Telegram Web/);
+  h.state.last_apply++;
+  await h.polls[0]();
+  assert.equal(results(),undefined,'a receipt cannot describe a replacement profile');
+  assert.ok(!h.requests.some(r=>r.method==='select'));
+}
+async function serverDialog(){
+  const h=env(),view=h.load('dashboard'),[a,b]=h.state.nodes;
+  a.test={latency_stale:true,speed_stale:true};
+  const root=view.render(await view.load());
+  const panel=openInfo(walk(root).find(n=>n.attrs['data-server']===a.id));
+  assert.match(text(panel),/Задержка Нет замера.*Скорость Нет замера/);
+  assert.doesNotMatch(text(panel),/Устарела/);
+  const run=kind=>walk(panel).find(n=>n.attrs['data-measure']===kind).attrs.click();
+  const control=name=>walk(panel).find(n=>n.attrs['aria-label']===name);
+  assert.ok(control('Переименовать сервер'),'edit next to server name');
+  assert.equal(walk(panel).filter(n=>n.tag==='details').length,0);
+  control('Переименовать сервер').attrs.click();
+  const input=walk(panel).find(n=>n.attrs.id==='stk-server-alias');
+  input.value='Черновик';
+  h.hooks.status=()=>({...h.state,last_apply:2});
+  await run('latency');
+  assert.equal(input.value,'Черновик');
+  control('Отменить переименование').attrs.click();
+  assert.ok(!view.marks.get(a.id)?.alias);
+  assert.equal(h.requests.filter(r=>r.method==='batch').length,0,'changed profile must be reviewed before dispatch');
+  h.hooks.status=()=>({...h.state,last_apply:2,service_name:'Почта'});
+  await run('service');
+  assert.equal(h.requests.filter(r=>r.method==='batch').length,0,'changed service must be reviewed before dispatch');
+  assert.match(text(panel),/Почта/);
+  h.hooks.status=()=>({...h.state,last_apply:2,nodes:[b]});
+  await run('speed');
+  assert.equal(panel.open,false,'close when the server has disappeared');
+  assert.equal(h.requests.filter(r=>r.method==='batch').length,0,'removed server cannot receive a measurement');
+}
+async function siteThroughServer(){
+  const h=env(),view=h.load('dashboard'),[a,b]=h.state.nodes;
+  const root=view.render(await view.load());
+  const panel=()=>openInfo(walk(root).find(n=>n.attrs['data-server']===b.id));
+  const choice=()=>walk(panel()).find(n=>n.attrs['aria-label']==='Сайт через этот сервер');
+  const probe=()=>button(panel(),'Проверить сайт');
+  const calls=()=>h.requests.filter(r=>r.method==='site_via');
+  assert.ok(choice(),'a server offers an isolated site check');
+  assert.match(text(panel()),/Через этот сервер без переключения/);
+  assert.deepEqual(choice().children.map(n=>n.attrs.value),['youtube','telegram','x','chatgpt','google','instagram','discord']);
+  choice().attrs.change({target:{value:'chatgpt'}});
+  assert.equal(calls().length,0,'selecting a site should not probe it');
+  let release;
+  h.hooks.via=()=>new Promise(resolve=>{release=resolve;});
+  const pending=probe().attrs.click();
+  assert.equal(probe().disabled,true);
+  assert.equal(button(root,'Запустить проверку').disabled,true);
+  release({ok:true,site:'chatgpt',http_status:403,delay_ms:0});
+  await pending;
+  assert.deepEqual(calls(),[{method:'site_via',args:[b.id,'chatgpt'],nobatch:true}]);
+  assert.match(text(panel()),/HTTP 403.*0 мс.*доступ не подтверждён/i);
+  assert.doesNotMatch(text(panel()),/FakeIP|DNS/);
+  assert.doesNotMatch(text(walk(root).find(n=>n.attrs['data-server']===a.id)),/403/);
+  assert.ok(!walk(root).some(n=>n.attrs.id==='stk-site-report'),'the router probes remain separate');
+  choice().attrs.change({target:{value:'x'}});
+  assert.doesNotMatch(text(panel()),/403/);
+  h.hooks.via=()=>({ok:true,site:'wrong',http_status:200});
+  await probe().attrs.click();
+  assert.doesNotMatch(text(panel()),/HTTP 200/);
+  h.hooks.via=()=>({ok:false,error:'private_provider_error'});
+  await probe().attrs.click();
+  assert.doesNotMatch(text(panel()),/private_provider_error/);
+  h.hooks.via=()=>({ok:true,site:'x',http_status:200,delay_ms:55});
+  await probe().attrs.click();
+  assert.match(text(panel()),/HTTP 200.*55 мс/);
+  h.hooks.status=token=>({...h.state,last_apply:11,apply_result:{ok:true,token}});
+  await view.operation('apply_prepared',h.state.pending_version);
+  await h.polls[0]();
+  assert.doesNotMatch(text(panel()),/HTTP 200/,'apply with unchanged ID must discard the previous site result');
+  choice().attrs.change({target:{value:'x'}});
+  await probe().attrs.click();
+  assert.match(text(panel()),/HTTP 200.*55 мс/);
+  h.hooks.status=()=>({...h.state,last_apply:2});
+  await h.polls[0]();
+  assert.doesNotMatch(text(panel()),/HTTP 200/);
+  h.hooks.status=()=>({...h.state,last_apply:3});
+  await probe().attrs.click();
+  assert.doesNotMatch(text(panel()),/HTTP 200/,'a late result cannot describe a replacement profile');
+  h.hooks.status=()=>{throw Error('offline');};
+  await probe().attrs.click();
+  assert.equal(choice().value,'x');
+  assert.match(text(panel()),/Не удалось подтвердить профиль сервера/);
+  assert.doesNotMatch(text(panel()),/HTTP 200/);
+  assert.ok(!h.requests.some(r=>['select','site_check','batch'].includes(r.method)));
+}
+async function reportsAndDiagnostics(){
+  await serverDialog();
+  await decisionHistory();
+  await repeatFinalists();
+  await siteThroughServer();
+  const reports=env(false),ro=reports.load('dashboard'), viewState=reports.state;
+  const [first,second]=viewState.nodes;
+  const revision='e'.repeat(64),at=1700000000;
+  viewState.import_summary={at,revision,sources:[
+    {format:'json',profiles:13,total:13,accepted:12,without_fragment:10,reasons:{unsupported_protocol:1}},
+    {format:'base64',profiles:25,total:25,accepted:15,reasons:{vless_fm:6,unsupported_vless_encryption:3,vless_encryption_fm:1}}]};
+  viewState.survey={at,reason:'unconfirmed',stale:true,active_id:first.id,winner_id:second.id,
+    total:26,done:26,compared:21,active:{delay:200,mbps:50},winner:{delay:100,mbps:100},
+    confirm_active:{delay:120,mbps:80},confirm_winner:{delay:180,mbps:70},improvement_ms:50,improvement_percent:20};
+  viewState.recommendation={id:first.id,delay:0,mbps:null,at,active_id:first.id,active:{delay:0},runner_up_id:second.id,
+    runner_up:{delay:50},total:2,compared:2,samples:1};
+  const reportRoot=ro.render(await ro.load());
+  assert.equal(button(openInfo(walk(reportRoot).find(n=>n.tag==='article')),'Проверить сайт'),undefined);
+  assert.ok(!walk(reportRoot).some(n=>n.attrs['data-site'] || n.attrs.id==='stk-site-all'),'read-only users cannot probe sites');
+  assert.ok(!reports.requests.some(r=>r.method==='import_report'),'details are loaded only on demand');
+  button(reportRoot,'Подходит 27 из 38').attrs.click();
+  assert.match(text(reports.modal.tree),/Подходит 15 из 25 · Пропущено 10/);
+  assert.match(text(reports.modal.tree),/Без TCP-фрагментации Xray — 10/);
+  reports.hooks.report=source=>({ok:true,source,revision:source===1?'old':revision,
+    rejected:[{record:25,protocol:'vless',reason:'vless_encryption_fm'}]});
+  const sections=walk(reports.modal.tree).filter(el=>el.tag==='details');
+  await sections[0].attrs.toggle({target:{open:true}});
+  assert.match(text(sections[0]),/Отчёт изменился/);
+  await sections[1].attrs.toggle({target:{open:true}});
+  assert.match(text(sections[1]),/Требуются FinalMask и шифрование VLESS.*№ 25/);
+  assert.deepEqual(reports.requests.at(-1),{method:'import_report',args:[2],nobatch:true});
+  assert.ok(!reports.requests.some(r=>r.method==='statistics'));
+  reports.hooks.stats=id=>({id,period:'7d',rows:[
+    {hour:0,attempts:5,successes:4,failures:1,switches:0},
+    {hour:3600,attempts:5,successes:0,failures:5,switches:0}
+  ]});
+  await button(reportRoot,'Почему выбран?').attrs.click();
+  assert.deepEqual(reports.requests.at(-1),{method:'statistics',args:[first.id,'7d']});
+  assert.match(text(reports.modal.tree),/4 из 5.*80 %.*неполная/);
+  assert.match(text(reports.modal.tree),/Архивный отчёт.*Повторный замер не подтвердил.*367,8 мс.*183,9 мс.*Перепроверка/);
+  assert.doesNotMatch(text(reports.modal.tree),/Пропущено до перепроверки|короткий замер|≈/i);
+  button(reportRoot,'Сравнить результаты').attrs.click();
+  assert.match(text(reports.modal.tree),/Наименьшая задержка.*0 мс.*Второе место/);
+  assert.equal(button(reports.modal.tree,'Повторить топ-2'),undefined,'read-only reports cannot launch probes');
+  assert.doesNotMatch(text(reports.modal.tree),/Мбит|Замеров скорости|Короткий замер|≈/);
+  const requestCount=reports.requests.length;
+  Object.assign(viewState.recommendation,{total:17,samples:4,speed_samples:2,short_sample:true,
+    mbps:120,service:true,runner_up:{delay:50,mbps:60},
+    skipped:{excluded:1,unreachable:2,latency:3,service:4,speed:5}});
+  ro.redraw(viewState);
+  assert.doesNotMatch(text(reportRoot),/Исключены настройками|Короткий замер/);
+  await button(reportRoot,'Сравнить результаты').attrs.click();
+  const comparison=text(reports.modal.tree);
+  assert.match(comparison,/Сравнили 2 из 17.*Активный лидер.*Замеров задержки 4.*Замеров скорости 2.*Второе место/);
+  assert.match(comparison,/Исключены настройками — 1.*Не ответили на обе пробы — 2.*Нет замера задержки — 3/);
+  assert.match(comparison,/Не прошли проверку сервиса — 4.*Нет замера скорости — 5/);
+  assert.match(comparison,/Активный лидер.*≈ 120 Мбит.*Короткий замер.*0,5 с.*предварительн/);
+  Object.assign(viewState.recommendation,{total:3,short_sample:false,speed_samples:1,
+    skipped:{excluded:0,unreachable:0,latency:0,service:0,speed:1}});
+  ro.redraw(viewState);
+  await button(reportRoot,'Сравнить результаты').attrs.click();
+  assert.match(text(reports.modal.tree),/Нет замера скорости — 1.*Замеров скорости 1/);
+  assert.doesNotMatch(text(reports.modal.tree),/— 0|Короткий замер|≈|предварительн/);
+  assert.equal(reports.requests.length,requestCount,'comparison uses the current status without extra requests');
+  Object.assign(viewState.survey,{bypassed:2,raw_active:{delay:200,mbps:70},raw_winner:{delay:170,mbps:75}});
+  for(const key of ['active','winner','raw_active','raw_winner','confirm_active','confirm_winner'])
+    viewState.survey[key].short_sample=true;
+  ro.redraw(viewState);
+  await button(reportRoot,'Почему выбран?').attrs.click();
+  const overnight=text(reports.modal.tree);
+  assert.match(overnight,/Пропущено до перепроверки — 2.*выше в рейтинге.*пороги/);
+  assert.equal(overnight.match(/≈ [\d,]+ Мбит/g)?.length,6);
+  assert.equal(overnight.match(/0,5 с/g)?.length,1,'one explanation covers all short samples');
+  assert.doesNotMatch(overnight,/Нет замера скорости|Замеров скорости/);
+  viewState.survey.bypassed=0;
+  Object.assign(viewState.survey,{stale:false,reason:'stability',quarantined:0,
+    active_penalty_percent:0,winner_penalty_percent:12.5});
+  ro.redraw(viewState);
+  await button(reportRoot,'Почему выбран?').attrs.click();
+  assert.match(text(reports.modal.tree),/поправк.*преимуществ.*В карантине 0/i);
+  assert.doesNotMatch(text(reports.modal.tree),/Пропущено до перепроверки/);
+  assert.match(text(reports.modal.tree),/на старте \+0 %.*у лидера \+12,5 %.*без поправки.*367,8 мс.*183,9 мс/i);
+  button(reportRoot,'Сравнить результаты').attrs.click();
+  assert.doesNotMatch(text(reports.modal.tree),/карантин|поправк/i,'manual ranking is independent of scheduled selection');
+  Object.assign(viewState.survey,{reason:'quarantine',quarantined:2,active_penalty_percent:null,
+    winner_penalty_percent:null,winner_id:null,winner:null,confirm_active:null,confirm_winner:null});
+  ro.redraw(viewState);
+  await button(reportRoot,'Почему выбран?').attrs.click();
+  assert.match(text(reports.modal.tree),/Все остальные серверы в карантине.*В карантине 2/);
+  assert.doesNotMatch(text(reports.modal.tree),/поправк/i);
+  const current = env(), dashboard = current.load('dashboard'), currentState = current.state;
+  const [active, prior] = currentState.nodes;
+  currentState.preferred_id=active.id;
+  currentState.last_switch_reason='best_latency';
+  currentState.last_switch_at=980;
+  currentState.survey={...viewState.survey, start:900,at:990,stale:false,reason:'switched',
+    active_id:prior.id,winner_id:active.id,confirm_active:{delay:200,mbps:50},confirm_winner:{delay:100,mbps:100}};
+  const tree=dashboard.render(await dashboard.load());
+  const summary=()=>walk(tree).find(n=>n.attrs['aria-label']==='Сводка');
+  assert.match(text(summary()), /Выбран автоматически.*На 50 % меньше времени на 1 МиБ/);
+  assert.equal(button(walk(tree).find(n=>n.tag==='article'),'Переключиться'),undefined);
+  for(const [field,mutate] of [['last_switch_at',998],['last_switch_reason','selected'],['last_switch_at',null],
+      ['survey',{...currentState.survey,stale:true}],['survey',{...currentState.survey,reason:'unconfirmed'}]]){
+    const original=currentState[field];
+    currentState[field]=mutate;
+    dashboard.redraw(currentState);
+    assert.doesNotMatch(text(summary()),/меньше времени на 1 МиБ/);
+    currentState[field]=original;
+  }
+  let finishStats;
+  current.hooks.stats=()=>new Promise(resolve=>{finishStats=resolve;});
+  const pendingStats=button(summary(),'Почему выбран?').attrs.click();
+  prior.selected=true;active.selected=false;
+  dashboard.redraw(currentState);
+  finishStats(reports.hooks.stats(active.id));
+  await pendingStats;
+  assert.doesNotMatch(text(summary()),/80 %/,'a late reply cannot describe a different active server');
+  current.hooks.stats=id=>({id,period:'7d',rows:[]});
+  await button(summary(),'Почему выбран?').attrs.click();
+  assert.match(text(current.modal.tree),/нет контрольных проб/);
+  assert.doesNotMatch(text(summary()),/0 %/);
+  current.hooks.stats=()=>{throw new Error('RPC')};
+  await button(summary(),'Почему выбран?').attrs.click();
+  assert.match(text(current.modal.tree),/Не удалось загрузить статистику/);
+  await button(summary(),'Проверить').attrs.click();
+  assert.deepEqual(current.requests.find(r=>r.method==='batch').args.slice(0,2),[[prior.id],['latency','service']]);
+  Object.assign(viewState,{pending:false,last_success:1,fetch_error:null,fetch_stage_error:'generation_failed'});
+  viewState.import_summary.blocked=true;
+  ro.redraw(viewState);
+  assert.match(text(reportRoot),/Импорт остановлен/);
+  assert.doesNotMatch(text(reportRoot),/Нет изменений|Подписка скачана, подготовка не удалась/);
+  const sites=env(),siteView=sites.load('dashboard'),siteRoot=siteView.render(await siteView.load());
+  const ids=['youtube','telegram','x','chatgpt','google','instagram','discord'];
+  const tile=key=>walk(siteRoot).find(n=>n.attrs['data-site']===key);
+  const all=()=>walk(siteRoot).find(n=>n.attrs.id==='stk-site-all');
+  const report=()=>walk(siteRoot).find(n=>n.attrs.id==='stk-site-report');
+  assert.deepEqual(walk(siteRoot).filter(n=>n.attrs['data-site']).map(n=>n.attrs['data-site']),ids);
+  await sites.polls[0]();
+  assert.ok(!sites.requests.some(r=>r.method==='site_check'));
+  sites.hooks.site=site=>({ok:true,site,at,dns:'fakeip',http_status:405,delay_ms:201});
+  await tile('youtube').attrs.click();
+  assert.match(text(tile('youtube')), /HTTP 405/);
+  report().attrs.click();
+  assert.match(text(sites.modal.tree),/FakeIP.*HTTP 405.*201 мс.*отклонил запрос/);
+  assert.deepEqual(sites.requests.filter(r=>r.method==='site_check'),[{method:'site_check',args:['youtube'],nobatch:true}]);
+  sites.hooks.site=site=>({ok:true,site,at,dns:'no_answer',error:'dns_failed'});
+  await tile('x').attrs.click();
+  report().attrs.click();
+  assert.match(text(sites.modal.tree),/Нет адреса IPv4.*Не проверялся/);
+  assert.match(text(tile('youtube')),/HTTP 405/);
+  const order=[]; let release;
+  sites.hooks.site=async site=>{
+    order.push(site);
+    if(site==='youtube')await new Promise(r=>release=r);
+    if(site==='telegram')throw Error('offline');
+    if(site==='instagram')return {ok:true,site,at,error:'transfer_timeout'};
+    return {ok:true,site,at,http_status:200,dns:'address',delay_ms:site==='x'?0:146};
+  };
+  const run=all().attrs.click();
+  assert.ok(all().disabled && tile('google').disabled);
+  await tile('google').attrs.click();
+  await sites.polls[0]();
+  assert.deepEqual(order,['youtube'],'one connection at a time');
+  release(); await run;
+  assert.deepEqual(order,ids);
+  assert.match(text(tile('x')),/0 мс/);
+  assert.match(text(tile('telegram')),/Сбой/);
+  assert.match(text(tile('instagram')),/Тайм-аут/);
+  assert.match(text(tile('discord')),/146 мс/);
+  assert.ok(!sites.requests.some(r=>['select','apply','fetch','batch'].includes(r.method)));
+  sites.state.nodes.forEach(n=>n.selected=!n.selected);
+  await sites.polls[0]();
+  assert.doesNotMatch(text(tile('discord')),/146 мс/);
+  assert.ok(!report(),'do not carry results across server changes');
+  sites.hooks.site=site=>({ok:true,site,at,http_status:200,dns:'fakeip',delay_ms:245});
+  await tile('telegram').attrs.click();
+  siteView.siteResults.telegram.received-=300001;
+  await sites.polls[0]();
+  assert.ok(!report(),'expired results must disappear even with unchanged router status');
+  sites.hooks.site=site=>{
+    if(site==='chatgpt')sites.state.nodes.forEach(n=>n.selected=!n.selected);
+    return {ok:true,site,at,http_status:200,dns:'address',delay_ms:234};
+  };
+  await all().attrs.click();
+  assert.ok(!report(),'a server change during a series invalidates its results immediately');
+  sites.hooks.status=()=>{throw Error('offline');};
+  await tile('google').attrs.click();
+  assert.ok(!report() && sites.modal.notification.includes('сервер'),'never attribute results to an unconfirmed route');
+}
 (async()=>{
+  await reportsAndDiagnostics();
   const interaction=env(), dashboard=interaction.load('dashboard'), root=dashboard.render(await dashboard.load());
   const picker={tagName:'SELECT'}, viewport={scrollX:20,scrollY:640,scrollTo({left,top}){this.scrollX=left;this.scrollY=top;}};
   root.ownerDocument={activeElement:picker,defaultView:viewport};root.contains=element=>element===picker;
   interaction.hooks.content=node=>{if(node===root){viewport.scrollX=0;viewport.scrollY=0;}};
-  const original=root.children[0];
+  const original=dashboard.dashboard.children[0];
   interaction.state.nodes[0].test.latency=154;await interaction.polls[0]();
-  assert.equal(root.children[0],original,'a changed status must not replace an active picker');
+  assert.equal(dashboard.dashboard.children[0],original,'a changed status must not replace an active picker');
   assert.equal(dashboard.state.nodes[0].test.latency,154,'poll still reads status while interaction is active');
   root.ownerDocument.activeElement=null;await interaction.polls[0]();
   assert.ok(text(root).includes('154 мс'),'deferred state becomes visible after closing the picker');
   assert.deepEqual([viewport.scrollX,viewport.scrollY],[20,640],'redraw preserves both scroll axes');
-  const updated=root.children[0];await interaction.polls[0]();
-  assert.equal(root.children[0],updated,'an unchanged status leaves the DOM in place');
+  const updated=dashboard.dashboard.children[0];await interaction.polls[0]();
+  assert.equal(dashboard.dashboard.children[0],updated,'an unchanged status leaves the DOM in place');
   interaction.state.nodes[0].selected=false;await interaction.polls[0]();
   const scope=walk(root).find(node=>node.tag==='select'&&node.children.some(option=>option.attrs.value==='active'));
   const start=button(root,'Запустить проверку');assert.equal(start.disabled,false);
@@ -94,6 +477,50 @@ function env(write=true,localStorage) {
     [['best_latency_set',true],['best_latency_set',false],['best_latency_set',false]]);
   button(autoTree,'?').attrs.click();
   assert.match(text(automatic.modal.tree),/внешний IP.*стран/);
+  assert.doesNotMatch(text(automatic.modal.tree),/20 проб|карантин/i);
+  automatic.state.policy.stability_enabled=true;
+  await automatic.polls[0]();
+  button(autoTree,'?').attrs.click();
+  assert.match(text(automatic.modal.tree),/за 7 дней.*20 проб.*3 разн.*50 %/);
+  assert.match(text(automatic.modal.tree),/сутки.*неделю.*поровну/);
+  assert.match(text(automatic.modal.tree),/15 минут.*возврат выключен/i);
+  assert.doesNotMatch(text(automatic.modal.tree),/карантин/i);
+  automatic.state.policy.quarantine_enabled=true;
+  automatic.state.policy.verify_switch_enabled=true;
+  await automatic.polls[0]();
+  button(autoTree,'?').attrs.click();
+  assert.match(text(automatic.modal.tree),/3 неудачн.*подряд.*6 ч.*карантин.*6 ч/i);
+  assert.match(text(automatic.modal.tree),/12.*24 ч.*15 минут.*после перепроверки обоих серверов/i);
+  const [normal,quarantined]=automatic.state.nodes;
+  normal.quarantine_until=1000;
+  quarantined.quarantine_until=20000;
+  const slowServer={id:'d'.repeat(64),name:'Третий',test:{latency:460}};
+  automatic.state.nodes.push(slowServer);
+  quarantined.test={latency:5};
+  for(const compact of [false,true]){
+    autoView.compact=compact;
+    autoView.sortMode=compact?'latency':'subscription';
+    autoView.redraw();
+    const row=id=>walk(autoTree).find(n=>n.attrs['data-server']===id);
+    assert.doesNotMatch(text(row(normal.id)),/Карантин/,'the expiry instant is not quarantined');
+    assert.match(text(row(quarantined.id)),/Карантин до /);
+    assert.equal(button(row(quarantined.id),'Переключиться').disabled,false);
+    assert.equal(button(row(quarantined.id),'Проверить').disabled,false);
+    const displayed=()=>walk(autoTree).filter(el=>el.attrs['data-server']).map(el=>el.attrs['data-server']);
+    assert.deepEqual(displayed(),[normal.id,slowServer.id,quarantined.id],'the quarantined server follows eligible servers even when faster');
+    const hide=()=>walk(autoTree).find(n=>n.attrs.id==='stk-hide-quarantine');
+    hide().attrs.change({target:{checked:true}});
+    assert.deepEqual(displayed(),[normal.id,slowServer.id]);
+    assert.match(text(autoTree),/К проверке 2 из 3/);
+    normal.quarantine_until=20000;
+    autoView.pin=false;
+    autoView.redraw();
+    assert.ok(displayed().includes(normal.id),'the active server is available even with pin disabled');
+    normal.quarantine_until=1000;
+    autoView.pin=true;
+    button(autoTree,'Сбросить фильтры').attrs.click();
+    assert.equal(displayed().length,3);
+  }
   {
     const job=env(), view=job.load('dashboard'), s=job.state, [active,other]=s.nodes;
     s.policy.auto_select_hour='4';
@@ -117,7 +544,8 @@ function env(write=true,localStorage) {
     s.recommendation={...winner,id:active.id,mbps:null};
     await job.polls[0]();
     assert.equal(change(),undefined);
-    assert.match(text(result()),/Уже активен/);
+    assert.match(text(result()),/Активный сервер в лидерах/);
+    assert.doesNotMatch(text(result()),/Рекомендуем|Уже активен/);
     assert.doesNotMatch(text(result()),/Мбит|выборка/);
     await old.attrs.click();
     assert.equal(selections().length,0,'a stale button cannot switch to an earlier winner');
@@ -156,7 +584,17 @@ function env(write=true,localStorage) {
     assert.equal(result(),undefined);
   }
   const h=env(), v=h.load('dashboard'), tree=v.render(await v.load());
-  assert.ok(text(tree).includes('Серверы и подписка'));
+  assert.ok(text(tree).includes('Активный сервер'));
+  h.state.enabled=false;
+  await h.polls[0]();
+  assert.ok(walk(tree).some(n=>n.attrs.role==='status' && text(n)==='Автоматизация выключена'));
+  delete h.state.enabled;
+  await h.polls[0]();
+  const toggle = () => walk(tree).find(n=>n.attrs?.id==='stk-test-toggle');
+  assert.equal(toggle().attrs['aria-expanded'], 'false');
+  toggle().attrs.click();
+  assert.equal(toggle().attrs['aria-expanded'], 'true');
+  toggle().attrs.click();
   const restored=env(), restoredView=restored.load('dashboard');
   restored.state.preferred_id=restored.state.nodes[0].id;
   restored.state.selection_origin='manual';
@@ -475,7 +913,7 @@ function env(write=true,localStorage) {
     if(++quickReads===1) {
       quick.state.batch={...quick.state.batch,state:'running',done:2,latency:{[first.id]:247,[second.id]:null}};
     } else {
-      partial=qt.children[0];
+      partial=qv.dashboard.children[0];
       quick.state.batch={...quick.state.batch,state:'finished',done:3,latency:{[first.id]:247,[second.id]:null,[third.id]:380}};
       first.test.latency=247;third.test.latency=380;
       Object.assign(second.test,{latency_error:'latency_failed',latency_at:1,latency_stale:false});
@@ -520,8 +958,14 @@ function env(write=true,localStorage) {
   assert.ok(text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('короткая выборка'));
   h.state.nodes[0].test.speed_stale=true;h.state.nodes[0].test.latency_stale=true;h.state.nodes[0].test.latency_at=1;
   await h.polls[0]();assert.ok(!text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('Устарела'));
-  h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','Фильтры и вид','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
-  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','Фильтры и вид','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
+  const writeButtons=tree=>walk(tree).filter(n=>n.tag==='button' && n.attrs['aria-label']!=='Закрыть' &&
+    !['Обновить список','Показать аптайм','?','Фильтры и вид','Замеры','Замеры · скорость','Почему выбран?','История','Ресурсы и отчёт','Подробности'].includes(text(n).trim()));
+  h.state.busy=true;await h.polls[0]();assert.ok(writeButtons(tree).every(n=>n.disabled));
+  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());
+  assert.ok(writeButtons(rt).every(n=>n.disabled));
+  const readPanel=openInfo(walk(rt).find(n=>n.tag==='article'));
+  assert.equal(writeButtons(readPanel).length,0);
+  readPanel.close();
   assert.equal(autoCheckbox(rt).disabled,true,'read-only users cannot change the selection mode');
   const reports=[];
   ro.hooks.uptime=(start,end)=>new Promise((resolve,reject)=>reports.push({start,end,resolve,reject}));
@@ -666,7 +1110,8 @@ function env(write=true,localStorage) {
   const receiptTest = receipts.state.nodes[0].test;
   receiptTest.speed_stale = true;
   await receipts.polls[0]();
-  openInfo(walk(receiptsTree).find(n=>n.tag==='article'));
+  const skipPanel=openInfo(walk(receiptsTree).find(n=>n.tag==='article'));
+  assert.doesNotMatch(text(skipPanel),/1 МиБ за 2 с/,'skipped download has no new sample');
   assert.match(text(receiptsTree),/Между замерами нужна пауза в минуту/,'cooldown follows the node across a profile change');
   Object.assign(receiptTest,{speed_stale:false,at:990,mbps:71});
   await receipts.polls[0]();
@@ -696,26 +1141,40 @@ function env(write=true,localStorage) {
     return retry.state;
   };
   await retryView.runTests(retryIds,['latency']);
-  assert.match(text(retryTree),/55 мс.*HTTP 204/);
+  assert.match(text(retryTree),/55 мс.*HTTP\s204/);
   assert.doesNotMatch(text(retryTree),/Истекло время ожидания данных/,'new success in a partial batch replaces the old failure');
   const details=env(),dv=details.load('dashboard');
+  details.state.service_name='Рабочая почта';
   const sample=details.state.nodes[0].test;
   Object.assign(sample,{latency_method:'isolated',latency_at:300,at:400,speed_stale:true,speed_expired:true,
-    service:{ok:false,error:'tls_failed',curl_code:35,http_status:0,at:500}});
+    service_ok_at:460,service:{ok:false,error:'tls_failed',curl_code:35,http_status:0,at:500}});
   details.state.control={ok:true,at:600,delay:127};
   details.state.policy.auto_select_hour='4';
   const detailsTree=dv.render(await dv.load());
   const info=walk(detailsTree).find(n=>n.tag==='article');
-  openInfo(info);
+  assert.deepEqual(walk(info).filter(n=>n.tag==='dt').map(text),['Задержка','Скорость']);
+  assert.doesNotMatch(text(info),/Рабочая почта|Недоступен|9 мин назад/);
+  const serviceDetails=openInfo(info);
+  assert.match(text(serviceDetails),/Рабочая почта Недоступен.*TLS.*curl 35.*Успех · 9 мин назад/);
   const stamp=seconds=>new Date(seconds*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
-  for(const time of [300,400,500])assert.ok(text(info).includes(stamp(time)), 'each test has its own timestamp');
-  assert.match(text(info),/HTTPS GET/); assert.match(text(info),/TLS/); assert.match(text(info),/curl 35/);
-  assert.doesNotMatch(text(info),/HTTP 0/);
-  assert.match(text(info),/4,5 Мбит\/с.*устарел/);
-  assert.ok(text(detailsTree).includes('127 мс')&&text(detailsTree).includes(stamp(600)));
-  assert.doesNotMatch(text(info),/127 мс/,'control observation must stay separate');
+  for(const time of [300,400,500])assert.ok(text(serviceDetails).includes(stamp(time)), 'each test has its own timestamp');
+  assert.match(text(serviceDetails),/HTTPS GET/); assert.match(text(serviceDetails),/TLS/); assert.match(text(serviceDetails),/curl 35/);
+  assert.doesNotMatch(text(serviceDetails),/HTTP 0/);
+  assert.match(text(serviceDetails),/4,5 Мбит\/с.*устарел/);
+  assert.ok(text(detailsTree).includes('127 мс'));
+  await button(detailsTree,'Почему выбран?').attrs.click();
+  assert.ok(text(details.modal.tree).includes(new Date(600000).toLocaleString('ru-RU')));
+  assert.doesNotMatch(text(serviceDetails),/127 мс/,'control observation must stay separate');
   button(detailsTree,'?').attrs.click();
   assert.match(text(details.modal.tree),/04:00–04:59/);
+  await walk(serviceDetails).find(n=>n.attrs['data-measure']==='service').attrs.click();
+  assert.deepEqual(details.requests.find(r=>r.method==='batch').args.slice(0,2),[[details.state.nodes[0].id],['service']]);
+  dv.picks=new Set(details.state.nodes.map(n=>n.id));
+  dv.compact=true;
+  dv.redraw();
+  const serviceCell=walk(detailsTree).find(n=>n.attrs['data-title']==='Рабочая почта');
+  assert.match(text(serviceCell),/Недоступен Успех · 9 мин назад/);
+  assert.match(text(walk(detailsTree).find(n=>n.attrs.class==='stk-compare')),/Рабочая почта Недоступен Успех · 9 мин назад/);
   const quality=env(), q=quality.load('dashboard');
   quality.state.speed_bytes=16777216;
   quality.state.quality_upload_enabled=true;
@@ -884,7 +1343,7 @@ function env(write=true,localStorage) {
   assert.equal(button(servers[1],'Переключиться').disabled,false);
   assert.ok(!walk(compatibilityTree).some(n=>n.tag==='summary'&&text(n)==='Совместимость'));
   assert.ok(!text(compatibilityTree).includes('Эта связка версий не проверена'));
-  assert.ok(walk(compatibilityTree).some(n=>n.tag==='summary'&&text(n)==='Диагностика'));
+  assert.ok(!walk(compatibilityTree).some(n=>n.tag==='summary'&&text(n)==='Диагностика'));
   assert.ok(!walk(compatibilityTree).some(n=>n.tag==='dt'&&text(n)==='Проверено'));
   assert.equal(button(compatibilityTree,'Проверить подписку').disabled,false);
   assert.equal(button(compatibilityTree,'Загрузить серверы из MAIN'),undefined);
@@ -1104,11 +1563,13 @@ function env(write=true,localStorage) {
   assert.match(text(card('Бета')),/короткая выборка.*Успех · только что/);
   forServer('star','Бета').attrs.click();
   const betaPanel=openInfo(card('Бета'));
-  byClass(betaPanel,'alias')[0].attrs.click();
-  walk(list.modal.tree).find(n=>n.tag==='input').value='  <b>Другой</b>  ';
-  button(list.modal.tree,'Сохранить название').attrs.click();
+  walk(betaPanel).find(n=>n.attrs['aria-label']==='Переименовать сервер').attrs.click();
+  const alias=walk(betaPanel).find(n=>n.attrs.id==='stk-server-alias');
+  alias.value='  <b>Другой</b>  ';
+  walk(betaPanel).find(n=>n.attrs['aria-label']==='Сохранить название').attrs.click();
   assert.ok(walk(lt).some(n=>n.tag==='h5'&&text(n)==='<b>Другой</b>'&&n.textNodes));
-  assert.match(text(card('Другой')),/В подписке · 🇱🇻 Бета/);
+  assert.match(text(betaPanel),/В подписке · 🇱🇻 Бета/);
+  betaPanel.close();
   check(byClass(openInfo(card('Тета')),'exclude')[0],true);
   const restoredList=list.load('dashboard'),fresh=restoredList.render(await restoredList.load());
   assert.equal(byClass(fresh,'star').filter(n=>n.attrs['aria-pressed']==='true').length,1);
@@ -1259,10 +1720,17 @@ function env(write=true,localStorage) {
   assert.doesNotMatch(text(byClass(staleTree,'server')[0]),/Успех/);
   oldSample.latency_expired=oldSample.speed_expired=oldSample.service.expired=true;
   await stale.polls[0]();
-  assert.deepEqual(ages(),Array(3).fill('Успех · 1 мин назад'),'expired successes remain attributable to the same context');
+  assert.deepEqual(ages(),['Успех · 1 мин назад'],'expired successes remain attributable to the same context');
   oldSample.service={stale:true,expired:false};
   await stale.polls[0]();
-  assert.match(text(byClass(staleTree,'metrics')[0]),/Не проверен/,'a previous service has no result for the new contract');
+  assert.deepEqual(ages(),['Успех · 1 мин назад'],'only latency and speed share the common card timestamp');
+  const staleInfo=openInfo(byClass(staleTree,'server')[0]);
+  assert.match(text(staleInfo),/Telegram Web Не проверен/,'a previous service has no result for the new contract');
+  assert.doesNotMatch(text(staleInfo),/Успех/);
+  oldSample.service={ok:true,at:700,stale:false};
+  await stale.polls[0]();
+  assert.deepEqual(ages(),['Успех · 1 мин назад'],'service data stays in the dialog');
+  assert.ok(text(staleInfo).includes('Telegram Web Доступен '+stamp(700)),'the service has its own timestamp');
   console.log('PASS LuCI: private marks, filtered scope, shortlist, explicit picks, comparison, aliases, exclusions and selective retries');
   const readOnlySettings=ro.load('settings');readOnlySettings.render(await readOnlySettings.load());
   assert.ok(!ro.requests.some(request=>request.method==='source_get'));

@@ -5,6 +5,54 @@ import * as journal from '/usr/libexec/podkop-tools/journal.uc';
 let n=0;
 function check(ok,label){if(!ok)die(label);n++;}
 let nodes=[{id:'a'},{id:'b'},{id:'c'},{id:'d'}];
+let missed = policy.quarantine_step(null, 100000, false);
+missed = policy.quarantine_step(missed, 101000, false);
+check(!missed.until && !policy.quarantine_step(missed, 101100, true), 'success_breaks_failure_streak');
+check(!policy.quarantine_step(missed, 101010, false).until && !policy.quarantine_step(missed, 101500, null).until,
+    'duplicate_or_missing_observation_is_not_a_failure');
+check(!policy.quarantine_step(missed, 121601, false).until, 'failures_must_share_a_six_hour_window');
+let isolated = policy.quarantine_step(missed, 102000, false);
+check(isolated.until == 123600 && policy.quarantine_step(isolated, 102100, true).until == 123600,
+    'third_failure_starts_fixed_quarantine');
+check(!policy.quarantine_step(isolated, 123600, true)?.until && !policy.quarantine_step(isolated, 123600, false).until,
+    'expiry_needs_three_new_failures');
+function another(record, at) {
+    for (let offset in [0, 60, 120]) record = policy.quarantine_step(record, at + offset, false);
+    return record;
+}
+let twice = another(policy.quarantine_step(isolated, 123600, true), 124000);
+check(twice.until == 124120 + 43200, 'repeat_within_day_is_twelve_hours');
+let triple = another(twice, twice.until + 1);
+check(triple.until == twice.until + 121 + 86400 && another(triple, triple.until).until == triple.until + 120 + 86400,
+    'quarantine_never_exceeds_one_day');
+check(another(triple, triple.until + 86400).until == triple.until + 86400 + 120 + 21600 &&
+    !policy.quarantine_step(triple, triple.until + 86400, true), 'quiet_day_resets_escalation');
+check(policy.quarantine_step({until:123600}, 102900, true).until == 123600, 'legacy_six_hours_respected');
+let scored = policy.stability_penalties({
+    recovering:{attempts:100,successes:80,hours:10,day:{attempts:20,successes:20,hours:3}},
+    falling:{attempts:100,successes:80,hours:10,day:{attempts:20,successes:10,hours:3}},
+    sparse:{attempts:100,successes:80,hours:10,day:{attempts:7,successes:7,hours:3}},
+    invalid:{attempts:100,successes:80,hours:10,day:{attempts:90,successes:60,hours:3}}
+});
+check(scored.recovering == 10 && scored.falling == 35 && scored.sparse == 20 && scored.invalid == 20,
+    'equal_weight_only_for_sufficient_consistent_recent_data');
+check(!policy.quarantine_step({until:999999999}, 100000, true) &&
+    !policy.quarantine_step({failed:[100000,111000]}, 105000, false).until, 'untrusted_clock_or_damaged_state');
+let penalties = policy.stability_penalties({
+    a:{attempts:20,successes:20,hours:3}, b:{attempts:20,successes:15,hours:4},
+    c:{attempts:20,successes:0,hours:3}, d:{attempts:19,successes:0,hours:9},
+    e:{attempts:55,successes:3,hours:2}, f:{attempts:22,successes:23,hours:7}
+});
+check(penalties.a === 0.0 && penalties.b == 25 && penalties.c == 50 && length(keys(penalties)) == 3,
+    'weekly_penalty_capped_and_sparse_data_neutral');
+let history_race = {a:{delay:109,mbps:10}, b:{delay:100,mbps:10}};
+check(policy.best_result(nodes, history_race, true, 'a').id == 'b' &&
+    policy.best_result(nodes, history_race, true, 'a', penalties).id == 'a' &&
+    rank_by_latency(nodes,history_race,penalties)[0].id=='a', 'history_only_affects_opted_in_comparisons');
+check(!latency_improves(500,350,{},0,25) && latency_improves(500,300,{},0,25) &&
+    !latency_improves(500,450,{},50,0), 'stability_never_weakens_real_switch_thresholds');
+check(!policy.performance_better({delay:500,mbps:100},{delay:350,mbps:100},{},0,25) &&
+    policy.performance_better({delay:500,mbps:100},{delay:250,mbps:100},{},0,25), 'paired_performance_checks_both_thresholds');
 check(join('',map(priority_order(nodes,'b',['d','c']),x=>x.id))=='bdca','preferred_and_reserves');
 let measured = { a: { delay: 57, speed: 100 }, b: { delay: 42.1, speed: 10 },
     c: { delay: 42.1, speed: 10.5 }, d: { delay: 42.2, speed: 200 } };
@@ -63,6 +111,29 @@ check(policy.conservative_sample([100,300,120,110,400],false)==300 &&
     policy.conservative_sample([20,70],false)==70 && policy.conservative_sample([20,70],true)==20,
     'conservative_quartiles_for_small_windows');
 let ratings = { a:{delay:377,mbps:73.3}, b:{delay:263,mbps:64.1}, c:{delay:277,mbps:105.9}, d:{delay:32} };
+// Every transfer here takes exactly 500 ms before latency and history.
+let timed = (delay, latest) => ({delay, mbps:16.777216, raw:{delay:latest ?? delay, mbps:16.777216}});
+let scores = {a:timed(500),b:timed(350),c:timed(200)}, weights = {a:20,b:0,c:25};
+let pick = policy.survey_finalist(nodes, scores, 'a', {}, weights);
+check(pick.winner.id == 'c' && !pick.reason && pick.bypassed == 1, 'raw_threshold_before_weekly_nomination');
+scores.b = timed(50,450);
+scores.d = timed(100,480);
+pick = policy.survey_finalist(nodes, scores, 'a', {}, {});
+check(pick.winner.id == 'c' && !pick.reason && pick.bypassed == 2, 'reject_stale_leaders_before_confirmation');
+scores.c = timed(300,480);
+pick = policy.survey_finalist(nodes, scores, 'a', {}, {});
+check(pick.winner.id == 'b' && pick.reason == 'unstable', 'explain_first_rejection_if_nobody_qualifies');
+check(policy.survey_finalist(nodes, {a:timed(100),b:timed(100)}, 'a', {}, {}).reason == 'active_best' &&
+    policy.survey_finalist(nodes, {a:timed(100)}, 'a', {}, {}).reason == 'unavailable' &&
+    policy.survey_finalist(nodes, {b:timed(100),c:timed(90)}, 'a', {}, {}).reason == 'unavailable',
+    'no_switch_for_tie_or_incomplete_reference');
+let weighted_delays = {a:{delay:1000},b:{delay:850},c:{delay:700},d:{delay:200}};
+let plan = latency_target(nodes,'a',weighted_delays,{d:true},0,{},weights);
+check(plan.node.id=='c' && policy.latency_finalist(nodes,'a',weighted_delays,{d:true},{},weights).id=='c',
+    'latency_only_skip_higher_ranked_but_disqualified_candidate');
+weighted_delays.c.delay=820;
+check(!policy.latency_finalist(nodes,'a',weighted_delays,{d:true},{},weights),
+    'recheck_all_latency_thresholds_before_switch');
 check(policy.best_result(nodes, ratings, true, 'a').id=='c' &&
     policy.best_result(nodes, ratings, false, 'a').id=='d', 'rank_all_comparable_profiles_by_one_mib_or_delay');
 check(policy.best_result(eligible, ratings, true, 'a').id=='b','ranking_respects_exclusions_and_missing_speed');

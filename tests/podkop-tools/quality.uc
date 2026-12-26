@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-import { download_cap, icmp_stats, download_stats, validate_quality, run_quality } from '/usr/libexec/podkop-tools/quality.uc';
+import { download_cap, icmp_stats, download_stats, validate_quality, run_quality, survey_report } from '/usr/libexec/podkop-tools/quality.uc';
 import { sample } from '/usr/libexec/podkop-tools/model.uc';
 let count = 0;
 function check(condition, name) { if (!condition) die(name); count++; }
@@ -109,4 +109,44 @@ check(direct_report.direct_only && direct_report.direct.error=='probe_start_fail
     !direct_report.ping && starts[2]=='direct' && length(starts)==3 && stops==3,'direct_only_failure_cleanup');
 run_quality({...direct,start,stop,cancelled:()=>true});
 check(length(starts)==3,'cancel_direct_before_dispatch');
+let active = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+let winner = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+let survey = {key:'private-key', context:'private-context', start:100, at:150, active_id:active, total:3, cursor:1,
+    results:{}, improvement_ms:50, improvement_percent:20};
+survey.results[active] = {delay:88,mbps:10,raw:{delay:77,mbps:8},private:'private-raw'};
+let visible = survey_report(survey, false, false);
+check(visible.reason=='pending' && visible.done==1 && visible.compared==1 && visible.total==3 &&
+    visible.active.delay==88 && visible.raw_active.delay==77 && !visible.winner,'partial_survey_counts');
+check(survey_report(survey, false, true).reason=='interrupted' &&
+    survey_report(survey, true, false).reason=='interrupted','no_unfinished_result_outside_window_or_context');
+survey.results[winner] = {delay:33,mbps:100,raw:{delay:22,mbps:99}};
+survey.cursor = 3;
+survey.winner_id = winner;
+survey.confirm_active = {delay:70,mbps:6,sample:'private-history'};
+survey.confirm_winner = {delay:30,mbps:90};
+survey.reason = 'switched';
+visible = survey_report(survey, true, true);
+check(visible.stale && visible.reason=='switched' && visible.active_id==active && visible.winner_id==winner &&
+    visible.done==3 && visible.compared==2 && visible.winner.delay==33 && visible.raw_winner.mbps==99 &&
+    visible.confirm_active.delay==70 && visible.confirm_winner.mbps==90 &&
+    visible.improvement_ms==50 && visible.improvement_percent==20,'historical_decision_survives_closed_window');
+check(index(sprintf('%J',visible),'private')<0 && !visible.results,'survey_never_returns_context_or_raw_objects');
+let third = 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
+let explained = survey_report({...survey,bypassed:1,results:{...survey.results,[third]:{delay:30,mbps:10}},
+    confirm_winner:{...survey.confirm_winner,short_sample:true},
+    confirm_active:{...survey.confirm_active,short_sample:'private'}},false,false);
+check(explained.bypassed == 1 && explained.confirm_winner.short_sample === true &&
+    !explained.confirm_active.short_sample && !survey_report({...survey,bypassed:1},false,false) &&
+    !survey_report({...survey,bypassed:-1},false,false), 'bounded_skips_and_short_flag_only');
+let weighted = survey_report({...survey,reason:'stability',quarantined:1,
+        active_penalty_percent:0.0,winner_penalty_percent:50},false,false);
+check(weighted?.reason=='stability' && weighted.quarantined==1 &&
+    weighted.active_penalty_percent===0.0 && weighted.winner_penalty_percent==50, 'show_actual_ranking_adjustments');
+check(survey_report({...survey,reason:'quarantine'}, false, false)?.reason=='quarantine',
+    'quarantine_explains_no_available_alternatives');
+check(!survey_report({...survey,quarantined:-1},false,false) &&
+    !survey_report({...survey,active_penalty_percent:100},false,false) &&
+    !survey_report({...survey,winner_penalty_percent:'private'},false,false), 'no_unvalidated_decision_details');
+check(!survey_report({start:100},false,false) && !survey_report({...survey,reason:'private-error'},false,false) &&
+    !survey_report({...survey,cursor:4},false,false),'legacy_and_malformed_survey_caches_ignored');
 print(sprintf('%J\n', { passed: count }));

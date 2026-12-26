@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 import * as fs from 'fs';
+import { public_label } from '/usr/libexec/podkop-tools/model.uc';
 
 const RAM_PARENT = '/tmp/podkop-tools', DISK_PARENT = '/etc/podkop-tools';
 const RAM = RAM_PARENT + '/uptime', DISK = DISK_PARENT + '/uptime';
@@ -399,7 +400,7 @@ function report(start_arg, end_arg, now) {
         rows[preferred.id] = { id: preferred.id, name: preferred.name, used: 0, up: 0, down: 0, unknown: 0 };
     for (let id, row in rows) {
         row.preferred = id == preferred_id;
-        if (row.preferred && preferred) row.name = preferred.name;
+        row.name = public_label(row.preferred && preferred ? preferred.name : row.name);
         row.uptime = (row.up + row.down) ? 100.0 * row.up / (row.up + row.down) : null;
     }
     return { ok: true, start, end, untracked: end - start - tracked, rows: values(rows), truncated };

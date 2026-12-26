@@ -11,6 +11,7 @@
           "progress",
           "statistics",
           "history",
+          "import_report",
           "maintenance",
           "uptime"
         ]
@@ -33,6 +34,8 @@
           "speed",
           "latency",
           "service",
+          "site_check",
+          "site_via",
           "batch",
           "quality",
           "quality_direct",

@@ -19,7 +19,7 @@ function harness() {
   ], totals: { attempts: 4, successes: 3, failures: 1, switches: 1 } };
   const rpc = { declare: spec => async (...args) => { requests.push({ method: spec.method, args }); return spec.method === 'status' ? state : spec.method === 'statistics' ? response : { ok: true }; } };
   const document = { addEventListener() {}, createElementNS(ns, tag) { const el = E(tag); el.ns = ns; el.setAttribute = (k, v) => { el.attrs[k] = String(v); }; el.appendChild = c => el.children.push(c); return el; } };
-  const form = { NamedSection: 0, Flag: 1, Value: 2, ListValue: 3, DynamicList: 4, Map: class { section() { return { option(type, name) { const o = { name, type, values: [], value(k,v) { this.values.push([k,v]); }, depends() {}, checkDepends() { return false; } }; options.push(o); return o; } }; } render() { return E('form'); } } };
+  const form = { NamedSection: 0, Flag: 1, Value: 2, ListValue: 3, DynamicList: 4, Map: class { section() { return { option(type, name, label, description) { const o = { name, type, label, description, values: [], value(k,v) { this.values.push([k,v]); }, depends() {}, checkDepends() { return false; } }; options.push(o); return o; } }; } render() { return E('form'); } } };
   const globals = { E, rpc, document, form, view: { extend: v => v }, dom: { content: (n, c) => { n.children = [c]; } }, poll: { add: f => polls.push(f) }, ui: { addNotification() {} }, L: { hasViewPermission: () => true } };
   return { a, b, state, requests, polls, options, setResponse(v) { response = v; }, load(name) { return new Function(...Object.keys(globals), fs.readFileSync(path.join(root, name + '.js'), 'utf8'))(...Object.values(globals)); } };
 }
@@ -32,7 +32,7 @@ function harness() {
   h.state.selection_origin = 'manual'; h.state.last_switch_reason = 'selected';
   v.redraw(h.state);
   const summary = walk(tree).find(n => n.attrs['aria-label'] === 'Сводка');
-  assert.ok(text(summary).includes('Активный и предпочтительный сервер <script>bad</script>'));
+  assert.ok(text(summary).includes('Активный сервер <script>bad</script>'));
   assert.ok(text(summary).includes('Выбран вручную'));
   assert.ok(!text(summary).includes('Предпочтительный сервер Предпочтение'));
   assert.ok(!text(tree).includes('Причина переключения Выбор пользователя'));
@@ -44,17 +44,25 @@ function harness() {
   assert.ok(!text(tree).includes('Сервер удалён из подписки'));
   const probeHarness = harness(), probeView = probeHarness.load('dashboard');
   probeHarness.state.control = {ok: null, at: 1700000000, failures: 0};
-  assert.ok(text(probeView.render(await probeView.load())).includes('Неизвестно'));
+  assert.ok(text(probeView.render(await probeView.load())).includes('Нет данных о связи по HTTPS'));
   probeHarness.state.control.ok = true;
   const probeTree = probeView.render(await probeView.load());
   const reports = walk(probeTree).find(n => n.attrs.class === 'stk-history');
-  assert.deepEqual(reports.children.map(n => text(n.children[0])), ['Аптайм серверов', 'Статистика HTTPS', 'Диагностика', 'Обслуживание роутера']);
-  const diagnostics = reports.children[2];
-  assert.equal(reports.children[3].attrs.open, null);
-  assert.ok(!probeHarness.requests.some(r => ['maintenance','history'].includes(r.method)));
-  assert.ok(!diagnostics.attrs.open, 'diagnostics starts collapsed');
-  assert.ok(text(diagnostics).includes('Проверка связи по HTTPS Успешно'));
-  assert.ok(!text(probeTree).includes('Неудачные пробы'));
+  assert.deepEqual(reports.children.map(n => text(n.children[0])), ['Аптайм серверов', 'Статистика HTTPS', 'Обслуживание роутера']);
+  assert.equal(reports.children[2].attrs.open, null);
+  assert.ok(!probeHarness.requests.some(r => ['maintenance','history','statistics'].includes(r.method)));
+  assert.doesNotMatch(text(probeTree), /Проверка связи по HTTPS|Неудачные пробы/);
+  const control = probeHarness.state.control;
+  Object.assign(control, { ok:false, failures:2 });
+  probeHarness.state.last_apply_error = 'apply_rolled_back';
+  probeView.redraw(probeHarness.state);
+  assert.match(text(probeTree), /Нет ответа по HTTPS.*2.*Проверка резервов/);
+  assert.match(text(probeTree), /Восстановлена предыдущая конфигурация/);
+  Object.assign(control, {ok:true, failures:0, delay:171, at: Math.floor(Date.now()/1000)});
+  delete probeHarness.state.last_apply_error;
+  probeView.redraw(probeHarness.state);
+  assert.match(text(probeTree), /HTTPS · 171 мс/);
+  assert.doesNotMatch(text(probeTree), /Нет ответа по HTTPS|Восстановлена предыдущая конфигурация/);
   assert.ok(!text(probeTree).includes('По задержке Выключено'));
   const speedStatus = () => walk(probeTree).find(n => n.attrs.id === 'stk-auto-speed-status');
   Object.assign(probeHarness.state, { enabled: true,
@@ -65,8 +73,7 @@ function harness() {
   assert.ok(text(speedStatus()).includes('Недостаточно данных для замера'));
   const speedCheckbox = walk(probeTree).find(n => n.attrs.id === 'stk-auto-selection');
   assert.equal(speedCheckbox.attrs['aria-describedby'], speedStatus().attrs.id);
-  const currentDiagnostics = walk(probeTree).find(n => n.tag === 'details' && text(n.children[0]) === 'Диагностика');
-  assert.ok(text(currentDiagnostics).includes('Проверка связи по HTTPS Успешно'));
+  assert.doesNotMatch(text(probeTree), /Проверка связи по HTTPS/);
   for (const [object, flag] of [[probeHarness.state, 'enabled'], [probeHarness.state.policy, 'best_latency_enabled'],
     [probeHarness.state.policy, 'auto_speed_enabled']]) {
     object[flag] = false;
@@ -91,7 +98,8 @@ function harness() {
   assert.ok(text(tree).includes('Подтверждённых отказов: 1'));
   assert.ok(text(tree).includes('История неполная.'));
   assert.ok(!text(tree).includes('История с:'));
-  assert.equal(walk(tree).filter(n => n.tag === 'svg').length, 3);
+  const charts = () => walk(tree).filter(n => n.tag === 'svg' && n.attrs.role === 'img');
+  assert.equal(charts().length, 3);
   assert.ok(walk(tree).filter(n => n.tag === 'svg').every(n => n.ns === 'http://www.w3.org/2000/svg'));
   // The two populated hours have a gap; no graph line bridges it.
   assert.equal(walk(tree).filter(n => n.tag === 'polyline').length, 0);
@@ -107,10 +115,10 @@ function harness() {
   assert.ok(!text(st).includes('Успешных проб: 3 из 4'), 'do not attribute old history to the remaining server');
   assert.deepEqual(stale.requests.at(-1),{method:'statistics',args:[stale.b,'24h']});
   assert.ok(text(tree).includes('Часов с пробами: 2 из 24'));
-  const oldChart = walk(tree).find(n => n.tag === 'svg');
+  const oldChart = charts()[0];
   h.state.control = {ok:true,at:1700000000,delay:100};
   await h.polls[0]();
-  assert.equal(walk(tree).find(n => n.tag === 'svg'),oldChart,'an unrelated status change reuses the loaded chart');
+  assert.equal(charts()[0],oldChart,'an unrelated status change reuses the loaded chart');
   const period = walk(tree).find(n => n.tag === 'select' && n.attrs['aria-label'] === 'Период статистики');
   await period.attrs.change({ target: { value: '7d' } });
   assert.deepEqual(h.requests.at(-1).args, [h.a, '7d']);
@@ -146,7 +154,9 @@ function harness() {
   await currentPanel.attrs.toggle({ target: { open: false } });
   await period.attrs.change({ target: { value: '7d' } });
   assert.equal(h.requests.filter(r => r.method === 'statistics').length, statsReads);
-  const settings = h.load('settings'); settings.render(h.state);
+  const settings = h.load('settings'), beforeSettings = h.requests.length;
+  settings.render(await settings.load());
+  assert.deepEqual(h.requests.slice(beforeSettings).map(r => r.method), ['status', 'source_get']);
   const expected = { probe_timeout_seconds: '5', failure_seconds: '120', failure_count: '3', latency_threshold_ms: '1000', latency_duration_seconds: '300', improvement_percent: '20', improvement_ms: '50', cooldown_seconds: '600', failback_seconds: '600', failback_successes: '3' };
   for (const [key, value] of Object.entries(expected)) assert.equal(h.options.find(o => o.name === key)?.default, value, key);
   assert.equal(h.options.find(o => o.name === 'health_minutes').default, '1');
@@ -160,6 +170,19 @@ function harness() {
   const excludeRussia = h.options.find(o => o.name === 'exclude_ru_automatic');
   assert.equal(excludeRussia?.type, 1, 'country exclusion can be enabled explicitly');
   assert.equal(excludeRussia?.default, '0', 'existing settings remain opt-in');
+  for (const name of ['stability_enabled','quarantine_enabled','telegram_enabled','verify_switch_enabled']) {
+    const setting = h.options.find(o => o.name === name);
+    assert.equal(setting?.type, 1, name);
+    assert.equal(setting.default, '0', 'no change until opted in');
+    assert.equal(setting.rmempty, false);
+  }
+  const help = name => h.options.find(o => o.name === name).description;
+  assert.match(help('stability_enabled'), /20 проб.*сутки.*8 проб.*недел.*поровну.*3 разных часах/);
+  assert.match(help('quarantine_enabled'), /6 ч.*12 ч.*24 ч/);
+  assert.match(help('verify_switch_enabled'), /15 минут.*оба сервера.*один раз.*В любое время/);
+  assert.match(help('telegram_enabled'), /SSH.*telegram\.json.*0600/);
+  assert.deepEqual(h.options.filter(o => /telegram|token|chat_id/i.test(o.name)).map(o => o.name),
+    ['telegram_enabled'], 'Telegram credentials never enter the LuCI form');
   assert.equal(h.options.find(o => o.name === 'latency_enabled').default, '0');
   const automaticSpeed = h.options.find(o => o.name === 'auto_speed_enabled');
   assert.equal(automaticSpeed?.type, 1, 'settings expose speed-aware automatic selection');

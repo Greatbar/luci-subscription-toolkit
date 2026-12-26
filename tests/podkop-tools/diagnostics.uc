@@ -2,6 +2,91 @@
 // Executed with the unmodified backend function definitions, in disposable tmpfs.
 let count = 0;
 function check(condition, name) { if (!condition) die(name); count++; }
+// No network. Exercise a strict, one-address HEAD probe independently of
+// the measurement service and ensure DNS cannot redirect it to a local IP.
+let site_runner = run, dig_result = { out:'alias.example.\n198.18.1.1\n', code:0 };
+run = () => ({out:'Tags: with_utls,with_clash_api\n',code:0});
+check(!native_hy2_available(),'stock_generator_without_quic_cannot_import_hy2');
+native_hy2 = null;
+run = site_runner;
+let head_result = { out:'405 0.500500', code:0 }, head_args, lookups = 0;
+run = args => {
+    if (args[0] == '/usr/bin/dig') {
+        lookups++;
+        check(index(args,'@127.0.0.1') >= 0 && args[-1] == 'A', 'site_local_dns_only');
+        return dig_result;
+    }
+    check(args[0] == '/usr/bin/curl' && index(args,'--head') >= 0 &&
+        index(args,'--location') < 0 && index(args,'--insecure') < 0 &&
+        args[index(args,'--max-redirs') + 1] == '0', 'site_head_without_redirect');
+    check(args[index(args,'--write-out') + 1] == '%{http_code} %{time_starttransfer}', 'site_uses_time_to_first_byte');
+    head_args = args;
+    return head_result;
+};
+check(site_check('localhost').error == 'invalid_site' && !lookups, 'site_whitelist_before_dns');
+for (let key in ['youtube','telegram','x','chatgpt','google','instagram','discord']) {
+    let response = site_check(key);
+    check(response.ok && response.site == key && response.dns == 'fakeip' && response.http_status == 405 &&
+        response.delay_ms == 501 && response.error == null && index(canonical(response),'198.18.') < 0,
+        'site_http_reply_is_not_service_status');
+    if (key == 'google') check(head_args[-1] == 'https://www.google.com/', 'site_google_endpoint');
+    let name = split(head_args[-1],'/')[2];
+    check(head_args[index(head_args,'--resolve')+1] == name + ':443:198.18.1.1', 'site_pin_probed_address');
+}
+for (let pair in [['200 0.142490',142],['302 1.075901',1076],['503 0.012500',13],['200 invalid', null]]) {
+    head_result = { out:pair[0], code:0 };
+    let response = site_check('x');
+    check(response.delay_ms === pair[1] && response.http_status == int(pair[0]) && !response.error,
+        'site_http_timing_rounding');
+}
+head_result = { out:'000 0.000000', code:0 };
+let absent_http = site_check('x');
+check(absent_http.error == 'transfer_failed' && absent_http.delay_ms == null, 'site_no_http_no_duration');
+head_args = null;
+for (let ip in ['0.0.0.0','127.0.0.1','169.254.169.254','10.0.0.1','192.168.0.1','172.31.0.1']) {
+    dig_result.out = ip + '\n';
+    check(site_check('x').error == 'address_blocked' && !head_args, 'site_no_private_request');
+}
+dig_result.out = 'alias.example.\n999.0.0.1\n';
+check(site_check('x').dns == 'no_answer' && !head_args, 'site_missing_address');
+dig_result.code = 9;
+check(site_check('x').dns == 'failed' && !head_args, 'site_dns_timeout');
+dig_result = { out:'198.19.0.1\n', code:0 };
+head_result = { out:'000 0.000000', code:60 };
+let failed_site = site_check('x');
+check(failed_site.dns == 'fakeip' && failed_site.error == 'tls_failed' && failed_site.http_status == null &&
+    failed_site.delay_ms == null,
+    'site_tls_error_not_http');
+head_result = { out:'200 0.532100', code:28 };
+let interrupted = site_check('x');
+check(interrupted.error == 'transfer_timeout' && interrupted.delay_ms == null, 'site_timeout_omits_partial_timing');
+let saved_load = load, saved_actual = actual_selection, saved_ready = speed_probe_ready;
+let saved_start = start_probe, saved_stop = stop_probe, starts = 0, stops = 0, previous_dns = lookups;
+load = path => ({nodes:[{id:'one',outbound:{type:'vless',server:'fixture'}}]});
+actual_selection = state => 'other';
+speed_probe_ready = () => true;
+start_probe = outbound => {
+    check(outbound.server === 'fixture', 'probe_uses_requested_node');
+    starts++; return 'http://127.0.0.1:16902';
+};
+stop_probe = () => { stops++; };
+let absent;
+try { site_check('x','missing'); } catch (e) { absent = e.message; }
+check(absent == 'unknown_node' && site_check('http','one').error == 'invalid_site' && !starts, 'via_requires_node_and_site');
+for (let key in ['youtube','telegram','x','chatgpt','google','instagram','discord']) {
+    head_result = { out:'200 0.145500', code:0 };
+    let response = site_check(key,'one');
+    check(response.delay_ms == 146 && !('dns' in response) && response.http_status == 200 &&
+        head_args[index(head_args,'--proxy')+1] == 'http://127.0.0.1:16902' &&
+        head_args[index(head_args,'--noproxy')+1] === '' && index(head_args,'--resolve') < 0,
+        'via_proxy_without_local_dns');
+}
+head_result = { out:'000 0.000000', code:7 };
+check(site_check('x','one').error && lookups == previous_dns && starts == 8 && stops == 8,
+    'proxy_failure_never_goes_direct');
+load = saved_load; actual_selection = saved_actual; speed_probe_ready = saved_ready;
+start_probe = saved_start; stop_probe = saved_stop;
+run = site_runner;
 for (let pair in [[0,1],[32767,1],[32768,2],[40959,2],[40960,4],[65535,4],[65536,8]]) {
     check(light_probe_slots(pair[0], 24) == pair[1], 'adaptive_probe_slots_' + pair[0]);
     check(light_probe_slots(pair[0], 1) == 1, 'single_probe_no_idle_workers');
@@ -18,6 +103,35 @@ fs.mkdir(TMP, 0700);
 let fake = {}, node = { id: 'one', name: 'A', outbound: { type:'vless', server:'node.example' } };
 let settings = { get: (name, section, key) => fake[key] };
 ctx = settings;
+let measured_nodes = [], measured_tests = {}, elapsed = time();
+let receipt = {state:'finished',total:27,token:sprintf('%064x',elapsed),ranking:{speed:true,service:true},finished_at:elapsed,errors:{}};
+for (let i=0; i<27; i++) {
+    let id='s'+i, latency=i==0 ? 359 : i==1 ? 351 : i==2 ? 369 : 600;
+    let mbps=i==0 ? 47.8 : i==1 ? 114.7 : i==2 ? 87.3 : 55;
+    let record = {latency,latency_at:elapsed,latency_method:'isolated',mbps,at:elapsed,
+        batch_token:receipt.token,short_sample:i==1 || i==2,service:{ok:true}};
+    if(i>=20 && i<25) {
+        receipt.errors[id]={latency:'transfer_timeout',service:'service_timeout',speed:'speed_unreachable'};
+        record.latency_error='transfer_timeout'; record.service.ok=false;
+    }
+    if(i==25) { record.mbps=59.5; record.latency_error='transfer_timeout'; }
+    if(i==26) { record.latency=50; record.mbps=110; }
+    measured_tests[id]=record;
+    push(measured_nodes,{id,name:'node',test:record});
+}
+let exclusions_fixture={get:(c,s,k)=>k=='automatic_excluded_ids'?['s26']:null};
+let result_now=()=>batch_recommendation(receipt,measured_nodes,measured_tests,'s0',measured_nodes,null,exclusions_fixture,elapsed);
+let advice=result_now();
+check(advice.id=='s1' && advice.runner_up_id=='s2' && advice.compared==20 && advice.total==27 &&
+    advice.skipped.unreachable==5 && advice.skipped.latency==1 && advice.skipped.excluded==1 &&
+    advice.speed_samples==1 && advice.short_sample && advice.active.mbps==47.8,'one_skip_per_server_in_full_batch');
+measured_tests.s1.service.ok=false;
+receipt.errors.s2={speed:'speed_cooldown'};
+advice=result_now();
+check(advice.compared==18 && advice.skipped.service==1 && advice.skipped.speed==1 &&
+    advice.id=='s0','service_and_cooldown_explain_missing_candidates');
+measured_tests.s0.batch_token=sprintf('%064x',elapsed+1);
+check(!result_now(),'later_probe_invalidates_advice');
 let calls = 0, checks = 0, versions = 0;
 fake.connection_type='proxy'; fake.proxy_config_type='selector'; fake.config_path='/etc/sing-box/config.json';
 runtime = () => ({outbounds:[{type:'selector',tag:'main-out',outbounds:['main-1-out']}],route:{final:'direct-out'}});
@@ -105,6 +219,23 @@ for (let rate in [100, 4, 6, 9, 2, 45]) {
     stamp += 60;
 }
 let summary = view_series(stamp);
+let rated = ranking_sample(series,stamp,true);
+check(rated.mbps == 4 && !rated.short_sample && rated.speed_samples == 5,
+    'short_flag_matches_ranked_speed_not_last_download');
+let rate_series = {};
+for (let rate in [101,102,103,104,10]) write_speed_test(rate_series,node,{mbps:rate,short_sample:rate>100},stamp);
+let chosen_rate = ranking_sample(rate_series, stamp, true);
+check(chosen_rate.mbps == 101 && chosen_rate.short_sample && chosen_rate.speed_samples == 5 &&
+    chosen_rate.samples == 0, 'short_historical_speed_keeps_its_flag_and_own_count');
+for (let cap in [1048576,4194304]) {
+    fake.speed_bytes = '' + cap;
+    for (let us in [499999,500000,500001]) {
+        let prior = sample({http_code:200,size_download:cap,time_starttransfer:0,time_total:us/1e6},0,cap,262144,0.5);
+        let from_history = ranking_sample({at:stamp,mbps:200,short_sample:true,speed_history:[[stamp-60,prior.mbps]]},stamp,true);
+        check(from_history.short_sample === prior.short_sample, 'historical_short_flag_matches_transfer_at_boundary');
+    }
+}
+delete fake.speed_bytes;
 check(summary.mbps == 45 && summary.short_sample && summary.latency == 90 &&
     summary.speed_summary.count == 5 && summary.speed_summary.median == 6 &&
     summary.speed_summary.min == 2 && summary.speed_summary.max == 45 &&
@@ -225,6 +356,34 @@ check(load(oversized).ok, 'oversize_preserves_previous');
 fs.unlink(oversized);
 // Inspect real API request arguments without sending a network request.
 fs.mkdir(JOB, 0700);
+// Scheduled health samples are the only source of quarantine events. A reserve
+// is still monitored and stays eligible for emergency recovery and manual use.
+let original_run = run, saved_probe = delay_probe, saved_history = record_history;
+run = site_runner;
+record_history = () => null;
+let health_ok = false, q_records = {}, q_node = {id:'secondary',outbound:{server:node.outbound.server}};
+let q_state = {managed_hash:'stable', selected_id:node.id, nodes:[node,q_node]};
+let q_config = {quarantine_enabled:true};
+delay_probe = () => health_ok == null ? null : {ok:health_ok,delay:1};
+let visit = at => observed(q_state, q_node, at, q_records, q_config, node.id);
+visit(100000); visit(101200);
+health_ok = null; visit(102400);
+check(!quarantine_deadlines(q_state,true,102400)[q_node.id], 'no_quarantine_for_missing_health_measurement');
+health_ok = false; visit(103600);
+check(quarantine_deadlines(q_state,true,103610)[q_node.id] == 125200, 'sparse_control_samples_start_quarantine');
+health_ok = true; visit(104800);
+check(length(planned_candidates(q_state,node.id,q_state.nodes,q_config,105000)) == 1 &&
+    length(planned_candidates(q_state,q_node.id,q_state.nodes,q_config,105000)) == 2 &&
+    length(automatic_candidates(q_state.nodes,{})) == 2, 'quarantined_candidate_not_active_or_recovery_affected');
+check(length(planned_candidates(q_state,node.id,q_state.nodes,{},105000)) == 2 &&
+    length(planned_candidates(q_state,node.id,q_state.nodes,q_config,125200)) == 2 &&
+    !quarantine_deadlines({...q_state,managed_hash:'changed'},true,105000)[q_node.id],
+    'quarantine_disabled_expired_or_profile_changed');
+check(index(fs.readfile(QUARANTINE),node.outbound.server) < 0, 'quarantine_omits_profile_and_address');
+fs.writefile(QUARANTINE,'{');
+check(!length(keys(quarantine_deadlines(q_state,true,105000))), 'damaged_quarantine_cannot_block_health');
+fs.unlink(QUARANTINE);
+delay_probe = saved_probe; record_history = saved_history; run = original_run;
 runtime = () => ({experimental:{clash_api:{external_controller:'127.0.0.1:9090'}}});
 let timeout_arg;
 run = args => {

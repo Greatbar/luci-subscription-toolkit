@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.3 — 2026-12-26
+
+This release includes the changes since 0.6.3. Refresh open LuCI tabs after upgrading.
+
+- Inspect per-source import counts and reasons for skipped profiles. Read flat Xray VLESS settings, single Xray objects and RAW transport. Existing eligible VLESS connections with one TCP fragment rule retain their previous behavior with a warning.
+- Skip VLESS entries with a URI or UUID in the display name. Hide such labels from existing status, history and uptime reports.
+- Check DNS and HTTPS for seven sites from the router. Run a separate check through one chosen server without switching the active connection.
+- Compare the two finalists again on demand. See the winning measurements, skipped candidates and a seven-day history of scheduled decisions.
+- Optionally weigh recent and weekly reliability and quarantine unstable servers for 6, 12 or 24 hours. Manual selection and emergency recovery remain available.
+- Compare control latency after 15 minutes. A guarded return within the chosen hour and rate-limited Telegram alerts are separate opt-in features.
+- Open details from cards and table rows. Retest individual measurements, edit a local name with the pencil and dismiss the dialog by clicking outside. Refreshes preserve name drafts. Discard an unsaved draft by closing the dialog.
+- Keep quarantine records across upgrades when permissions and settings are unchanged. Test a subset of Hysteria 2 profiles with native QUIC support and use the offline lab to evaluate profiles that require another engine.
+
 ## 0.6.3 — 2026-12-26
 
 - Recommend a server after a complete latency test. Include speed and service results when selected. Keep switching manual from this view.

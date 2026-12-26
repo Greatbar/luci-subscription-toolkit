@@ -19,6 +19,13 @@ let merged = model.merge_subscriptions([{ nodes: [{ ...first }], skipped: [] }, 
 assert(length(merged.nodes) == 1 && merged.nodes[0].name == '[RU] Sweden' &&
     merged.skipped[0] == 'duplicate_connection', 'mirrored_profile_preserves_country_flag');
 let scoped = reconcile([], [first], hash);
+let hy2 = { ...first, outbound:{type:'hysteria2',server:first.outbound.server,server_port:443} };
+let alternate = reconcile(scoped,[hy2],hash);
+assert(alternate[0].id != scoped[0].id && reconcile(alternate,[first],hash)[0].id != alternate[0].id,
+    'matching_labels_cannot_transfer_identity_between_protocols');
+let mixedRotation = reconcile(scoped,[hy2,{...first,outbound:{...first.outbound,server_port:8443}}],hash);
+assert(mixedRotation[0].id != scoped[0].id && mixedRotation[1].id == scoped[0].id,
+    'new_protocol_does_not_disrupt_vless_rotation');
 let rotated = { ...first, outbound: { ...first.outbound, server: incoming[1].outbound.server } };
 assert(reconcile(scoped, [rotated], hash)[0].id == scoped[0].id, 'same_provider_rotation_keeps_id');
 assert(reconcile(scoped, [{ ...rotated, source_key: 'second' }], hash)[0].id != scoped[0].id,

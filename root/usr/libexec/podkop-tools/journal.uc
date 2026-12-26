@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Bounded, boot-local history. Never store outbounds or subscription URLs here.
-import { canonical, normalized_outbound } from '/usr/libexec/podkop-tools/model.uc';
+import { canonical, normalized_outbound, public_label } from '/usr/libexec/podkop-tools/model.uc';
+
+// Include old entries and pending changes created before label validation.
+export function public_history(report) {
+    for (let item in report.switches) {
+        item.from_name = public_label(item.from_name);
+        item.to_name = public_label(item.to_name);
+    }
+    for (let row in [...report.changes, report.preview, report.conflict]) {
+        if (!row) continue;
+        for (let key in ['added','removed','changed'])
+            if (type(row[key]) == 'array') row[key] = map(row[key], public_label);
+    }
+    return report;
+};
 
 export function active_hold(pin, selected, uptime, now) {
     if (!selected || pin?.id !== selected || type(pin.deadline) != 'int') return null;
@@ -36,4 +50,49 @@ export function append(previous, event, delta) {
         while (length(changes) > 1 && length(sprintf('%J', changes)) > 65536) pop(changes);
     }
     return { switches, changes };
+};
+
+// Use a whitelist even on the private on-disk file: nothing else can be
+// forwarded to the read-only status RPC. One row per local calendar day.
+export function decisions(rows, now) {
+    let result = [], days = {};
+    if (type(rows) != 'array') return result;
+    for (let r in slice(rows, 0, 8)) {
+        if (type(r?.at) != 'int' || r.at <= 0 || r.at > now || now - r.at >= 7 * 86400 ||
+            type(r.active_id) != 'string' || !match(r.active_id, /^[a-f0-9]{64}$/) ||
+            (r.winner_id != null && (type(r.winner_id) != 'string' || !match(r.winner_id, /^[a-f0-9]{64}$/))) ||
+            index(['interrupted','unavailable','active_best','margin','unstable','confirmation_failed',
+                'unconfirmed','switched','switch_failed','quarantine','stability'], r.reason) < 0) continue;
+        let t = localtime(r.at), day = sprintf('%04d-%02d-%02d', t.year, t.mon, t.mday);
+        if (days[day]) continue;
+        let row = {at:r.at, active_id:r.active_id, winner_id:r.winner_id, reason:r.reason, switched:r.reason == 'switched'};
+        if (row.switched) {
+            if (!row.winner_id || row.winner_id == row.active_id) continue;
+            if (index(['pending','improved','stable','degraded','insufficient','cancelled','returned','return_failed'], r.assessment) >= 0)
+                row.assessment = r.assessment;
+            for (let key in ['before_ms','after_ms'])
+                if (type(r[key]) == 'int' && r[key] >= 0 && r[key] <= 60000) row[key] = r[key];
+        }
+        days[day] = true;
+        push(result, row);
+        if (length(result) == 7) break;
+    }
+    return result;
+};
+
+// Median of recent, distinct control probes on the same connection.
+export function typical_delay(samples, now) {
+    if (type(samples) != 'array' || length(samples) < 3 || length(samples) > 5) return null;
+    let values = [], previous = 0;
+    for (let pair in samples) {
+        if (type(pair) != 'array' || type(pair[0]) != 'int' || type(pair[1]) != 'int' ||
+            pair[0] > now || now - pair[0] > 1200 || pair[0] - previous < 45 ||
+            pair[1] < 0 || pair[1] > 60000) return null;
+        previous = pair[0];
+        push(values, pair[1]);
+    }
+    if (now - previous > 330) return null;
+    sort(values, (a,b) => a - b);
+    let i = int(length(values) / 2);
+    return length(values) % 2 ? values[i] : int((values[i-1] + values[i]) / 2);
 };

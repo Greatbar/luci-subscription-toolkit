@@ -98,6 +98,21 @@ function successAge(at, now) {
     return timestamp(at, true);
 }
 
+function quarantined(node, now = Date.now() / 1000) {
+    return count(node.quarantine_until) > now;
+}
+
+function serviceStatus(service) {
+    return !service || (service.stale && !service.at) ? 'Не проверен' :
+        service.stale ? 'Устарел' : service.ok ? 'Доступен' : 'Недоступен';
+}
+function serviceMetric(test, now) {
+    const service = test.service, result = serviceStatus(service);
+    const available = service?.ok && (!service.stale || service.expired);
+    const when = successAge(test.service_ok_at ?? (available ? service.at : null), now);
+    return when ? [result, E('small', { 'class': 'stk-when' }, ['Успех · ' + when])] : [result];
+}
+
 function sortScore(node, mode) {
     const test = node.test || {};
     if (mode === 'latency' && !test.latency_stale && !test.latency_error) return metric(test.latency) ?? Infinity;
@@ -191,7 +206,7 @@ const labels = { latency: 'Задержка', service: 'Telegram Web', speed: '�
 function policyLabel(value) {
     return ({manual:'Выбор пользователя', selected:'Выбор пользователя', external:'Внешняя смена, причина неизвестна', migrated:'Принят при обновлении',
         active_unavailable:'Нет ответа активного сервера', boot_adopted_unknown:'Принят при загрузке', outage:'Восстановление после отказа', failback:'Возврат на основной',
-        restored_eligible:'Восстановлен разрешённый сервер', restored_manual:'Восстановлен ручной выбор',
+        restored_eligible:'Восстановлен разрешённый сервер', restored_manual:'Восстановлен ручной выбор', verified_return:'Возврат после перепроверки',
         profile_update:'Обновление адреса сервера', latency:'Высокая задержка', best_latency:'Автоматический выбор сервера', applied:'Применение подписки', recovered:'Обновление профиля', rolled_back:'Откат',
         confirm:'Подтверждение отказа', fetch:'Обновление подписки', same:'Проверка нового адреса', reserves:'Проверка резервов',
         held_removed:'Активный сервер удалён из подписки', node_removed:'Сервер удалён из подписки'})[value] || '—';
@@ -222,7 +237,7 @@ function applyFailure(code) {
         apply_rolled_back: 'Применение не удалось. Восстановлена предыдущая конфигурация.',
         busy: 'Роутер занят. Повторите применение после завершения задания.',
         apply_timeout: 'Роутер не завершил применение вовремя. Проверьте состояние серверов.' })[code] ||
-        compatibilityReasons[code] || 'Не удалось применить изменения. Откройте «Диагностику».';
+        compatibilityReasons[code] || 'Не удалось применить изменения. Проверьте подписку.';
 }
 function capabilityBlocked(state, name) { return state.compatibility?.capabilities?.[name]?.available === false; }
 const subscriptionStages = {
@@ -269,6 +284,7 @@ function detailFields(rows) {
         .map(([label, value]) => field(label, value)));
 }
 const subscriptionErrors = {
+    subscription_incompatible: 'В одной из подписок нет совместимых подключений. Откройте разбор подписок.',
     duplicate: 'Проверка подписки уже запущена. Дождитесь её завершения.',
     lock_timeout: 'Истекло время ожидания в очереди. Повторите проверку подписки.',
     interrupted: 'Проверка подписки прервана.',
@@ -504,7 +520,7 @@ function diagnosticReport(s, resources) {
         'validation_failed','generation_failed','generation_timeout','apply_rolled_back','rollback_failed','state_write_failed'];
     const code = value => !value ? null : errors.includes(value) ? value : 'other';
     return {
-        toolkit: '0.6.3-r1', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
+        toolkit: '0.8.3-r2', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
         enabled: flag(s.enabled), compatible: flag(s.compatible), servers: s.nodes?.length || 0,
         control_ok: flag(s.control?.ok), delay_ms: metric(s.control?.delay), failures: count(s.control?.failures),
         fetch_error: code(s.fetch_error), fetch_stage_error: code(s.fetch_stage_error), apply_error: code(s.last_apply_error),
@@ -575,6 +591,457 @@ function showJournal(view, data) {
     ]);
 }
 
+const importReport = rpc.declare({ object: 'podkop-tools', method: 'import_report', params: ['source'], expect: {}, nobatch: true });
+const siteCheck = rpc.declare({ object: 'podkop-tools', method: 'site_check', params: ['site'], expect: {}, nobatch: true });
+const siteVia = rpc.declare({ object: 'podkop-tools', method: 'site_via', params: ['id','site'], expect: {}, nobatch: true });
+const siteNames = { youtube:'YouTube', telegram:'Telegram', x:'X', chatgpt:'ChatGPT', google:'Google', instagram:'Instagram', discord:'Discord' };
+
+// Keep the icons local. Opening the dashboard must not contact any of these sites.
+function siteIcon(site) {
+    const path = (d, fill, attrs) => svgElement('path', { d, fill, ...attrs });
+    const circle = (cx, cy, r, fill) => svgElement('circle', { cx, cy, r, fill });
+    const square = fill => svgElement('rect', { x:1, y:1, width:22, height:22, rx:6, fill });
+    const white = '#fff', line = { stroke:white, 'stroke-width':1.7 };
+    let shapes;
+    switch (site) {
+    case 'youtube':
+        shapes = [svgElement('rect', { x:0, y:4, width:24, height:16, rx:5, fill:'#f0132b' }),
+            path('M10 8.4 16.3 12 10 15.6Z', white)];
+        break;
+    case 'telegram':
+        shapes = [circle(12,12,11.5,'#209dda'),
+            path('M5 11.6 18.2 6.5Q19.2 6.2 19 7.4L16.9 17.4Q16.6 18.5 15.6 17.8L10.7 14.2 16.2 9.1 8.9 13.5 5.2 12.4Q4.1 12 5 11.6', white)];
+        break;
+    case 'x':
+        shapes = [square('#121419'), path('M5 5H9.4L13 10 17.4 5H19L13.8 11 19 19H14.6L10.6 13.3 5.7 19H4L9.8 12.2ZM7.3 6.2 15.3 17.8H16.8L8.7 6.2Z',white,{'fill-rule':'evenodd'})];
+        break;
+    case 'chatgpt':
+        shapes = [square('#109478'), ...Array.from({ length:6 }, (_,i) =>
+            path('M9.3 13.6V7.7a3.9 3.9 0 0 1 7.4-1.6', 'none',
+                { ...line, 'stroke-width':1.35, transform:'rotate('+ i*60 +' 12 12)' }))];
+        break;
+    case 'google':
+        shapes = [path('M2.2 7.1A11 11 0 0 1 19.8 4.2L16.6 7.4A6.5 6.5 0 0 0 6 9.1Z','#ea4335'),
+            path('M2.2 16.9A11 11 0 0 1 2.2 7.1L6.1 10A6.5 6.5 0 0 0 6.1 14Z','#fbbc05'),
+            path('M2.2 16.9 6.1 14A6.5 6.5 0 0 0 16 17.1L19.6 20A11 11 0 0 1 2.2 16.9','#34a853'),
+            path('M12 10H22.6Q23.5 16.6 19.5 20.1L15.9 17.1Q17.9 15.9 18.1 14.2H12Z','#4285f4')];
+        break;
+    case 'instagram':
+        shapes = [square('#cf357a'), svgElement('rect', { x:5,y:5,width:14,height:14,rx:4,fill:'none',...line }),
+            svgElement('circle',{ cx:12,cy:12,r:3.3,fill:'none',...line }), circle(16.1,7.9,1,white)];
+        break;
+    case 'discord':
+        shapes = [square('#5865f2'), path('M4 16Q4 11 7 7L10 6 10.5 7H13.5L14 6 17 7Q20 11 20 16L16 18 15 16.4Q17 15.8 17.6 15Q12 17.4 6.4 15Q7 15.8 9 16.4L8 18Z',white),
+            circle(9.2,12.3,1.3,'#5865f2'),circle(14.8,12.3,1.3,'#5865f2')];
+        break;
+    default:
+        shapes = [path('M20 5V11H14M19.5 10A8 8 0 1 0 19 16','none',
+            { stroke:'currentColor','stroke-width':2,'stroke-linecap':'round','stroke-linejoin':'round' })];
+    }
+    return svgElement('svg', { viewBox:'0 0 24 24',width:24,height:24,'aria-hidden':'true',focusable:'false' }, shapes);
+}
+
+function siteStatus(result) {
+    if (!result) return ['',''];
+    if (result.error || !result.http_status) {
+        const label = { busy:'Занят', dns_failed:'Сбой DNS', address_blocked:'Блок DNS', tls_failed:'Сбой TLS',
+            transfer_timeout:'Тайм-аут', request_failed:'Сбой RPC' }[result.error];
+        return ['error', label || 'Нет ответа'];
+    }
+    if (result.http_status >= 400) return ['warning', 'HTTP ' + result.http_status];
+    const ms = metric(result.delay_ms);
+    return [result.http_status >= 300 ? 'warning' : 'success', ms === null ? 'HTTP ' + result.http_status : number(ms) + ' мс'];
+}
+
+function onDialogBackdrop(event) {
+    if (event.target !== event.currentTarget) return false;
+    const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+    return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+}
+
+function serverIcon(kind) {
+    const paths = {
+        close:'M6 6l12 12M6 18 18 6',
+        down:'M6 9l6 6 6-6',
+        pencil:'M4 16 16.5 3.5a2.83 2.83 0 0 1 4 4L8 20l-5 1Z M14.5 5.5l4 4',
+        check:'M5 12l4.5 4.5L19 7',
+        latency:'M2 12h5l3-8 4 16 3-8h5',
+        service:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M3 12h18M12 3c5 4 5 14 0 18-5-4-5-14 0-18Z',
+        speed:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'
+    };
+    return svgElement('svg', { viewBox:'0 0 24 24', width:20, height:20, 'aria-hidden':'true', focusable:'false' }, [
+        svgElement('path', { d:paths[kind], fill:'none', stroke:'currentColor', 'stroke-width':1.8,
+            'stroke-linecap':'round', 'stroke-linejoin':'round' })
+    ]);
+}
+
+// Group each result with its own time and response. Never attribute old
+// measurements to a changed profile, or a skipped download to a new run.
+function readingFields(kind, name, test, failure, busy, commonChange) {
+    const latency = kind === 'latency', speed = kind === 'speed';
+    const reading = latency ? {
+        at:test.latency_at, stale:test.latency_stale, expired:test.latency_expired,
+        error:test.latency_error, curl_code:test.latency_curl_code, http_status:test.latency_http_status
+    } : speed ? { ...test, stale:test.speed_stale, expired:test.speed_expired } : test.service || {};
+    const {at, stale, expired, error, curl_code:curl, http_status:http} = reading;
+    const skipped = speed && speedSkipped(failure);
+    const value = metric(latency ? test.latency : test.mbps);
+    const changed = stale && !expired, issue = failure || error;
+    const notes = [];
+    let result;
+    if (busy) result = 'Проверяем…';
+    else {
+        if (kind === 'service') result = failure && !changed ? 'Ошибка' : serviceStatus(test.service);
+        else if (changed && (at || value != null)) result = 'Устарела';
+        else if (skipped) result = 'Пропущен';
+        else if (issue) result = 'Ошибка';
+        else if (value === null) result = 'Нет замера';
+        else result = number(value) + (latency ? ' мс' : ' Мбит/с');
+        if (at) notes.push(timestamp(at, true));
+        if (changed && at && !commonChange) notes.push('Параметры изменились');
+        else if (expired) notes.push('Данные устарели');
+        if (!changed && at) {
+            if (latency) notes.push(test.latency_method === 'isolated' ? 'HTTPS GET' :
+                test.latency_method === 'clash' ? 'HTTPS через Clash' : 'HTTPS');
+            if (speed && !skipped && metric(test.bytes) !== null && metric(test.seconds) !== null) {
+                const size = test.bytes % 1048576 ? number(test.bytes) + ' Б' : number(test.bytes / 1048576) + ' МиБ';
+                const duration = test.seconds < 1 ? number(test.seconds * 1000) + ' мс' : number(test.seconds) + ' с';
+                notes.push(size + ' за ' + duration);
+            }
+            if (speed && !skipped && test.short_sample) notes.push('Короткая выборка');
+        }
+        if (!issue && !changed && count(http)) notes.push('HTTP\u00a0' + http);
+    }
+    const parts = [E('div', { 'class':'stk-reading-line' }, [
+        E('span', {}, [name]), E('strong', {}, [result])
+    ])];
+    if (notes.length) parts.push(E('small', {}, [notes.join(' · ')]));
+    if (!busy && issue) {
+        const problem = skipped || changed || (failure && failure !== error) ? diagnosticError(failure) : measurementDetail(issue, curl, http);
+        if (problem) parts.push(E('small', { 'class':'stk-reading-error' }, [problem]));
+        if (!changed && kind === 'service' && test.service_ok_at) {
+            const when = successAge(test.service_ok_at, Math.floor(Date.now() / 1000));
+            if (when) parts.push(E('small', {}, ['Успех · ' + when]));
+        }
+    }
+    return parts;
+}
+
+function viaStatus(result, site) {
+    if (!result?.ok || result.site !== site)
+        return result?.error === 'busy' ? 'Роутер занят' : 'Не удалось запустить проверку';
+    const code = count(result.http_status), delay = metric(result.delay_ms);
+    if (result.error || code < 100 || code > 599)
+        return Object.hasOwn(measurementErrors, result.error) ? measurementErrors[result.error] : 'Нет ответа по HTTPS';
+    return ['HTTP ' + code, delay !== null ? number(delay) + ' мс' : null,
+        code >= 400 ? 'Доступ не подтверждён' : code >= 300 ? 'Перенаправление' : null].filter(Boolean).join(' · ');
+}
+
+function showSiteResults(results) {
+    const dns = { fakeip:'Ответ Podkop (FakeIP)', address:'Обычный IPv4', failed:'Ошибка запроса', no_answer:'Нет адреса IPv4' };
+    const checks = Object.entries(siteNames).filter(([site]) => results[site]).map(([site, name]) => {
+        const r = results[site], code = r.http_status;
+        const blocked = r.error === 'address_blocked';
+        const issue = !r.ok ? (r.error === 'busy' ? 'Роутер занят. Повторите проверку позже.' :
+            r.error === 'recovery_required' ? diagnosticError(r.error) : 'Не удалось получить ответ роутера.') :
+            r.error === 'dns_failed' || blocked ? 'Не проверялся' : r.error ? diagnosticError(r.error) : null;
+        const delay = metric(r.delay_ms);
+        const info = [code ? 'HTTP ' + code : null, delay === null ? null : number(delay) + ' мс', issue].filter(Boolean);
+        return E('section', {}, [
+            E('strong', {}, [name, ...(r.at ? [' · ' + timestamp(r.at)] : [])]),
+            E('div', {}, [blocked ? 'Локальный или служебный IPv4' : dns[r.dns] || '',
+                r.dns ? ' · HTTPS · ' : '', info.join(' · ') || 'Нет ответа']),
+            ...(!r.error && code >= 300 ? [E('div', {}, code >= 400
+                ? 'Сайт отклонил запрос HEAD или вернул ошибку.' : 'Сайт предложил перенаправление. Переход не выполнялся.')] : [])
+        ]);
+    });
+    showReport('Проверка сайтов', [
+        E('p', {}, 'Время до начала ответа HTTPS с роутера после запроса DNS. В браузере с собственным DNS или VPN результат может отличаться.'),
+        ...checks
+    ], 'stk-site-report');
+}
+
+const rejectionLabels = {
+    unsupported_protocol: 'Протокол не поддерживается',
+    unsupported_transport: 'Транспорт не поддерживается',
+    unsupported_transport_options: 'Несовместимые параметры транспорта',
+    unsupported_vless_encryption: 'Дополнительное шифрование VLESS',
+    vless_fm: 'Требуется FinalMask',
+    vless_encryption_fm: 'Требуются FinalMask и шифрование VLESS',
+    unsupported_security: 'Несовместимый режим защиты',
+    unsupported_tls_fingerprint: 'Неподдерживаемый отпечаток TLS',
+    unrepresentable_stock_uri: 'Параметры нельзя передать в Podkop',
+    invalid_vless_uri: 'Некорректная ссылка VLESS',
+    unsupported_vless_uri_option: 'Неизвестный параметр ссылки VLESS',
+    invalid_peer: 'Некорректные данные подключения',
+    invalid_display_name: 'Некорректное название',
+    missing_reality_key: 'Нет ключа Reality',
+    duplicate_connection: 'Повтор подключения'
+};
+function rejectionLabel(reason) {
+    return Object.hasOwn(rejectionLabels, reason) ? rejectionLabels[reason] : 'Другая причина';
+}
+function reportLink(id, label, open) {
+    return E('button', { type:'button', 'class':'stk-report-link', id, click:open }, [label]);
+}
+function showReport(title, children, trigger) {
+    const close = () => {
+        ui.hideModal();
+        document.getElementById?.(trigger)?.focus({ preventScroll:true });
+    };
+    ui.showModal(title, [
+        E('div', { 'class':'stk-report' }, children),
+        E('div', { 'class':'right' }, [button('Закрыть', close)])
+    ]);
+}
+function importDetails(source, revision, skipped, revisionMatches) {
+    const content = E('div', { role:'status' });
+    const load = async () => {
+        dom.content(content, ['Загружаем записи…']);
+        try {
+            const result = await importReport(source);
+            if (!revisionMatches() || (result?.ok && result.revision !== revision)) {
+                dom.content(content, ['Отчёт изменился. Откройте его заново.']);
+                return;
+            }
+            if (!result?.ok || result.source !== source || !Array.isArray(result.rejected) || !result.rejected.length)
+                throw new Error('report_unavailable');
+            const groups = new Map();
+            for (const row of result.rejected) {
+                const proto = row.protocol === 'other' ? '' : row.protocol === 'hysteria2' ? 'Hysteria 2' : row.protocol.toUpperCase();
+                const label = rejectionLabel(row.reason);
+                const reason = proto && !label.includes(proto) ? proto + ' · ' + label : label;
+                if (!groups.has(reason)) groups.set(reason, []);
+                groups.get(reason).push(row.record + (row.outbound ? '.' + row.outbound : ''));
+            }
+            dom.content(content, [
+                ...Array.from(groups, ([why, records]) => E('div', { 'class':'stk-report-entry' }, [
+                    E('strong', {}, [why]), E('div', {}, ['№ ' + records.join(', ')])
+                ])),
+                ...(result.rejected.some(r => r.outbound) ? [E('p', {}, 'После точки указан номер подключения в профиле.')] : []),
+                ...(skipped > result.rejected.length ? [E('p', {}, 'Показано ' + result.rejected.length + ' из ' + skipped + '. В итогах учтены все.')] : [])
+            ]);
+        } catch (_) {
+            dom.content(content, ['Записи недоступны. ', button('Повторить', load)]);
+        }
+    };
+    let requested = false;
+    return E('details', { toggle:event => {
+        if (!event.target.open || requested) return;
+        requested = true;
+        return load();
+    } }, [E('summary', {}, 'Какие записи пропущены?'), content]);
+}
+function showImports(report, revisionMatches) {
+    const formats = { json:'Xray JSON', base64:'Ссылки Base64', uri:'Ссылки' };
+    showReport('Разбор подписок', [
+        E('div', {}, ['Последняя проверка · ' + timestamp(report.at)]),
+        ...(report.blocked ? [E('p', {}, 'В одной из подписок нет совместимых подключений. Список на роутере сохранён.')] : []),
+        ...report.sources.map((row, i) => {
+            const skipped = row.total - row.accepted;
+            return E('section', {}, [
+                E('strong', {}, ['Подписка ' + (i + 1) + ' · ' + formats[row.format]]),
+                ...(row.profiles !== row.total ? [E('div', {}, ['Профилей в источнике — ' + row.profiles])] : []),
+                E('div', {}, ['Подходит ' + row.accepted + ' из ' + row.total + ' · Пропущено ' + skipped]),
+                ...(row.without_fragment ? [E('p', {}, [
+                    E('strong', {}, 'Без TCP-фрагментации Xray — ' + row.without_fragment + '. '),
+                    'Для этих подключений сохранён прежний режим. Проверьте их доступность.'
+                ])] : []),
+                ...(skipped ? [
+                    E('ul', {}, Object.entries(row.reasons).map(([reason, n]) => E('li', {}, [rejectionLabel(reason) + ' — ' + n]))),
+                    importDetails(i + 1, report.revision, skipped, revisionMatches)
+                ] : [])
+            ]);
+        }),
+        E('p', {}, 'Дубликаты учитываются один раз. Список серверов на роутере меняется после применения подписки.')
+    ], 'stk-import-report');
+}
+const surveyDecisions = {
+    pending: 'Проверка ещё идёт',
+    interrupted: 'Проверка прервана до принятия решения',
+    unavailable: 'Для сравнения не хватило успешных замеров',
+    quarantine: 'Все остальные серверы в карантине',
+    stability: 'С поправкой на стабильность лидер не набрал нужного преимущества',
+    active_best: 'Активный сервер показал лучший результат или разделил первое место',
+    margin: 'Преимущество лидера меньше порога переключения',
+    unstable: 'В последнем замере лидер не показал нужного преимущества',
+    confirmation_failed: 'Не удалось повторно измерить обоих финалистов',
+    unconfirmed: 'Повторный замер не подтвердил нужного преимущества',
+    switched: 'Преимущество подтвердилось. Роутер переключился на лидера',
+    switch_failed: 'Роутер не подтвердил переключение'
+};
+function estimate(sample, speed) {
+    const delay = metric(sample?.delay);
+    if (!speed || delay === null) return delay;
+    return metric(sample.mbps) > 0 ? delay + 8388.608 / sample.mbps : null;
+}
+
+function confirmedGain(s, id) {
+    const r = s.survey;
+    if (r?.stale || r?.reason !== 'switched' || r.winner_id !== id || r.active_id === id ||
+        s.last_switch_reason !== 'best_latency' || !s.last_switch_at ||
+        !(r.start <= s.last_switch_at && s.last_switch_at <= r.at)) return null;
+    const before = estimate(r.confirm_active, true), after = estimate(r.confirm_winner, true);
+    return before > 0 && after > 0 && after < before ?
+        'На ' + number((before - after) / before * 100) + ' % меньше времени на 1 МиБ по перепроверке' : null;
+}
+
+function skippedReasons(skipped) {
+    return [
+        ['excluded', 'Исключены настройками'],
+        ['unreachable', 'Не ответили на обе пробы'],
+        ['latency', 'Нет замера задержки'],
+        ['service', 'Не прошли проверку сервиса'],
+        ['speed', 'Нет замера скорости']
+    ].filter(([key]) => count(skipped?.[key])).map(([key, label]) => label + ' — ' + skipped[key]).join(' · ');
+}
+function selectionText(s) {
+    if (s.runtime_available === false) return null;
+    const reason = s.last_switch_reason;
+    const label = reason === 'selected' || reason === 'manual' ? 'Выбран вручную' :
+        reason === 'best_latency' ? 'Выбран автоматически' : policyLabel(reason);
+    if (label === '—') return null;
+    return label + (s.last_switch_at ? ' · ' + timestamp(s.last_switch_at, true) : '');
+}
+
+function weekSummary(data, id) {
+    if (data?.id !== id || data.period !== '7d' || !Array.isArray(data.rows)) return null;
+    const end = Math.floor(Date.now() / 3600000) * 3600;
+    const rows = historyRows(data).filter(r => r.hour > end - periods['7d'] * 3600 && r.hour <= end && r.attempts);
+    const total = rows.reduce((n, r) => n + r.attempts, 0);
+    if (!total) return { text:'За 7 дней нет контрольных проб HTTPS.' };
+    const ok = rows.reduce((n, r) => n + r.successes, 0);
+    const percentage = (100 * ok / total).toLocaleString('ru-RU', { maximumFractionDigits:2 }) + ' %';
+    const incomplete = rows.length < periods['7d'] || data.sampling_lost || data.truncated;
+    return {
+        label: 'HTTPS за 7 дней · ' + percentage + (incomplete ? ' (неполные данные)' : ''),
+        text: 'Успешные пробы HTTPS за 7 дней · ' + number(ok) + ' из ' + number(total) + ' (' + percentage + ').' +
+            (incomplete ? ' История неполная. Часов с пробами — ' + rows.length + ' из 168.' : '')
+    };
+}
+
+function decisionHistory(rows, name) {
+    const assessments = {
+        pending: 'Проверка через 15 минут', improved: 'Связь улучшилась', stable: 'Без заметных изменений',
+        degraded: 'Связь ухудшилась', insufficient: 'Недостаточно данных', cancelled: 'Проверка отменена',
+        returned: 'Вернулись на прежний сервер', return_failed: 'Вернуться не удалось'
+    };
+    const entries = rows.filter(row => count(row?.at)).slice(0, 7).map(row => {
+        const other = row.winner_id && row.winner_id !== row.active_id;
+        const route = name(row.active_id) + (other ? (row.switched ? ' → ' : ' · кандидат ') + name(row.winner_id) : '');
+        const outcome = Object.hasOwn(assessments, row.assessment) ? assessments[row.assessment] : null;
+        const control = [['до', row.before_ms], ['после', row.after_ms]]
+            .filter(([, ms]) => metric(ms) !== null).map(([label, ms]) => label + ' ' + number(ms) + ' мс');
+        return E('div', { 'class':'stk-report-entry' }, [
+            E('strong', {}, [timestamp(row.at, true) + ' · ' + route]),
+            E('div', {}, [surveyDecisions[row.reason] || 'Причина неизвестна']),
+            ...(outcome ? [E('div', {}, [outcome])] : []),
+            ...(control.length ? [E('small', {}, ['Контроль HTTPS · ' + control.join(' · ')])] : [])
+        ]);
+    });
+    return E('details', {}, [E('summary', {}, 'Решения за 7 дней'),
+        ...(entries.length ? entries : [E('p', {}, 'За 7 дней решений пока нет.')])]);
+}
+function selectionDetails(state, name, history) {
+    const active = state.nodes?.find(n => n.selected), policy = state.policy;
+    const hour = String(policy?.auto_select_hour ?? 'anytime').padStart(2, '0');
+    const schedule = !state.enabled || !policy?.best_latency_enabled ? null : state.hold ?
+        'Плановые переключения приостановлены до ' + timestamp(state.hold.until) + '.' :
+        /^([01]?\d|2[0-3])$/.test(hour) ? 'Плановый выбор в ' + hour + ':00–' + hour +
+            ':59 по времени роутера. Ручная проверка только рекомендует сервер.' : null;
+    const control = state.control;
+    return [
+        ...(active ? [
+            E('strong', {}, [name(active.id)]),
+            E('div', {}, [selectionText(state) || 'Причина выбора не подтверждена.']),
+            ...(control?.at ? [E('div', {}, ['Контроль HTTPS · ' + timestamp(control.at) +
+                (control.ok === false ? ' · нет ответа' : control.ok !== true ? ' · нет данных' :
+                    metric(control.delay) !== null ? ' · ' + number(control.delay) + ' мс' : ' · есть ответ')])] : []),
+            history
+        ] : []),
+        ...(schedule ? [E('p', {}, [schedule])] : []),
+        ...(Array.isArray(state.decisions) ? [decisionHistory(state.decisions, name)] : [])
+    ];
+}
+function showComparison(state, byId, manual, history, repeat) {
+    const intro = manual ? [] : selectionDetails(state, byId, history);
+    if (!manual && !state.survey) {
+        showReport('Почему выбран этот сервер?', intro, 'stk-survey-report');
+        return;
+    }
+    const result = manual ? state.recommendation : state.survey;
+    const winner = manual ? result.id : result.winner_id;
+    const speed = !manual || metric(result.mbps) > 0;
+    const skipped = manual ? skippedReasons(result.skipped) : '';
+    const penalties = manual ? [] : [
+        ['на старте', result.active_penalty_percent],
+        ['у лидера', winner && winner !== result.active_id ? result.winner_penalty_percent : null]
+    ].filter(([, value]) => metric(value) !== null && value <= 50)
+        .map(([label, value]) => label + ' +' + number(value) + ' %');
+    let hasShortSample = false;
+    const entry = (label, id, sample) => {
+        const estimated = estimate(sample, speed);
+        let value = estimated === null ? 'Нет результата' : number(estimated) + ' мс';
+        if (speed && estimated !== null) {
+            const short = sample.short_sample === true;
+            if (short) hasShortSample = true;
+            value += ' (' + number(sample.delay) + ' мс · ' + (short ? '≈ ' : '') + number(sample.mbps) + ' Мбит/с)';
+        }
+        return E('div', { 'class':'stk-report-entry' }, [
+            E('strong', {}, [label + ' · ' + byId(id)]),
+            E('div', {}, [value]),
+            ...(manual && id === winner ? [E('small', {}, ['Замеров задержки ' + result.samples +
+                (speed && count(result.speed_samples) !== null ? ' · Замеров скорости ' + result.speed_samples : '')])] : [])
+        ]);
+    };
+    const pair = (title, first, next) => E('section', {}, [
+        E('strong', {}, [title]),
+        entry('На старте', result.active_id, first),
+        ...(winner && winner !== result.active_id ? [entry('Лидер', winner, next)] : [])
+    ]);
+    const summary = manual ? [
+        E('strong', {}, [result.compared === 1 ? 'Только один сервер прошёл отбор' :
+            speed ? 'Лучшее расчётное время загрузки 1 МиБ' : 'Наименьшая задержка HTTPS']),
+        E('div', {}, ['Сравнили ' + result.compared + ' из ' + result.total]),
+        ...(skipped ? [E('div', {}, [skipped])] : []),
+        ...(result.service ? [E('div', {}, ['Учтены только успешные проверки сервиса «' + (state.service_name || 'Telegram Web') + '».'])] : []),
+        E('section', {}, [
+            entry(winner === result.active_id ? 'Активный лидер' : 'Рекомендуем', winner, result),
+            ...(result.runner_up ? [entry(result.runner_up_id === result.active_id ? 'Второе место (активный)' : 'Второе место',
+                result.runner_up_id, result.runner_up)] : []),
+            ...(result.active_id && ![winner, result.runner_up_id].includes(result.active_id)
+                ? [entry('Активный', result.active_id, result.active)] : [])
+        ]),
+        ...(!result.active && result.active_id ? [E('p', {}, 'Активный сервер исключён из сравнения или у него нет всех нужных результатов.')] : []),
+        ...(repeat ? [repeat] : [])
+    ] : [
+        ...(result.stale ? [E('p', {}, 'Архивный отчёт. Изменились настройки, список серверов или срок действия замеров истёк.')] : []),
+        E('strong', {}, [surveyDecisions[result.reason] || 'Нет данных о решении']),
+        E('div', {}, ['Проверено ' + result.done + ' из ' + result.total + ' · Успешно ' + result.compared +
+            (count(result.quarantined) !== null ? ' · В карантине ' + result.quarantined : '')]),
+        ...(count(result.bypassed) ? [E('div', {}, ['Пропущено до перепроверки — ' + result.bypassed +
+            '. Серверы выше в рейтинге не прошли пороги переключения.'])] : []),
+        ...(penalties.length ? [E('div', {}, ['Поправка за ошибки · ' + penalties.join(' · ')])] : []),
+        ...(result.winner_id || result.active ? [pair(penalties.length ? 'Оценка без поправки' : 'Оценка для отбора',
+            result.active, result.winner)] : []),
+        ...(result.winner_id && result.winner_id !== result.active_id && result.raw_active
+            ? [pair('В этом проходе', result.raw_active, result.raw_winner)] : []),
+        ...(result.confirm_active || result.confirm_winner
+            ? [pair('Перепроверка', result.confirm_active, result.confirm_winner)] : []),
+        E('p', {}, ['Для переключения время должно сократиться минимум на ' + number(result.improvement_ms) +
+            ' мс и на ' + number(result.improvement_percent) + ' %. Перепроверка должна подтвердить оба условия.'])
+    ];
+    showReport(manual ? 'Сравнение результатов' : 'Почему выбран этот сервер?', [
+        ...intro,
+        ...(manual ? [E('div', {}, [timestamp(result.at)])] :
+            [E('section', {}, [E('strong', {}, 'Итоги автовыбора'), E('div', {}, [timestamp(result.at)])])]),
+        ...summary,
+        ...(hasShortSample ? [E('p', {}, '≈ Короткий замер. Передача данных заняла меньше 0,5 с, поэтому оценка скорости предварительная.')] : []),
+        E('p', {}, [(speed ? 'Время для 1 МиБ включает задержку HTTPS и время передачи данных. ' : '') +
+            'Для отбора учитываем до пяти последних сопоставимых замеров, чтобы один удачный результат не решал исход.'])
+    ], manual ? 'stk-recommend-report' : 'stk-survey-report');
+}
+
 return view.extend({
     inspect: async function(journal) {
         try {
@@ -598,6 +1065,8 @@ return view.extend({
             if (!id) {
                 this.batchToken = null;
                 this.progress = null;
+                this.siteResults = {};
+                this.via.clear();
                 this.failures = {};
                 this.retryGroups = [];
                 this.notify('Результаты замеров очищены.', 'info');
@@ -624,6 +1093,7 @@ return view.extend({
     },
     load: function() { return status(''); },
     focusKey: function() {
+        if (this.serverDialog.open) return null;
         const el = this.container.ownerDocument?.activeElement;
         if (!el?.matches?.('button,input,summary,select') || !this.container.contains(el)) return null;
         return { server: el.closest('[data-server]')?.dataset.server, tag: el.tagName, id: el.id,
@@ -638,24 +1108,47 @@ return view.extend({
         target?.focus({ preventScroll: true });
     },
     redraw: function(s, background = false) {
-        if (s) this.state = s;
+        // A completed apply or batch can replace this.state before the redraw.
+        // Compare with the profile generation that produced the site results.
+        const fromStatus = !!s;
+        s ??= this.state;
+        if (s) {
+            const route = s.selected_id ?? s.nodes?.find(n => n.selected)?.id;
+            if (route !== this.siteRoute || this.siteApply !== s.last_apply) {
+                this.siteResults = {};
+                this.week = null;
+                this.weekRequest = (this.weekRequest || 0) + 1;
+            }
+            this.siteRoute = route;
+            if (this.siteApply !== s.last_apply) this.via.clear();
+            this.siteApply = s.last_apply;
+            for (const [id, check] of this.via) {
+                if (!s.nodes?.some(n => n.id === id)) this.via.delete(id);
+                else if (Date.now() - check.received >= 300000) this.via.set(id, { site:check.site });
+            }
+            for (const [site, result] of Object.entries(this.siteResults))
+                if (Date.now() - result.received >= 300000) delete this.siteResults[site];
+            this.state = s;
+        }
         if (!this.container) return;
         const now = Date.now() / 1000;
-        const signature = JSON.stringify([this.state, Math.floor(now / 60)]);
-        if (background && s && !this.redrawPending && signature === this.renderedStatus) return;
+        const signature = JSON.stringify([this.state, Math.floor(now / 60), Object.keys(this.siteResults), [...this.via]]);
+        if (background && fromStatus && !this.redrawPending && signature === this.renderedStatus) return;
 
         const doc = this.container.ownerDocument, active = doc?.activeElement;
         // Replacing a focused select closes its native picker, including on mobile.
-        if (background && active?.tagName === 'SELECT' && this.container.contains(active)) {
+        if (background && active?.tagName === 'SELECT' && !this.serverDialog.open && this.container.contains(active)) {
             // Keep actions outside the focused picker in sync with the current status.
             dom.content(this.summaryPanel, this.summaryContent(this.state));
+            if (this.canWrite) dom.content(this.sitesPanel, this.siteContent(this.state));
             dom.content(this.recommendationPanel, this.recommendationContent(this.state));
             this.redrawPending = true;
             return;
         }
         const key = this.focusKey();
         const viewport = doc?.defaultView, left = viewport?.scrollX, top = viewport?.scrollY;
-        dom.content(this.container, this.content(this.state));
+        dom.content(this.dashboard, this.content(this.state));
+        this.updateServer();
         if (viewport && (viewport.scrollX !== left || viewport.scrollY !== top)) viewport.scrollTo({ left, top, behavior: 'instant' });
         if (active?.id === 'stk-search') {
             const input = this.container.querySelector('#stk-search');
@@ -752,16 +1245,66 @@ return view.extend({
             if (changed && event.target.open) return this.loadStatistics();
         } }, [E('summary', {}, 'Статистика HTTPS'), controls].concat(body));
     },
-    diagnosticsPanel: function(s) {
-        const control = s.control, recovery = s.recovery;
-        const applyIssue = s.last_apply_error;
-        return this.details('diagnostics', 'Диагностика', [detailFields([
-            ['Ошибка загрузки', diagnosticError(s.fetch_error)],
-            ['Ошибка применения', applyIssue !== s.fetch_stage_error && applyIssue !== 'pending_changed' ? diagnosticError(applyIssue) : null],
-            ['Проверка связи по HTTPS', control?.ok === true ? 'Успешно' : control?.ok === false ? 'Нет ответа' : control ? 'Неизвестно' : 'Не проверено'],
-            ['Неудачные пробы', control?.failures > 0 ? control.failures : null],
-            ['Восстановление', recovery?.stage ? policyLabel(recovery.stage) : null]
-        ])]);
+    checkSites: async function(only) {
+        if (!this.canWrite || this.localBusy || this.running || this.state.busy) return;
+        const sites = only ? [only] : Object.keys(siteNames);
+        const focus = this.focusKey(), root = this.container;
+        let current;
+        this.localBusy = true;
+        this.statusRevision++;
+        for (const id of sites) delete this.siteResults[id];
+        try {
+            // Each probe takes the router's job lock. Release it between sites.
+            for (const [i, id] of sites.entries()) {
+                if (root.isConnected === false || this.container !== root) break;
+                this.siteJob = { id, index:i + 1, total:sites.length };
+                if (i === 0) this.redraw();
+                else dom.content(this.sitesPanel, this.siteContent(this.state));
+                let reply;
+                try { reply = await siteCheck(id); } catch (_) { /* Continue with the remaining sites. */ }
+                if (this.container !== root) break;
+                const valid = reply?.ok && reply.site === id;
+                this.siteResults[id] = { ...(valid ? reply : { error:reply?.error || 'request_failed' }), received:Date.now() };
+            }
+            // A different tab or an automatic switch can change the route between probes.
+            if (root.isConnected !== false && this.container === root) {
+                try { current = await status(''); } catch (_) { /* No confirmed route. */ }
+                if (!Array.isArray(current?.nodes)) {
+                    current = null;
+                    this.siteResults = {};
+                    this.notify('Не удалось проверить активный сервер. Повторите проверку сайтов.');
+                }
+            }
+        } finally {
+            this.siteJob = null;
+            this.localBusy = false;
+            this.redraw(current);
+            const doc = root.ownerDocument;
+            if (focus && doc?.activeElement === doc?.body) this.restoreFocus(focus);
+        }
+    },
+    siteContent: function(s) {
+        const job = this.siteJob, disabled = this.localBusy || this.running || s.busy;
+        const tiles = Object.entries(siteNames).map(([id, name]) => {
+            const [tone, label] = job?.id === id ? ['pending','Проверяем'] : siteStatus(this.siteResults[id]);
+            return E('button', { type:'button', 'data-site':id, id:'stk-site-' + id,
+                'class':'stk-site' + (tone ? ' stk-site-' + tone : ''), disabled:disabled || null,
+                title:'Проверить ' + name + ' с роутера', 'aria-label':'Проверить ' + name,
+                'aria-describedby':label ? 'stk-reply-' + id : null, click:() => this.checkSites(id) }, [
+                siteIcon(id), E('span', {}, [name, ...(label ? [E('small', { id:'stk-reply-' + id }, [label])] : [])])
+            ]);
+        });
+        const progress = job?.total > 1 ? job.index + ' из ' + job.total : 'Проверить все';
+        tiles.push(E('button', { type:'button', id:'stk-site-all', 'class':'stk-site stk-site-all',
+            disabled:disabled || null, click:() => this.checkSites() }, [
+            siteIcon('all'), E('span', { 'aria-live':'polite' }, [progress])
+        ]));
+        return [
+            E('div', { 'class':'stk-site-grid' }, tiles),
+            ...(!job && Object.keys(this.siteResults).length ? [
+                reportLink('stk-site-report', 'Подробности проверки сайтов', () => showSiteResults(this.siteResults))
+            ] : [])
+        ];
     },
     serverName: function(node) { return this.marks?.get(node.id)?.alias || node.name; },
     serverLabeler: function(nodes) {
@@ -798,25 +1341,10 @@ return view.extend({
         }
         this.redraw();
     },
-    editAlias: function(node) {
-        const input = E('input', { type: 'text', maxlength: 64, 'aria-label': 'Своё название',
-            value: this.marks.get(node.id)?.alias || '' });
-        ui.showModal('Своё название', [
-            E('p', {}, [node.name]), input,
-            E('p', {}, 'Отметки хранятся в этом браузере. Очистите поле, чтобы вернуть исходное название.'),
-            E('div', { 'class': 'right' }, [
-                button('Отмена', ui.hideModal),
-                button('Сохранить название', () => {
-                    ui.hideModal();
-                    this.setMark(node, 'alias', input.value.trim().slice(0, 64));
-                })
-            ])
-        ]);
-        input.focus?.();
-    },
     matchesFilter: function(node) {
         const f = this.filters;
         return (!f.query || (node.name + ' ' + this.serverName(node)).toLowerCase().includes(f.query.trim().toLowerCase())) &&
+            (!f.hideQuarantine || node.selected || !quarantined(node)) &&
             (!f.favorite || this.marks.get(node.id)?.favorite) &&
             (!f.country || (countryCode(node) || 'unknown') === f.country) &&
             (!f.group || String(sourceGroup(node) ?? 'unknown') === f.group) &&
@@ -905,7 +1433,8 @@ return view.extend({
         }
     },
     showBestLatencyHelp: function() {
-        const { auto_speed_enabled: speed, auto_speed_full: full, auto_select_hour: hour } = this.state.policy || {};
+        const { auto_speed_enabled: speed, auto_speed_full: full, auto_select_hour: hour,
+            stability_enabled: stability, quarantine_enabled: quarantine, verify_switch_enabled: verify } = this.state.policy || {};
         const window = /^(?:[0-9]|1[0-9]|2[0-3])$/.test(hour) ? String(hour).padStart(2, '0') : null;
         let schedule = window ? 'По времени роутера ' + window + ':00–' + window + ':59.' : 'Плановый выбор разрешён в любое время.';
         let criteria;
@@ -922,6 +1451,12 @@ return view.extend({
         ui.showModal('Автоматический выбор сервера', [
             E('p', {}, schedule),
             E('p', {}, criteria),
+            ...(stability ? [E('p', {}, 'Роутер учитывает стабильность, если за 7 дней накопилось не менее 20 проб HTTPS хотя бы в 3 разных часах. ' +
+                'Ошибки увеличивают расчётное время максимум на 50 %. При достаточной истории за сутки и неделю учитываем оба периода поровну. Пороги и перепроверка сохраняются.')] : []),
+            ...(quarantine ? [E('p', {}, 'После 3 неудачных контрольных проб HTTPS подряд за 6 ч профиль попадает в карантин на 6 ч. ' +
+                'При повторах срок растёт до 12 и 24 ч. Плановый выбор пропускает такие серверы. Ручной выбор, мониторинг и аварийное восстановление доступны.')] : []),
+            E('p', {}, 'Через 15 минут после плановой смены сервера роутер оценивает связь по контрольным пробам HTTPS. ' +
+                (verify ? 'В окне автовыбора возможен один возврат после перепроверки обоих серверов.' : 'Автовозврат выключен.')),
             E('p', {}, 'При переключении могут измениться внешний IP и страна. Восстановление связи, возврат, переключение при высокой задержке и обновление подписки настраиваются отдельно.'),
             E('strong', {}, 'Рекомендация после полной проверки'),
             E('p', {}, 'Выберите «Все серверы» и «Задержка». Если добавить скорость, сравним расчётное время загрузки 1 МиБ. При проверке сервиса учитываются только успешные ответы.'),
@@ -1069,35 +1604,184 @@ return view.extend({
         if (test.latency != null) return latencyBadge(test.latency);
         return test.latency_error ? 'Замер не удался' : '—';
     },
-    serverDetails: function(node, serviceName, disabled, unavailable) {
-        const id = node.id;
-        // Don't build action buttons and technical rows for up to 128 closed cards.
-        const panel = E('div');
-        let loaded = false;
-        const show = () => {
-            if (loaded) return;
-            loaded = true;
-            const mark = this.marks.get(id);
-            dom.content(panel, [
-                ...(mark?.alias ? [E('p', {}, ['В подписке · ' + node.name])] : []),
-                E('div', { 'class': 'stk-buttons stk-individual-tests' }, Object.keys(labels).map(kind =>
-                    button(kind === 'service' ? serviceName : labels[kind], () => this.startTests([id], [kind]), unavailable))),
-                ...this.technicalDetails(id, node.test || {}),
-                E('div', { 'class': 'stk-buttons stk-individual-tests' }, [
-                    E('button', { type: 'button', 'class': 'cbi-button stk-alias', click: () => this.editAlias(node),
-                        disabled: disabled ? true : null }, 'Своё название'),
-                    E('label', {}, [E('input', { type: 'checkbox', 'class': 'stk-exclude', disabled: disabled ? true : null,
-                        checked: mark?.exclude ? true : null, change: event => this.setMark(node, 'exclude', event.target.checked) }),
-                        'Пропускать в групповых замерах'])
-                ]),
-                E('small', {}, 'Отметки сохраняются только в этом браузере.')
+    checkVia: async function(id, site, applied) {
+        if (this.inspector?.id !== id || !this.canWrite || this.localBusy || this.running || this.state.busy || capabilityBlocked(this.state, 'measurement') ||
+            !Object.hasOwn(siteNames, site) || this.state.last_apply !== applied || !this.state.nodes?.some(n => n.id === id)) return;
+        const root = this.container, panel = this.inspector;
+        panel.focus = panel.check;
+        panel.siteProblem = '';
+        this.localBusy = true;
+        this.statusRevision++;
+        this.via.set(id, { site, message:'Проверяем…' });
+        this.redraw();
+        let current, reply;
+        try {
+            try { reply = await siteVia(id, site); } catch (_) { /* Show a generic failure. */ }
+            if (this.container !== root || root.isConnected === false) return;
+            try { current = await status(''); } catch (_) { /* Cannot verify the profile. */ }
+            if (current?.last_apply === applied && current?.nodes?.some(n => n.id === id))
+                this.via.set(id, { site, message:viaStatus(reply, site), received:Date.now() });
+            else {
+                this.via.delete(id);
+                const problem = 'Не удалось подтвердить профиль сервера. Повторите проверку.';
+                if (this.inspector === panel) panel.siteProblem = problem;
+                else this.notify(problem);
+                if (!Array.isArray(current?.nodes)) current = null;
+            }
+        } finally {
+            this.localBusy = false;
+            if (this.container === root && root.isConnected !== false) this.redraw(current);
+        }
+    },
+    openServer: function(id) {
+        const dialog = this.serverDialog;
+        if (dialog.open && this.inspector?.id === id) return dialog;
+        const title = E('h3', { id:'stk-server-name' });
+        const context = E('div', { 'class':'stk-server-context' });
+        const panel = this.inspector = { id, title, context, readings:{}, notice:E('div', { role:'status' }) };
+        panel.close = E('button', { type:'button', 'class':'stk-icon-action', 'aria-label':'Закрыть',
+            autofocus:true, click:() => panel.editing ? this.toggleAlias(panel, false) : dialog.close() }, [serverIcon('close')]);
+        const measures = Object.keys(labels).map(kind => {
+            const value = E('div', { 'class':'stk-reading-value' });
+            const run = E('button', { type:'button', 'class':'stk-icon-action', 'data-measure':kind,
+                click:() => this.repeatReading(panel, kind) }, [siteIcon('refresh')]);
+            panel.readings[kind] = { value, run };
+            return E('div', { 'class':'stk-reading' }, [
+                serverIcon(kind), value, ...(this.canWrite ? [run] : [])
             ]);
+        });
+        dom.content(dialog, [
+            E('div', { 'class':'stk-server-head' }, [
+                E('div', { 'class':'stk-name-line' }, [title, ...(this.canWrite ? this.aliasControls(panel) : []), panel.close]),
+                context
+            ]),
+            E('div', { 'class':'stk-server-body' }, [
+                E('div', { 'class':'stk-readings' }, measures), panel.notice,
+                ...(this.canWrite ? [this.viaControls(panel), this.excludeControl(panel)] : [])
+            ])
+        ]);
+        this.updateServer();
+        if (this.inspector === panel) dialog.showModal();
+        return dialog;
+    },
+    closeServer: function() {
+        if (this.serverDialog.open) return;
+        const id = this.inspector?.id;
+        this.inspector = null;
+        dom.content(this.serverDialog, []);
+        const target = this.container.querySelector?.('[data-server="' + id + '"] .stk-open-server') ||
+            this.container.querySelector?.('#stk-search');
+        target?.focus({ preventScroll:true });
+    },
+    repeatReading: async function(panel, kind) {
+        if (this.inspector !== panel || panel.readings[kind].run.disabled) return;
+        panel.focus = panel.readings[kind].run;
+        panel.running = kind;
+        panel.feedback = '';
+        try {
+            const result = await this.startTests([panel.id], [kind]);
+            if (result?.state !== 'finished') panel.feedback = this.progress?.message || 'Проверка не завершена';
+        } finally {
+            panel.running = null;
+            if (this.inspector === panel) this.updateServer();
+        }
+    },
+    viaControls: function(panel) {
+        const id = panel.id;
+        panel.icon = E('span', { 'class':'stk-site-symbol' });
+        panel.site = E('select', { 'class':'cbi-input-select', 'aria-label':'Сайт через этот сервер',
+            change:event => {
+                panel.siteProblem = '';
+                this.via.set(id, {site:event.target.value});
+                this.updateServer();
+            } }, Object.entries(siteNames).map(([key, name]) => E('option', {value:key}, [name])));
+        panel.check = button('Проверить сайт', () => this.checkVia(id, panel.site.value, this.state.last_apply));
+        panel.reply = E('div', { role:'status' });
+        return E('div', { 'class':'stk-via' }, [
+            E('div', { 'class':'stk-site-choice' }, [panel.icon, panel.site]), panel.check, panel.reply
+        ]);
+    },
+    aliasControls: function(panel) {
+        const save = () => {
+            if (panel.save.disabled || !panel.editing || this.inspector !== panel) return;
+            const value = panel.alias.value.trim().slice(0, 64);
+            this.setMark(panel, 'alias', value === panel.alias.placeholder ? '' : value);
+            this.toggleAlias(panel, false);
         };
-        if (this.openDetails[id]) show();
-        return E('details', { open: this.openDetails[id] ? true : null, toggle: event => {
-            this.openDetails[id] = event.target.open;
-            if (event.target.open) show();
-        } }, [E('summary', {}, 'Подробности'), panel]);
+        panel.edit = E('button', { type:'button', 'class':'stk-icon-action', 'aria-label':'Переименовать сервер',
+            title:'Переименовать в этом браузере', click:() => this.toggleAlias(panel, true) }, [serverIcon('pencil')]);
+        panel.alias = E('input', { id:'stk-server-alias', type:'text', maxlength:64, 'aria-label':'Своё название',
+            hidden:true, keydown:event => {
+                if (event.key !== 'Enter' || event.isComposing) return;
+                event.preventDefault();
+                save();
+            } });
+        panel.save = E('button', { type:'button', 'class':'stk-icon-action stk-save-name', hidden:true,
+            'aria-label':'Сохранить название', title:'Сохранить название', click:save }, [serverIcon('check')]);
+        return [panel.edit, panel.alias, panel.save];
+    },
+    toggleAlias: function(panel, editing) {
+        panel.editing = panel.title.hidden = panel.edit.hidden = editing;
+        panel.alias.hidden = panel.save.hidden = !editing;
+        panel.close.setAttribute('aria-label', editing ? 'Отменить переименование' : 'Закрыть');
+        if (editing) {
+            const original = panel.alias.placeholder;
+            panel.alias.value = this.marks.get(panel.id)?.alias || (original.length <= 64 ? original : '');
+            panel.alias.focus?.();
+            panel.alias.select?.();
+        } else panel.edit.focus?.();
+    },
+    excludeControl: function(panel) {
+        panel.exclude = E('input', { type:'checkbox', 'class':'stk-exclude',
+            change:event => this.setMark(panel, 'exclude', event.target.checked) });
+        return E('label', { 'class':'stk-skip-group', title:'Только в этом браузере' },
+            [panel.exclude, 'Пропускать в групповых замерах']);
+    },
+    updateServer: function() {
+        const panel = this.inspector;
+        if (!panel) return;
+        const s = this.state, nodes = s.nodes || [], node = nodes.find(n => n.id === panel.id);
+        if (!node) {
+            this.serverDialog.close();
+            return;
+        }
+        const id = node.id, mark = this.marks.get(id), source = sourceGroup(node);
+        const disabled = !!(s.busy || this.running || this.localBusy);
+        const unavailable = disabled || !!capabilityBlocked(s, 'measurement');
+        const status = [source && 'Подписка ' + source, node.selected ? 'Активный' :
+            id === s.preferred_id ? 'Предпочтительный' : null,
+            quarantined(node) && 'Карантин до ' + timestamp(node.quarantine_until, true),
+            mark?.alias && 'В подписке · ' + node.name];
+        dom.content(panel.title, [this.serverLabeler(nodes)(node)]);
+        dom.content(panel.context, [status.filter(Boolean).join(' · ')]);
+        const test = node.test || {}, failures = this.currentFailures(id, test);
+        const names = { ...labels, service:s.service_name || labels.service };
+        const actions = { latency:'Измерить задержку', service:'Проверить ' + names.service, speed:'Измерить скорость' };
+        const changed = test.latency_stale && test.speed_stale && test.service?.stale &&
+            test.latency_at && test.at && test.service.at && !test.latency_expired && !test.speed_expired && !test.service.expired;
+        for (const [kind, {value, run}] of Object.entries(panel.readings)) {
+            const busy = panel.running === kind;
+            dom.content(value, readingFields(kind, names[kind], test, failures[kind]?.error, busy, changed));
+            run.disabled = unavailable;
+            run.setAttribute('aria-label', actions[kind]);
+            run.title = actions[kind] + (kind === 'speed' && count(s.speed_bytes) ? ' · до ' + budgetMiB(s.speed_bytes) : '');
+        }
+        dom.content(panel.notice, [panel.feedback || (changed ? 'Параметры изменились. Повторите замеры.' : '')]);
+        if (!this.canWrite) return;
+        const {site, message} = this.via.get(id) || {site:panel.site.value || 'youtube'};
+        if (panel.site.value !== site) panel.site.value = site;
+        dom.content(panel.icon, [siteIcon(site)]);
+        panel.site.disabled = panel.check.disabled = unavailable;
+        dom.content(panel.reply, [panel.siteProblem || message || 'Через этот сервер без переключения']);
+        panel.alias.placeholder = node.name;
+        panel.exclude.checked = !!mark?.exclude;
+        panel.edit.disabled = panel.save.disabled = panel.alias.disabled = panel.exclude.disabled = disabled;
+        if (panel.focus && !unavailable) {
+            const doc = this.container.ownerDocument;
+            if (doc && (doc.activeElement === doc.body || doc.activeElement === this.serverDialog))
+                panel.focus.focus({ preventScroll:true });
+            panel.focus = null;
+        }
     },
     currentFailures: function(id, test) {
         const failures = this.failures[id] || {};
@@ -1107,24 +1791,6 @@ return view.extend({
             if (failure.key !== readingKey(kind, test, failure.error)) delete failures[kind];
         }
         return failures;
-    },
-    technicalDetails: function(id, test) {
-        const service = test.service;
-        const local = this.currentFailures(id, test);
-        const failures = { latency: local.latency?.error, service: local.service?.error, speed: local.speed?.error };
-        const source = test.latency_method === 'isolated' ? 'HTTPS GET' : test.latency_method === 'clash' ? 'HTTPS через Clash' : 'HTTPS';
-        const when = (at, stale, expired) => at ? timestamp(at, true) + (stale ? expired ? ' (устарело)' : ' (параметры изменились)' : '') : null;
-        const rows = [
-            ['Задержка ' + source, when(test.latency_at, test.latency_stale, test.latency_expired)],
-            ['Ответ', measurementDetail(failures.latency || test.latency_error, test.latency_curl_code, test.latency_http_status)],
-            ['Сервис по HTTPS', when(service?.at, service?.stale, service?.expired)],
-            ['Ответ сервиса', measurementDetail(failures.service || service?.error, service?.curl_code, service?.http_status)],
-            ['Загрузка по HTTPS', when(test.at, test.speed_stale, test.speed_expired)],
-            ['Выборка', metric(test.bytes) !== null && metric(test.seconds) !== null ? number(test.bytes) + ' Б за ' + number(test.seconds) + ' с' : null],
-            ['Пропуск', speedSkipped(failures.speed) ? diagnosticError(failures.speed) : null],
-            ['Ответ при загрузке', measurementDetail(speedSkipped(failures.speed) ? test.error : failures.speed || test.error, test.curl_code, test.http_status)]
-        ].filter(([, value]) => value);
-        return rows.length ? [detailFields(rows)] : [];
     },
     confirmDirect: function(active) {
         const cap = count(this.state.speed_bytes);
@@ -1208,14 +1874,72 @@ return view.extend({
             E('div', { role: 'status', 'aria-live': 'polite' }, [
                 prefix + (this.stopping && this.running ? 'Останавливаем проверку…' : message)
             ]),
-            ...(this.running ? [E('progress', { value: done, max: total, 'aria-label': 'Прогресс проверки серверов' })] : [])
+            ...(this.running ? [E('progress', { value: done, max: total, 'aria-label': 'Прогресс проверки серверов' })] :
+                this.finalistResults(this.progress.finalists))
         ];
+    },
+    finalistControl: function(s) {
+        const r = s.recommendation;
+        if (!this.canWrite || !r?.runner_up_id || r.runner_up_id === r.id) return null;
+        const ids = [r.id, r.runner_up_id], kinds = this.selectedTests();
+        if (!ids.every(id => s.nodes?.some(n => n.id === id))) return null;
+        const speed = kinds.includes('speed'), cap = count(s.speed_bytes), applied = s.last_apply, at = r.at, service = s.service_name;
+        const excluded = ids.some(id => this.marks.get(id)?.exclude);
+        const blocked = excluded || !kinds.length || (speed && !cap) || this.running || this.localBusy || s.busy || capabilityBlocked(s, 'measurement');
+        const tests = kinds.map(k => k === 'service' ? s.service_name || labels.service : labels[k]).join(' · ');
+        const note = excluded ? 'Один из лидеров исключён из групповых замеров.' :
+            !kinds.length ? 'Выберите проверки в разделе «Замеры».' :
+            speed && !cap ? 'Лимит трафика неизвестен.' : tests + (speed ? ' · до ' + budgetMiB(2 * cap) + ' за оба сервера' : '');
+        return E('div', {}, [
+            E('small', {}, [note]),
+            E('div', {}, [button('Повторить топ-2', () => {
+                if (blocked) return;
+                ui.hideModal();
+                const current = this.state;
+                if (current.last_apply !== applied || current.recommendation?.at !== at ||
+                    current.recommendation?.id !== ids[0] || current.recommendation?.runner_up_id !== ids[1] ||
+                    (speed && current.speed_bytes !== cap) || (kinds.includes('service') && service !== current.service_name) || current.busy)
+                    return this.notify('Данные изменились. Откройте сравнение заново.');
+                return this.startTests(ids, kinds, 'finalists');
+            }, blocked)])
+        ]);
+    },
+    finalistResults: function(job) {
+        const s = this.state;
+        if (!job || job.applied !== s.last_apply || job.receipt.token !== s.batch?.token) return [];
+        const { ids, kinds, receipt } = job, nodes = ids.map(id => s.nodes?.find(n => n.id === id));
+        if (nodes.some(n => !n)) return [];
+        // Per-node tests can retain an earlier speed during cooldown. Only read this receipt.
+        const fields = kinds.slice(), label = this.serverLabeler(s.nodes);
+        if (fields.includes('latency') && fields.includes('speed') &&
+            ids.every(id => estimate(receipt.pair?.[id], true) !== null && !receipt.errors?.[id]))
+            fields.push('estimate');
+        const titles = { ...labels, service: job.service || labels.service, estimate:'Расчёт на 1 МиБ' };
+        const value = (id, kind) => {
+            const error = receipt.errors?.[id]?.[kind], sample = receipt.pair?.[id];
+            if (error) return Object.hasOwn(measurementErrors, error) ? measurementErrors[error] : 'Замер не удался';
+            if (kind === 'estimate') return number(estimate(sample, true)) + ' мс';
+            if (kind === 'latency' && metric(sample?.delay) !== null) return number(sample.delay) + ' мс';
+            if (kind === 'speed' && metric(sample?.mbps) > 0) return (sample.short_sample ? '≈ ' : '') + number(sample.mbps) + ' Мбит/с';
+            if (kind === 'service' && typeof sample?.service_ok === 'boolean') return sample.service_ok ? 'Доступен' : 'Недоступен';
+            return 'Нет результата';
+        };
+        return [E('table', { 'class':'stk-compare', 'aria-label':'Повтор двух лидеров' }, [
+            E('thead', {}, [E('tr', {}, [E('th', {}, 'Повтор топ-2'), ...nodes.map(n => E('th', { scope:'col' }, [label(n)]))])]),
+            E('tbody', {}, fields.map(kind => E('tr', {}, [
+                E('th', { scope:'row' }, [titles[kind]]), ...ids.map(id => E('td', {}, [value(id, kind)]))
+            ])))
+        ])];
     },
     runTests: async function(ids, kinds, scope, quality) {
         if (this.running || this.localBusy || !this.canWrite || capabilityBlocked(this.state, 'measurement')) return;
         if (this.sortMode !== 'subscription')
             this.sortSnapshot = new Map((this.state.nodes || []).map(node => [node.id, sortScore(node, this.sortMode)]));
         const shownCap = count(this.state.speed_bytes);
+        const individual = !scope && ids.length === 1;
+        const applied = this.state.last_apply, serviceName = this.state.service_name;
+        const finalists = scope === 'finalists' ? { ids, kinds, applied:this.state.last_apply,
+            at:this.state.recommendation.at, service:this.state.service_name } : null;
         this.testFocus = this.focusKey();
         this.running = true; this.stopping = false;
         this.batchToken = null;
@@ -1233,15 +1957,27 @@ return view.extend({
             }
             if (capabilityBlocked(s, 'measurement')) throw new Error(compatibilityReason(s.compatibility.capabilities.measurement.reason));
             if (s.busy) throw new Error('Роутер выполняет другое задание');
+            if (individual && (s.last_apply !== applied || !s.nodes?.some(node => node.id === ids[0]) ||
+                (kinds.includes('service') && s.service_name !== serviceName)))
+                throw new Error('Сервер или параметры проверки изменились. Проверьте выбор и повторите замер.');
             if (scope) {
                 const nodes = s.nodes || [];
                 if (!quality) this.syncMarks();
                 let current;
                 if (quality) current = scopeServers(nodes, 'active');
-                else if (scope === 'retry') current = nodes.filter(n => ids.includes(n.id) && !this.marks.get(n.id)?.exclude);
+                else if (scope === 'retry' || finalists) current = nodes.filter(n => ids.includes(n.id) && !this.marks.get(n.id)?.exclude);
                 else current = scope === this.scope ? this.measurementServers(nodes, scope) : [];
                 if (current.length !== ids.length || current.some(node => !ids.includes(node.id)))
                     throw new Error('Список серверов изменился. Запустите проверку снова.');
+                if (finalists) {
+                    if (s.last_apply !== finalists.applied || s.recommendation?.at !== finalists.at ||
+                        (kinds.includes('service') && s.service_name !== finalists.service) ||
+                        s.recommendation?.id !== ids[0] || s.recommendation?.runner_up_id !== ids[1])
+                        throw new Error('Состав лидеров изменился. Откройте сравнение заново.');
+                    const wait = Math.max(...current.map(n => count(n.test?.speed_next_at))) - Math.floor(Date.now() / 1000);
+                    if (kinds.includes('speed') && wait > 0 && wait <= 60)
+                        throw new Error('Перед повтором скорости подождите ' + wait + ' с.');
+                }
             }
             const speed = quality || kinds.includes('speed'), cap = speed ? count(s.speed_bytes) : 0;
             if (speed && !cap) throw new Error('Лимит трафика неизвестен. Обновите список.');
@@ -1317,6 +2053,8 @@ return view.extend({
                         }
                     }
                     if (!quality && scope !== 'retry') this.retryGroups = failedGroups(ids, kinds, receipt);
+                    if (finalists && receipt.state === 'finished')
+                        this.progress.finalists = { ...finalists, receipt };
                     message = finishMessage(receipt);
                     if (scope === 'retry' && kinds.includes('speed') && receipt.skipped)
                         message += ' Пропущенные замеры скорости можно повторить вручную через минуту.';
@@ -1334,46 +2072,115 @@ return view.extend({
         } catch (error) { message = error.message || 'Связь потеряна. Обновите список.'; }
         finally { this.running = false; this.sortSnapshot = null; this.progress.message = message; this.redraw(undefined, true); }
     },
+    compareReport: async function(s, manual) {
+        const label = this.serverLabeler(s.nodes || []);
+        const active = s.nodes?.find(n => n.selected);
+        const history = E('div', { role:'status' }, 'Загружаем статистику HTTPS…');
+        showComparison(s, id => {
+            const node = s.nodes?.find(n => n.id === id);
+            return node ? label(node) : 'Сервер вне списка';
+        }, manual, history, manual && this.finalistControl(s));
+        if (manual || !active) return;
+        // Read weekly history only when requested. A late reply belongs to this snapshot.
+        const request = this.weekRequest = (this.weekRequest || 0) + 1;
+        let summary;
+        try { summary = weekSummary(await statistics(active.id, '7d'), active.id); } catch (_) {}
+        dom.content(history, [summary?.text || 'Не удалось загрузить статистику HTTPS.']);
+        if (request === this.weekRequest && this.siteRoute === active.id && s.last_apply === this.state.last_apply) {
+            this.week = summary?.label ? { id:active.id, label:summary.label, until:Math.floor(Date.now() / 1000) + 300 } : null;
+            if (this.weekLabel) dom.content(this.weekLabel, this.week ? [this.week.label] : []);
+        }
+    },
+    importsLink: function(s) {
+        const report = s.import_summary;
+        if (!report?.sources?.length) return null;
+        const accepted = report.sources.reduce((n, r) => n + r.accepted, 0);
+        const total = report.sources.reduce((n, r) => n + r.total, 0);
+        return reportLink('stk-import-report', 'Подходит ' + accepted + ' из ' + total,
+            () => showImports(report, () => this.state.import_summary?.revision === report.revision));
+    },
     summaryContent: function(s) {
         const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
         const unavailable = capability => disabled || capabilityBlocked(s, capability);
         const nodes = s.nodes || [], active = nodes.find(n => n.selected), preferred = nodes.find(n => n.id === s.preferred_id);
-        const preferredNote = preferred ? {manual: 'Выбран вручную', best_latency: 'Выбран автоматически'}[s.selection_origin] : null;
-        const activeNote = active && preferred && active.id !== preferred.id ? policyLabel(s.last_switch_reason) : null;
+        const name = this.serverLabeler(nodes);
         const subscription = this.subscriptionJob || (s.busy && s.subscription_progress);
+        const imports = !subscription && this.importsLink(s);
+        const control = s.control, now = Math.floor(Date.now() / 1000);
+        const recent = control?.at > 0 && control.at <= now && now - control.at <= 600;
+        const healthy = recent && control.ok === true && s.runtime_available !== false;
+        const metrics = [], test = active?.test;
+        if (test && !test.speed_stale && !test.error && metric(test.mbps) > 0)
+            metrics.push((test.short_sample ? '≈ ' : '') + number(test.mbps) + ' Мбит/с');
+        if (recent && control.ok && metric(control.delay) !== null)
+            metrics.push('HTTPS · ' + number(control.delay) + ' мс');
+        else if (!recent && !test?.latency_stale && !test?.latency_error && metric(test?.latency) !== null)
+            metrics.push('Задержка · ' + number(test.latency) + ' мс');
+        this.weekLabel = E('div', {}, this.week?.id === active?.id && this.week?.until > now ? [this.week.label] : []);
+        const reason = active && selectionText(s);
+        const gain = reason && confirmedGain(s, active.id);
+        const action = (id, label, title, fn, blocked) =>
+            E('button', { type:'button', 'class':'stk-report-link', id, title, 'aria-label':title, disabled:blocked || null, click:fn }, [label]);
         this.subscriptionLabel = subscription ? E('div', {}, subscriptionInfo(subscription)) : null;
+        const report = s.import_summary;
+        const pending = s.pending && !s.pending_stale && count(s.pending_count) > 0;
+        const prepared = !subscription && !report?.blocked && (s.pending || !s.fetch_stage_error);
+        const status = report?.blocked ? 'Импорт остановлен' : s.pending_stale ? 'Версия подписки устарела' :
+            s.pending ? 'Ожидает применения' : s.fetch_error ? 'Ошибка загрузки' :
+            s.fetch_stage_error ? 'Ошибка подготовки' : s.last_success ? 'Нет изменений' : 'Ещё не проверена';
+        const note = report?.blocked ? timestamp(report.at, true) : prepared && s.fetch_error ? diagnosticError(s.fetch_error) :
+            pending ? 'В списке ' + (s.nodes?.length ?? s.count ?? 0) + ' · Подготовлено ' + s.pending_count : timestamp(s.last_success, true);
+        const warnings = [];
+        if (s.runtime_available === false) warnings.push('Не удалось подтвердить активный сервер');
+        if (control?.ok === false) warnings.push('Нет ответа по HTTPS');
+        else if (control && control.ok == null) warnings.push('Нет данных о связи по HTTPS');
+        if (control?.failures > 0) warnings.push('Неудачные пробы · ' + control.failures);
+        if (s.recovery?.stage && policyLabel(s.recovery.stage) !== '—') warnings.push(policyLabel(s.recovery.stage));
+        if (!subscription && s.fetch_error && !prepared) warnings.push(diagnosticError(s.fetch_error));
+        const apply = s.last_apply_error;
+        if (!subscription && apply && apply !== s.fetch_stage_error && apply !== 'pending_changed' && apply !== 'pending_expired')
+            warnings.push(applyFailure(apply));
         return [
-            E('h2', {}, 'Серверы и подписка'),
-            E('dl', { 'class': 'stk-summary stk-grid', 'aria-label': 'Сводка' }, [
-                ...(active && active.id === s.preferred_id
-                    ? [['Активный и предпочтительный сервер', this.serverName(active),
-                        s.last_switch_reason === 'restored_manual' ? policyLabel(s.last_switch_reason) : preferredNote]]
-                    : [['Активный сервер', active ? this.serverName(active) : '—', activeNote],
-                        ['Предпочтительный сервер', preferred ? this.serverName(preferred) : '—', preferredNote]]),
-                ...(active && s.control?.at && s.control.ok === true && metric(s.control.delay) !== null
-                    ? [['Контроль HTTPS · активный', number(s.control.delay) + ' мс', timestamp(s.control.at, true)]] : []),
-                ...(subscription ? [['Подписка', E('div', {}, [
-                    this.subscriptionLabel, E('progress', { 'aria-label': 'Обновление подписки' })
-                ])]] : s.pending || !s.fetch_stage_error
-                    ? [['Подписка', s.pending_stale ? 'Версия подписки устарела' : s.pending ? 'Ожидает применения'
-                        : s.fetch_error ? 'Ошибка загрузки' : s.last_success ? 'Нет изменений' : 'Ещё не проверена',
-                        s.fetch_error ? diagnosticError(s.fetch_error) : timestamp(s.last_success)]]
-                    : []),
-                ...(s.enabled === false ? [['Автоматизация', 'Выключена']] : [])
-            ].map(([label, value, note]) => E('div', { 'class': 'stk-card' }, [
-                E('dt', {}, label),
-                E('dd', {}, [
-                    typeof value === 'string' ? E('strong', {}, [value]) : value,
-                    ...(note && note !== '—' ? [E('div', {}, [note])] : [])
+            E('dl', { 'class': 'stk-summary', 'aria-label': 'Сводка' }, [
+                E('div', { 'class': 'stk-card stk-current' }, [
+                    E('dt', { 'class': active && healthy ? 'stk-connected' : null }, s.runtime_available === false ? 'Последний сервер' : 'Активный сервер'),
+                    E('dd', {}, [
+                        E('h2', {}, [active ? name(active) : '—']),
+                        ...(active && metrics.length ? [E('div', { 'class':'stk-current-values' }, [metrics.join(' · ')])] : []),
+                        this.weekLabel,
+                        ...(reason ? [E('div', {}, [reason])] : []),
+                        ...(gain ? [E('div', {}, [gain])] : []),
+                        ...(preferred && preferred !== active ? [E('div', {}, ['Предпочтительный сервер ' + name(preferred)])] : []),
+                        E('div', { 'class':'stk-buttons stk-current-actions' }, [
+                            ...(active || s.survey || s.decisions?.length ? [reportLink('stk-survey-report', 'Почему выбран?', () => this.compareReport(s, false))] : []),
+                            action('stk-history', 'История', 'История изменений', () => this.inspect(true)),
+                            ...(s.hold ? [button('Возобновить переключения', () => this.changeDiagnostics(s.hold.id, 0), disabled)] :
+                                active ? [action('stk-pause', 'Пауза', 'Пауза переключений', () => this.chooseHold(active), unavailable('switch'))] : []),
+                            ...(active ? [action('stk-test-active', 'Проверить', 'Проверить активный сервер',
+                                () => this.startTests([active.id], ['latency', 'service']), unavailable('measurement'))] : [])
+                        ])
+                    ])
+                ]),
+                E('div', { 'class':'stk-card stk-subscription' }, [
+                    E('dt', {}, 'Подписка'),
+                    E('dd', {}, [
+                        ...(subscription ? [this.subscriptionLabel, E('progress', { 'aria-label': 'Обновление подписки' })] : [
+                            E('strong', {}, [status]),
+                            E('div', { 'class':'stk-buttons' }, [
+                                ...(note && note !== '—' ? [E('span', {}, [note])] : []),
+                                ...(imports ? [imports] : [])
+                            ])
+                        ]),
+                        E('div', { 'class':'stk-buttons stk-sub-actions' }, [
+                            button('Проверить подписку', () => this.operation('fetch'), unavailable('fetch')),
+                            ...(s.pending ? [button('Применить изменения', () => this.confirmApply(), unavailable('apply') || (!s.pending_confirmable && unavailable('fetch')))] : [])
+                        ])
+                    ])
                 ])
-            ]))),
+            ]),
+            ...(s.enabled === false ? [E('p', { role:'status' }, 'Автоматизация выключена')] : []),
+            ...(warnings.length ? [E('div', { 'class':'stk-notice', role:'status' }, [warnings.join(' · ')])] : []),
             ...(s.hold ? [E('p', { role: 'status' }, ['Плановые переключения приостановлены до ' + timestamp(s.hold.until)])] : []),
-            E('div', { 'class': 'stk-buttons' }, [
-                ...(s.hold ? [button('Возобновить переключения', () => this.changeDiagnostics(s.hold.id, 0), disabled)] :
-                    active ? [button('Пауза переключений', () => this.chooseHold(active), unavailable('switch'))] : []),
-                button('История изменений', () => this.inspect(true)),
-                button('Проверить подписку', () => this.operation('fetch'), unavailable('fetch'))
-            ].concat(s.pending ? [button('Применить изменения', () => this.confirmApply(), unavailable('apply') || (!s.pending_confirmable && unavailable('fetch')))] : [])),
             ...(!subscription && s.last_apply_error === 'pending_expired' && !s.pending_confirmable
                 ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
                     E('strong', {}, 'Срок подтверждения истёк'),
@@ -1384,7 +2191,7 @@ return view.extend({
                     E('strong', {}, 'Подписка изменилась во время проверки'),
                     E('p', {}, 'Для применения новой версии требуется подтверждение.')
                 ])] : []),
-            ...(!subscription && s.fetch_stage_error ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
+            ...(!subscription && !s.import_summary?.blocked && s.fetch_stage_error ? [E('div', { 'class': 'stk-notice', role: 'status' }, [
                 E('strong', {}, 'Подписка скачана, подготовка не удалась'),
                 E('p', {}, [compatibilityReason(s.fetch_stage_error)]),
                 ...(count(s.downloaded_count) !== null ? [E('p', {}, 'Серверов в новой подписке: ' + s.downloaded_count +
@@ -1409,17 +2216,23 @@ return view.extend({
         metrics.push('Сравнили ' + result.compared + ' из ' + result.total, 'Замеров задержки ' + result.samples);
         const disabled = !this.canWrite || this.localBusy || s.busy || capabilityBlocked(s, 'switch');
         const active = node.selected || s.selected_id === node.id;
-        const action = active ? E('strong', {}, 'Уже активен') : button('Переключиться', () => {
+        const report = result.at ? [reportLink('stk-recommend-report', 'Сравнить результаты', () => this.compareReport(s, true))] : [];
+        if (active) return [E('div', { 'class':'stk-recommendation', role:'status' }, [
+            E('strong', {}, result.compared === 1 ? 'Отбор прошёл только активный сервер' : 'Активный сервер в лидерах'),
+            ...report
+        ])];
+        const action = button('Переключиться', () => {
             const current = this.recommendedServer(this.state);
             if (current?.id !== node.id || current.selected || this.state.selected_id === node.id) return;
             return this.operation('select', node.id);
         }, disabled);
         // A refresh must not redirect keyboard focus to a different server's switch button.
-        if (!active) action.id = 'stk-recommend-' + node.id;
+        action.id = 'stk-recommend-' + node.id;
         return [E('div', { 'class': 'stk-recommendation' }, [
             E('div', { role: 'status' }, [
                 'Рекомендуем ', E('strong', {}, [name]),
-                E('div', {}, [metrics.join(' · ')])
+                E('div', {}, [metrics.join(' · ')]),
+                ...report
             ]),
             action
         ])];
@@ -1428,6 +2241,7 @@ return view.extend({
         const disabled = !!s.busy || !this.canWrite || this.running || this.localBusy;
         const unavailable = capability => disabled || capabilityBlocked(s, capability);
         const autoSpeedIssue = autoSpeedStatus(s);
+        const testsOpen = this.showTests || !!this.running;
         const nodes = s.nodes || [], active = nodes.find(n => n.selected), serviceName = s.service_name || 'Telegram Web';
         const groups = new Map(), labelFor = this.serverLabeler(nodes);
         const countries = new Set(), byId = new Map(), visible = new Set();
@@ -1493,8 +2307,8 @@ return view.extend({
         const retry = this.retryGroups.map(g => ({ kind: g.kind,
             ids: g.ids.filter(id => byId.has(id) && !this.marks.get(id)?.exclude) })).filter(g => g.ids.length);
         const now = Math.floor(Date.now() / 1000);
-        const metrics = n => {
-            const t = n.test || {}, service = t.service;
+        const metrics = (n, card = false) => {
+            const t = n.test || {};
             let speed = metric(t.mbps) === null ? (t.error ? 'Замер не удался' : '—') :
                 number(t.mbps) + ' Мбит/с' + (t.short_sample ? ' (короткая выборка)' : '');
             if (t.speed_stale && (t.at || t.mbps != null)) speed = t.speed_expired && t.mbps != null ? speed + ' (устарело)' : 'Устарела';
@@ -1503,31 +2317,31 @@ return view.extend({
                 speed = 'Пропущен, обе проверки соединения не удались' + (t.mbps != null && !t.speed_stale ? '. Ранее ' + speed : '');
             else if (speedIssue === 'speed_cooldown' && !t.speed_stale)
                 speed = t.mbps != null ? 'Пропущен, ранее ' + speed : 'Пропущен';
-            const check = !service || (service.stale && !service.at) ? 'Не проверен' :
-                service.stale ? 'Устарел' : service.ok ? 'Доступен' : 'Недоступен';
-            const age = (value, at, summary, units) => {
+            const age = (value, when, summary, units) => {
                 const result = value === 'Замер не удался' ? E('span', {}, [value]) : value;
-                const when = successAge(at, now);
                 const parts = [result];
                 if (summary && count(summary.count) > 1 && [summary.median, summary.min, summary.max].every(n => metric(n) !== null))
                     parts.push(E('small', { 'class': 'stk-when' }, ['Медиана ' + number(summary.median) + ' ' + units +
                         ' · ' + number(summary.min) + '–' + number(summary.max) + ' · замеров ' + summary.count]));
-                if (when) parts.push(E('small', { 'class': 'stk-when' }, ['Успех · ' + when]));
+                if (when && !sharedAge) parts.push(E('small', { 'class': 'stk-when' }, ['Успех · ' + when]));
                 return parts;
             };
             // Time expiry does not change the profile. A context mismatch does.
             const latency = (!t.latency_stale || t.latency_expired) && !t.latency_error && t.latency != null;
-            const available = service?.ok && (!service.stale || service.expired);
             const downloaded = (!t.speed_stale || t.speed_expired) && !t.error && t.mbps != null;
-            return [
-                age(this.latencyCell(n.id, t), t.latency_ok_at ?? (latency ? t.latency_at : null), !t.latency_stale && t.latency_summary, 'мс'),
-                age(check, t.service_ok_at ?? (available ? service.at : null)),
-                age(speed, t.speed_ok_at ?? (downloaded ? t.at : null), !t.speed_stale && t.speed_summary, 'Мбит/с')
-            ];
+            const latencyAge = successAge(t.latency_ok_at ?? (latency ? t.latency_at : null), now);
+            const speedAge = successAge(t.speed_ok_at ?? (downloaded ? t.at : null), now);
+            const sharedAge = card && latency && downloaded && !speedIssue && latencyAge === speedAge ? latencyAge : null;
+            return { sharedAge, values: [
+                age(this.latencyCell(n.id, t), latencyAge, !t.latency_stale && t.latency_summary, 'мс'),
+                ...(!card ? [serviceMetric(t, now)] : []),
+                age(speed, speedAge, !t.speed_stale && t.speed_summary, 'Мбит/с')
+            ] };
         };
-        const titles = ['Задержка', serviceName, 'Скорость'];
+        const titles = [labels.latency, serviceName, labels.speed];
+        const cardTitles = [labels.latency, labels.speed];
         const comparison = () => {
-            const columns = picked.map(metrics);
+            const columns = picked.map(n => metrics(n).values);
             return E('table', { 'class': 'stk-compare', 'aria-label': 'Сравнение двух серверов' }, [
                 E('thead', {}, [E('tr', {}, [E('th', {}, 'Сравнение'), ...picked.map(n => E('th', { scope: 'col' }, [labelFor(n)]))])]),
                 E('tbody', {}, titles.map((title, i) => E('tr', {}, [
@@ -1537,14 +2351,18 @@ return view.extend({
         };
         const serverCard = n => {
             const name = labelFor(n), mark = this.marks.get(n.id);
-            const values = metrics(n);
-            const roles = [n.selected && 'Активный', n.id === s.preferred_id && 'Предпочтительный',
+            const { values, sharedAge } = metrics(n, !this.compact);
+            const roles = [n.selected && 'Активный', !n.selected && n.id === s.preferred_id && 'Предпочтительный',
+                quarantined(n, now) && 'Карантин до ' + timestamp(n.quarantine_until, true),
                 !visible.has(n.id) && 'Вне фильтра', mark?.exclude && 'Вне групповых замеров'].filter(Boolean);
             const controls = E('div', { 'class': 'stk-mark' }, [
                 E('input', { type: 'checkbox', 'class': 'stk-pick', 'aria-label': 'Отметить ' + name,
                     checked: this.picks.has(n.id) ? true : null, disabled: this.running ? true : null,
                     change: event => {
-                        if (event.target.checked) this.picks.add(n.id);
+                        if (event.target.checked) {
+                            this.picks.add(n.id);
+                            this.showTests = true;
+                        }
                         else this.picks.delete(n.id);
                         this.scope = 'chosen';
                         this.scopeMembers = null;
@@ -1555,11 +2373,13 @@ return view.extend({
                     click: () => this.setMark(n, 'favorite', !mark?.favorite) }, mark?.favorite ? '★' : '☆')
             ]);
             const actions = E('div', { 'class': 'stk-buttons stk-server-actions' }, [
-                button(n.selected && n.id !== s.preferred_id ? 'Сделать предпочтительным' : 'Переключиться',
-                    () => this.operation('select', n.id), unavailable('switch') || n.selected && n.id === s.preferred_id),
+                ...(n.selected && n.id === s.preferred_id ? [] : [
+                    button(n.selected ? 'Сделать предпочтительным' : 'Переключиться',
+                        () => this.operation('select', n.id), unavailable('switch'))]),
                 button('Проверить', () => this.startTests([n.id], this.selectedTests()), unavailable('measurement') || !this.selectedTests().length)
             ]);
-            const details = this.serverDetails(n, serviceName, disabled, unavailable('measurement'));
+            const details = E('button', { type:'button', 'class':'stk-open-server', 'aria-haspopup':'dialog',
+                click:() => this.openServer(n.id) }, ['Подробности', serverIcon('down')]);
             const badges = roles.length ? [E('p', { 'class': 'stk-server-role' }, roles.join(' · '))] : [];
             const activeClass = n.selected ? ' stk-server-active' : '';
             if (this.compact) return E('tr', { 'class': 'stk-server' + activeClass, 'data-server': n.id }, [
@@ -1568,7 +2388,8 @@ return view.extend({
             ]);
             return E('article', { 'class': 'stk-card stk-server' + activeClass, 'data-server': n.id }, [
                 E(grouped ? 'h5' : 'h4', {}, [name]), controls, ...badges,
-                E('dl', { 'class': 'stk-metrics' }, titles.map((title, i) => E('div', {}, [E('dt', {}, [title]), E('dd', {}, values[i])]))),
+                E('dl', { 'class': 'stk-metrics' }, cardTitles.map((title, i) => E('div', {}, [E('dt', {}, [title]), E('dd', {}, values[i])]))),
+                ...(sharedAge ? [E('small', { 'class':'stk-when' }, ['Успех · ' + sharedAge])] : []),
                 actions, details
             ]);
         };
@@ -1577,6 +2398,7 @@ return view.extend({
             const ordered = servers.filter(n => visible.has(n.id) || (this.pin && n.selected));
             if (!ordered.length) return null;
             ordered.sort((a, b) => (this.pin && Number(!!b.selected) - Number(!!a.selected)) ||
+                Number(quarantined(a, now)) - Number(quarantined(b, now)) ||
                 (this.sortMode === 'subscription' ? 0 : score(a) - score(b)));
             if (this.compact) return E('table', { 'class': 'stk-list stk-servers' }, [
                 E('thead', {}, [E('tr', {}, ['Сервер', ...titles, 'Действия'].map(t => E('th', { scope: 'col' }, [t])))]),
@@ -1624,8 +2446,6 @@ return view.extend({
             }
         };
         const filterBar = E('div', { id: 'stk-filters', 'class': 'stk-controls stk-filter' }, [
-            E('input', { id: 'stk-search', type: 'search', 'aria-label': 'Поиск серверов', placeholder: 'Имя или псевдоним',
-                value: f.query || '', input: search }),
             ...(grouped || f.group ? [chooser('stk-source-filter', 'Источник', [
                 ...(f.group === 'unavailable' ? [['unavailable', 'Выберите источник заново']] : []), ['', 'Все подписки'],
                 ...sections.map(([key]) => [String(key ?? 'unknown'), sourceLabel(key)])],
@@ -1642,6 +2462,9 @@ return view.extend({
                 change: event => setFilter('favorite', event.target.checked) }), 'Избранное']),
             E('label', {}, [E('input', { id: 'stk-pin', type: 'checkbox', checked: this.pin ? true : null,
                 change: event => { this.pin = event.target.checked; this.redraw(); } }), 'Активный первым']),
+            ...(s.policy?.quarantine_enabled || f.hideQuarantine || nodes.some(n => quarantined(n, now))
+                ? [E('label', {}, [E('input', { id:'stk-hide-quarantine', type:'checkbox', checked:f.hideQuarantine || null,
+                    change:event => setFilter('hideQuarantine', event.target.checked) }), 'Скрыть серверы в карантине'])] : []),
             resetFilters
         ]);
         this.summaryPanel = E('section', { 'class': 'stk-section stk-summary-panel' }, this.summaryContent(s));
@@ -1657,31 +2480,112 @@ return view.extend({
                 .stk-dashboard label { display: inline-flex; align-items: center; gap: 6px; }
                 .stk-dashboard .cbi-button { margin: 0; max-width: 100%; white-space: normal; min-height: 34px; }
                 .stk-dashboard .stk-server-actions .cbi-button { flex: 1 1 auto; padding-inline: 8px; }
-                .stk-dashboard .stk-summary-panel { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: center; }
-                .stk-dashboard .stk-summary-panel > * { grid-column: 1 / -1; min-width: 0; }
-                .stk-dashboard .stk-summary-panel > h2 { grid-column: 1; margin: 0; }
-                .stk-dashboard .stk-summary-panel > .stk-buttons { grid-area: 1 / 2; justify-content: flex-end; }
+                .stk-dashboard .stk-server-actions .cbi-button:last-child {
+                    color: inherit; background: transparent; border-color: var(--stk-border);
+                }
+                .stk-dashboard .stk-server-actions .cbi-button:last-child:enabled:hover {
+                    background: rgba(34,134,110,.12); border-color: #22866e;
+                }
+                .stk-dashboard .stk-summary-panel { overflow-wrap: anywhere; }
+                .stk-dashboard .stk-summary {
+                    display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(22rem, 1fr);
+                    gap: 16px; padding: 14px 18px; border-radius: 8px; margin: 0;
+                    background: rgba(34,134,110,.07); border: 1px solid rgba(34,134,110,.18);
+                }
                 .stk-dashboard .stk-summary > .stk-card { padding: 0; background: none; border: 0; }
-                .stk-dashboard .stk-summary dt { font-weight: normal; }
-                .stk-dashboard .stk-summary dd > div { font-size: .82rem; opacity: .85; }
-                .stk-dashboard .stk-summary strong { font-size: 1rem; }
+                .stk-dashboard .stk-summary .stk-subscription { border-inline-start: 1px solid var(--stk-border); border-radius: 0; padding-inline-start: 18px; }
+                .stk-dashboard .stk-summary dt { font-weight: normal; opacity: .85; }
+                .stk-dashboard .stk-connected::before {
+                    content: ''; display: inline-block; vertical-align: .08em; margin-right: .4em;
+                    width: .65em; height: .65em; border-radius: 50%; background: #198754;
+                }
+                .stk-dashboard .stk-summary h2 { margin: 2px 0; color: inherit; font-size: 1.38rem; line-height: 1.3; }
+                .stk-dashboard .stk-summary dd { margin: 0; line-height: 1.5; }
+                .stk-dashboard .stk-summary dd > strong { font-size: 1rem; }
+                .stk-dashboard .stk-current-values { font-variant-numeric: tabular-nums; font-size: .95rem; font-weight: 500; }
                 .stk-dashboard .stk-summary progress { max-width: 100%; }
+                .stk-dashboard .stk-summary .stk-buttons { gap: 2px 14px; }
+                .stk-dashboard .stk-summary .stk-sub-actions { gap: 6px; margin-top: 6px; }
+                .stk-dashboard .stk-summary .stk-current-actions { margin-top: 3px; }
+                .stk-dashboard .stk-summary .stk-sub-actions button:last-child:not(:first-child) {
+                    background: #136d5c; border-color: #136d5c; color: white;
+                }
+                .stk-dashboard .stk-report-link:disabled { opacity: .5; cursor: default; }
+                .stk-dashboard .stk-report-link {
+                    display: block; min-height: 28px; padding: 2px 0; max-width: 100%; text-align: inherit;
+                    color: inherit; background: none; border: 0; box-shadow: none; font-size: .86rem;
+                    text-decoration: underline; text-underline-offset: 3px; cursor: pointer; white-space: normal;
+                }
+                .stk-dashboard .stk-report-link:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+                .stk-report { overflow-wrap: anywhere; line-height: 1.5; }
+                .stk-report section { margin: 12px 0; padding-top: 10px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+                .stk-report p, .stk-report ul { margin: 8px 0; }
+                .stk-report ul { padding-inline-start: 1.3rem; color: inherit; }
+                .stk-report li { color: inherit; }
+                .stk-report summary { cursor: pointer; min-height: 32px; }
+                .stk-report-entry { margin: 6px 0; padding-inline-start: 10px; border-inline-start: 3px solid color-mix(in srgb, currentColor 28%, transparent); }
+                .stk-dashboard .stk-sites { margin: 0 0 16px; }
+                .stk-dashboard .stk-site-grid {
+                    display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px;
+                }
+                .stk-dashboard .stk-site {
+                    display: flex; align-items: center; justify-content: center; box-sizing: border-box;
+                    min-width: 0; min-height: 60px; padding: 6px; gap: 9px; border-radius: 8px;
+                    font: inherit; font-size: .88rem; font-weight: 600; line-height: 1.3; color: inherit;
+                    text-align: left; text-shadow: none; background: transparent; cursor: pointer;
+                    border: 1px solid color-mix(in srgb, currentColor 17%, transparent); box-shadow: none;
+                }
+                .stk-dashboard .stk-site svg { flex: 0 0 auto; display: block; }
+                .stk-dashboard .stk-site small {
+                    display: block; margin-top: 2px; font-size: .81rem; font-variant-numeric: tabular-nums;
+                    font-weight: 500; line-height: 1.2;
+                }
+                .stk-dashboard .stk-site-all {
+                    border-color: #22866e; background: rgba(34,134,110,.08); text-align: center;
+                }
+                .stk-dashboard .stk-site > span { word-break: normal; overflow-wrap: normal; }
+                .stk-dashboard .stk-site-all > span { font-size: .81rem; white-space: normal; }
+                .stk-dashboard .stk-site-all svg { width: 18px; height: 18px; }
+                .stk-dashboard .stk-site:enabled:hover { background: rgba(34,134,110,.11); border-color: #22866e; }
+                .stk-dashboard .stk-site:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+                .stk-dashboard .stk-site:disabled { cursor: default; }
+                .stk-dashboard .stk-site-pending { border-color: #22866e; background: rgba(34,134,110,.08); }
+                .stk-dashboard .stk-site-success small { color: #107158; }
+                .stk-dashboard .stk-site-warning small { color: #985300; }
+                .stk-dashboard .stk-site-error small { color: #b42e36; }
+                [data-darkmode=true] .stk-dashboard .stk-site-success small { color: #66d6b1; }
+                [data-darkmode=true] .stk-dashboard .stk-site-warning small { color: #ffc573; }
+                [data-darkmode=true] .stk-dashboard .stk-site-error small { color: #ff9a9d; }
+                .stk-dashboard #stk-site-report { margin: 2px 0 -6px auto; }
+                @media (max-width: 1180px) {
+                    .stk-dashboard .stk-site-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+                }
+                @media (max-width: 620px) {
+                    .stk-dashboard .stk-site-grid { gap: 5px; }
+                    .stk-dashboard .stk-site {
+                        flex-direction: column; min-height: 74px; gap: 4px; padding: 4px 1px;
+                        font-size: .8rem; text-align: center;
+                    }
+                    .stk-dashboard .stk-site-all > span { font-size: .78rem; }
+                    .stk-dashboard .stk-site small { font-size: .75rem; }
+                    .stk-dashboard .stk-site svg { width: 21px; height: 21px; }
+                }
+                @media (max-width: 350px) {
+                    .stk-dashboard .stk-site, .stk-dashboard .stk-site-all > span { font-size: .73rem; }
+                    .stk-dashboard .stk-server-heading { width: 100%; }
+                    .stk-dashboard :is(#stk-test-toggle,#stk-filter-toggle) { flex: 1 1 auto; }
+                    .stk-dashboard .stk-summary .stk-current-actions { display: grid; grid-template-columns: auto 1fr; }
+                }
                 .stk-dashboard .stk-grid {
                     display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 10px;
                 }
-                .stk-dashboard .stk-summary {
-                    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); margin: 0;
-                    padding: 10px 12px; border-radius: 6px; background: rgba(34,134,110,.075);
-                }
                 .stk-dashboard .stk-auto-selection label { cursor: pointer; min-height: 2.25rem; }
                 .stk-dashboard .stk-auto-help { border-radius: 50%; width: 2.25rem; height: 2.25rem; padding: 0; }
-                .stk-dashboard .stk-summary dd { margin: 4px 0 0; }
                 .stk-dashboard .stk-servers { margin-top: 12px; }
                 .stk-dashboard .stk-source { margin-top: 16px; }
                 .stk-dashboard .stk-source + .stk-source { border-top: 1px solid var(--stk-border); padding-top: 12px; }
                 .stk-dashboard .stk-source-heading { display: flex; align-items: baseline; gap: 8px; }
                 .stk-dashboard .stk-source-heading h4 { margin: 0; color: inherit; }
-                .stk-dashboard .stk-servers:has(.stk-server details[open]) { align-items: start; }
                 .stk-dashboard .stk-card {
                     min-width: 0; padding: 12px; border: 1px solid var(--stk-border); border-radius: 6px;
                     background: color-mix(in srgb, currentColor 3%, transparent); overflow-wrap: anywhere;
@@ -1702,10 +2606,11 @@ return view.extend({
                 .stk-dashboard .stk-star[aria-pressed=true] { color: #bf8007; }
                 .stk-dashboard .stk-filter { margin: 8px 0; }
                 .stk-dashboard .stk-filter select, .stk-dashboard #stk-view { width: auto; }
-                .stk-dashboard .stk-filter input[type=search] { flex: 1 1 12rem; }
                 .stk-dashboard .stk-controls { gap: 8px 12px; }
                 .stk-dashboard .stk-filter [hidden] { display: none; }
-                .stk-dashboard .stk-filter input[type=search] { width: 13rem; min-width: 0; }
+                .stk-dashboard #stk-search { flex: 0 1 19rem; min-width: 8rem; margin: 0; }
+                .stk-dashboard #stk-display { flex-basis: 100%; }
+                .stk-dashboard .stk-section:not(.stk-filters-open) :is(#stk-display,#stk-filters) { display: none; }
                 .stk-dashboard :is(.stk-controls,.stk-buttons) :is(select,label,input) { max-width: 100%; }
                 .stk-dashboard :is(.stk-controls,.stk-buttons) select { min-width: 0; }
                 .stk-dashboard .stk-when { display: block; opacity: .8; font-size: .75rem; }
@@ -1722,8 +2627,6 @@ return view.extend({
                 .stk-dashboard .stk-list th:last-child { width: 23%; }
                 .stk-dashboard .stk-list .stk-mark { margin-inline-end: .5rem; vertical-align: middle; }
                 .stk-dashboard .stk-list .stk-server-actions { border: 0; padding-top: 0; }
-                .stk-dashboard .stk-list details { margin-top: .25rem; }
-                .stk-dashboard .stk-list .stk-detail-fields > div { grid-template-columns: 1fr; }
                 .stk-dashboard .stk-list button { white-space: normal; max-width: 100%; }
                 @media (max-width: 960px) {
                     .stk-dashboard .stk-list thead { display: none; }
@@ -1761,15 +2664,105 @@ return view.extend({
                 .stk-dashboard .stk-detail-fields dt, .stk-dashboard .stk-detail-fields dd { margin: 0; }
                 .stk-dashboard .stk-detail-fields dt { font-weight: normal; }
                 .stk-dashboard .stk-detail-fields dd { text-align: right; }
-                .stk-dashboard .stk-individual-tests { margin-top: 8px; }
-                .stk-dashboard .stk-individual-tests .cbi-button { white-space: normal; }
+                .stk-dashboard .stk-open-server {
+                    display: flex; width: 100%; gap: .35rem; align-items: center; justify-content: center;
+                    background: none; border: 0; padding: 5px 0; margin: 4px 0 -6px;
+                    font: inherit; color: inherit; cursor: pointer; min-height: 32px;
+                }
+                .stk-dashboard .stk-list .stk-open-server { justify-content: start; width: auto; margin: 2px 0 0; }
+                .stk-open-server svg { width: 15px; height: 15px; transform: rotate(-90deg); }
+                .stk-open-server:hover { text-decoration: underline; }
+                .stk-server-dialog {
+                    --panel-bg: #fff; --ink: #223330; --subtle: #5b6969; --accent: #126d60;
+                    --rule: #dce5e3; --hint: #edf5f3; --issue: #a63e23; --gutter: clamp(14px, 4vw, 24px);
+                    box-sizing: border-box; padding: 0; width: min(30rem, 100% - 20px);
+                    max-width: none; max-height: calc(100% - 24px); max-height: calc(100dvh - 24px);
+                    margin: auto; border: 0; border-radius: 12px; color: var(--ink); background: var(--panel-bg);
+                    box-shadow: 0 14px 54px #001c2838; font-size: .9375rem; line-height: 1.4;
+                    overflow-wrap: anywhere; overscroll-behavior: contain;
+                }
+                [data-darkmode="true"] .stk-server-dialog {
+                    --panel-bg: #202b30; --ink: #eef6f5; --subtle: #b7c8cb; --accent: #83ddc8;
+                    --rule: #425458; --hint: #2d4042; --issue: #ffb398; color-scheme: dark;
+                }
+                .stk-server-dialog::backdrop { background: rgb(9 26 35 / 46%); }
+                .stk-server-dialog :is(button,input,select):focus-visible, .stk-dashboard .stk-open-server:focus-visible {
+                    outline: 2px solid currentColor; outline-offset: 2px;
+                }
+                .stk-server-dialog :is(button,select,label) { cursor: pointer; }
+                .stk-server-dialog :disabled { opacity: .55; cursor: default; }
+                .stk-server-dialog :is(button,input,select) { box-sizing: border-box; margin: 0; max-width: 100%; min-width: 0; }
+                .stk-reading { display: flex; align-items: center; gap: .75rem; }
+                .stk-server-head {
+                    padding: .8rem var(--gutter) 1rem;
+                    border-bottom: 1px solid var(--rule); background: var(--panel-bg);
+                }
+                .stk-name-line { display: flex; gap: .25rem; align-items: flex-start; }
+                .stk-server-dialog .stk-name-line [hidden] { display: none; }
+                .stk-server-dialog .stk-name-line button:last-child { margin-inline-start: auto; }
+                .stk-server-head h3 { margin: .375rem 0; font-size: 1.25rem; line-height: 1.3; color: inherit; letter-spacing: normal; text-transform: none; }
+                .stk-server-context:not(:empty) { font-size: .85rem; color: var(--subtle); }
+                .stk-server-dialog .stk-name-line input[type=text] { flex: 1; width: 0; height: 2.4rem; margin-bottom: .5rem; font-size: 1rem; }
+                .stk-server-body { padding: .25rem var(--gutter) 0; }
+                .stk-server-dialog .stk-icon-action {
+                    flex: none; display: grid; place-items: center; width: 2.4rem; height: 2.4rem;
+                    padding: 0; border: 0; border-radius: 50%; color: var(--accent); background: var(--hint);
+                }
+                .stk-server-dialog .stk-name-line button:not(.stk-save-name) { color: var(--subtle); background: none; }
+                .stk-server-dialog .stk-icon-action svg { width: 19px; height: 19px; }
+                .stk-server-dialog .stk-icon-action:enabled:hover { background: var(--rule); }
+                .stk-reading { padding: .85rem 0; }
+                .stk-reading + .stk-reading { border-top: 1px solid var(--rule); }
+                .stk-reading > svg { flex: none; color: var(--subtle); }
+                .stk-reading-value { flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
+                .stk-reading-line { display: flex; flex-wrap: wrap; gap: .2rem .5rem; align-items: baseline; justify-content: space-between; }
+                .stk-reading-line strong { color: inherit; }
+                .stk-reading-value small, .stk-via [role=status] {
+                    display: block; font-size: .8125rem; color: var(--subtle); margin-top: .2rem; line-height: 1.4;
+                }
+                .stk-reading-value .stk-reading-error, .stk-server-body > [role=status] { color: var(--issue); }
+                .stk-via {
+                    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .625rem;
+                    padding: 1rem 0; border-top: 1px solid var(--rule);
+                }
+                .stk-site-choice { position: relative; }
+                .stk-site-symbol { display: flex; position: absolute; inset: 0 auto 0 .625rem; align-items: center; pointer-events: none; }
+                .stk-site-symbol svg { width: 1.25rem; height: 1.25rem; }
+                .stk-via [role=status] { grid-column: 1/-1; }
+                .stk-server-dialog .stk-site-choice select, .stk-server-dialog input[type=text] {
+                    width: 100%; color: inherit; background-color: var(--panel-bg); font-size: .875rem;
+                    border: 1px solid var(--subtle); border-radius: 6px; height: 2.625rem; padding: 0 .6rem;
+                }
+                .stk-server-dialog .stk-site-choice select { padding-inline-start: 2.25rem; }
+                .stk-server-dialog .cbi-button {
+                    flex: none; white-space: normal; text-overflow: clip; overflow-wrap: anywhere;
+                    font-size: .875rem; font-weight: 600; min-height: 2.625rem; padding: .375rem .875rem;
+                    border: 0; background: var(--accent); color: var(--panel-bg); text-shadow: none; border-radius: 6px;
+                }
+                .stk-server-dialog .cbi-button:enabled:hover { filter: brightness(.9); }
+                .stk-server-dialog .cbi-button:focus-visible { outline-color: var(--accent); }
+                .stk-server-dialog .stk-skip-group {
+                    display: flex; align-items: center; gap: .6rem; margin: 0; padding: .9rem 0;
+                    border-top: 1px solid var(--rule); color: var(--subtle); font-size: .875rem;
+                }
+                .stk-skip-group .stk-exclude { flex: none; width: 1rem; height: 1rem; accent-color: var(--accent); }
+                @media (max-width: 390px) {
+                    .stk-reading { gap: .5rem; }
+                    .stk-server-dialog .cbi-button { padding-inline: .55rem; }
+                }
+                @media (max-width: 359px) {
+                    .stk-via { grid-template-columns: 1fr; gap: .5rem; }
+                    .stk-reading > svg { display: none; }
+                }
+                .stk-dashboard .stk-test-panel[hidden] { display: none; }
                 .stk-dashboard .stk-test-panel {
                     margin-top: 12px; padding: 12px; border: 1px solid var(--stk-border); border-radius: 6px;
                 }
                 .stk-dashboard .stk-test-bar > button { background: #136d5c; border-color: #136d5c; color: white; }
                 .stk-dashboard .stk-test-bar > button:enabled:hover { background: #0e594a; }
                 .stk-dashboard .stk-traffic { margin: 7px 0; }
-                .stk-dashboard #stk-filter-toggle { display: none; }
+                .stk-dashboard :is(#stk-filter-toggle,#stk-test-toggle):after { content: '⌄'; display: inline-block; margin-left: .5em; }
+                .stk-dashboard :is(#stk-filter-toggle,#stk-test-toggle)[aria-expanded=true]:after { transform: rotate(180deg); }
                 .stk-dashboard .stk-controls .stk-test-choice { min-height: 34px; box-sizing: border-box; }
                 .stk-dashboard .stk-test-choice:has(:checked) { background: rgba(34,134,110,.07); }
                 .stk-dashboard .stk-test-choice { padding: 5px 9px; border: 1px solid var(--stk-border); border-radius: 4px; cursor: pointer; }
@@ -1794,6 +2787,7 @@ return view.extend({
                     display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
                     margin-top: 10px; padding: 10px 12px; border-radius: 6px; background: rgba(34,134,110,.075);
                 }
+                .stk-dashboard .stk-recommendation[role=status] { padding-block: 4px; background: none; }
                 .stk-dashboard .stk-recommendation > div { flex: 1 1 24rem; overflow-wrap: anywhere; }
                 .stk-dashboard .stk-recommendation > div > div { margin-top: 3px; font-size: .9em; }
                 .stk-dashboard .stk-card progress, .stk-dashboard .stk-progress progress { display: block; width: min(100%, 24rem); height: .5rem; margin: .4em 0 0; }
@@ -1807,19 +2801,25 @@ return view.extend({
                     .stk-dashboard .stk-card progress:indeterminate { animation: stk-subscription 1.3s ease-in-out infinite alternate; }
                 }
                 @media (max-width: 860px) {
-                    .stk-dashboard .stk-summary-panel { display: flex; flex-direction: column; align-items: stretch; }
-                    .stk-dashboard .stk-summary-panel > .stk-buttons { justify-content: flex-start; }
+                    .stk-dashboard .stk-summary { grid-template-columns: 1fr; gap: 8px; padding: 10px 12px; }
+                    .stk-dashboard .stk-summary .stk-subscription {
+                        padding: 8px 0 0; border: 0; border-top: 1px solid var(--stk-border);
+                    }
+                    .stk-dashboard .stk-summary .stk-subscription dt { float: left; margin-right: 10px; line-height: 1.5rem; }
+                    .stk-dashboard .stk-summary .stk-subscription dd > strong { font-size: .9rem; }
+                    .stk-dashboard .stk-summary .stk-buttons { gap: 0 10px; }
+                    .stk-dashboard .stk-summary .stk-sub-actions { gap: 5px; }
+                    .stk-dashboard .stk-sub-actions button { padding-inline: 5px; flex: 1 1 auto; }
+                    .stk-dashboard .stk-summary .stk-report-link { min-height: 32px; }
                 }
                 @media (max-width: 700px) {
-                    .stk-dashboard .stk-summary { grid-template-columns: 1fr; gap: 6px; padding: 8px 10px; }
-                    .stk-dashboard .stk-summary .stk-card { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: center; }
-                    .stk-dashboard .stk-summary dd { text-align: right; margin: 0; }
-                    .stk-dashboard .stk-summary dt { line-height: 1.25; }
-                    .stk-dashboard .stk-summary-panel > .stk-buttons button { flex: 1 1 auto; padding-inline: 8px; }
+                    .stk-dashboard :is(#stk-test-toggle,#stk-filter-toggle) { padding-inline: 7px; }
+                    .stk-dashboard .stk-current-actions .stk-report-link { font-size: .8rem; }
+                    .stk-dashboard .stk-recommendation[role=status] { gap: 0 8px; padding-inline: 0; }
                     .stk-dashboard .stk-section { margin-bottom: 12px; }
-                    .stk-dashboard #stk-filter-toggle { display: block; }
-                    .stk-dashboard .stk-section:not(.stk-filters-open) :is(#stk-display,#stk-filters) { display: none; }
-                    .stk-dashboard .stk-auto-selection { width: 100%; margin: 0; }
+                    .stk-dashboard .stk-section:not(.stk-filters-open) #stk-search { display: none; }
+                    .stk-dashboard .stk-auto-selection { width: 100%; margin: 0; order: 1; }
+                    .stk-dashboard #stk-search, .stk-dashboard #stk-display { order: 2; }
                     .stk-dashboard #stk-display, .stk-dashboard #stk-display label { width: 100%; justify-content: space-between; }
                     .stk-dashboard #stk-display select { width: 60%; }
                     .stk-dashboard .stk-test-panel { padding: 10px; margin-top: 8px; }
@@ -1828,25 +2828,23 @@ return view.extend({
                     .stk-dashboard .stk-test-bar > :first-child { width: 100%; justify-content: space-between; }
                     .stk-dashboard #stk-test-scope { width: 58%; }
                     .stk-dashboard .stk-controls .stk-test-choice { padding: 4px 6px; flex: 1 1 auto; justify-content: center; }
-                    .stk-dashboard .stk-test-bar > button, .stk-dashboard .stk-recommendation > button { width: 100%; }
+                    .stk-dashboard .stk-test-bar > button, .stk-dashboard .stk-recommendation > .cbi-button { width: 100%; }
                     .stk-dashboard .cbi-button, .stk-dashboard .stk-controls .stk-test-choice, .stk-dashboard select { min-height: 40px; }
                     .stk-dashboard .stk-auto-help { min-width: 40px; }
                     .stk-dashboard .stk-auto-selection { flex-wrap: nowrap; }
-                    .stk-dashboard .stk-filter #stk-search { flex-basis: 100%; }
+                    .stk-dashboard #stk-search { flex-basis: 100%; }
                     .stk-dashboard .stk-mark { gap: .75rem; }
                 }
                 @keyframes stk-subscription { from { background-position: left; } to { background-position: right; } }
             `),
             this.summaryPanel,
+            ...(this.canWrite ? [this.sitesPanel = E('section', { 'class':'stk-sites', 'aria-label':'Проверка сайтов с роутера' },
+                this.siteContent(s))] : []),
             E('section', { 'class': 'stk-section' + (this.showFilters ? ' stk-filters-open' : ''), 'aria-labelledby': 'stk-servers-title' }, [
                 E('div', { 'class': 'stk-server-header' }, [
                     E('div', { 'class': 'stk-server-heading' }, [
                         E('h3', { id: 'stk-servers-title' }, 'Серверы'), E('span', {}, String(nodes.length))
                     ]),
-                    E('button', { type: 'button', id: 'stk-filter-toggle', 'class': 'cbi-button',
-                        'aria-controls': 'stk-display stk-filters', 'aria-expanded': String(!!this.showFilters),
-                        click: () => { this.showFilters = !this.showFilters; this.redraw(); }
-                    }, filtered ? 'Фильтры и вид · есть фильтр' : 'Фильтры и вид'),
                     ...(typeof s.policy?.best_latency_enabled === 'boolean' ? [E('div', { 'class': 'stk-buttons stk-auto-selection' }, [
                         E('label', {}, [E('input', { id: 'stk-auto-selection', type: 'checkbox', checked: s.policy.best_latency_enabled ? true : null,
                             'aria-describedby': autoSpeedIssue ? 'stk-auto-speed-status' : null,
@@ -1854,6 +2852,16 @@ return view.extend({
                         E('button', { type: 'button', 'class': 'cbi-button stk-auto-help',
                             'aria-label': 'Как работает автоматический выбор сервера', click: () => this.showBestLatencyHelp() }, '?')
                     ])] : []),
+                    E('input', { id: 'stk-search', type: 'search', 'aria-label': 'Поиск серверов', placeholder: 'Имя или псевдоним',
+                        value: f.query || '', input: search }),
+                    E('button', { type:'button', id:'stk-test-toggle', 'class':'cbi-button',
+                        'aria-controls':'stk-tests', 'aria-expanded':String(testsOpen), disabled:this.running || null,
+                        click:() => { this.showTests = !this.showTests; this.redraw(); }
+                    }, !testsOpen && this.tests.speed ? 'Замеры · скорость' : 'Замеры'),
+                    E('button', { type: 'button', id: 'stk-filter-toggle', 'class': 'cbi-button',
+                        'aria-controls': 'stk-search stk-display stk-filters', 'aria-expanded': String(!!this.showFilters),
+                        click: () => { this.showFilters = !this.showFilters; this.redraw(); }
+                    }, filtered ? 'Фильтры и вид · есть фильтр' : 'Фильтры и вид'),
                     E('div', { id: 'stk-display', 'class': 'stk-buttons' }, [
                         chooser('stk-view', 'Вид', [['cards', 'Карточки'], ['table', 'Таблица']],
                             this.compact ? 'table' : 'cards', value => { this.compact = value === 'table'; this.redraw(); }),
@@ -1869,7 +2877,7 @@ return view.extend({
                 ]),
                 filterBar,
                 ...(autoSpeedIssue ? [E('p', { id: 'stk-auto-speed-status', role: 'status' }, autoSpeedIssue)] : []),
-                E('section', { 'class': 'stk-test-panel', 'aria-label': 'Замеры' }, [
+                E('section', { id:'stk-tests', 'class':'stk-test-panel', 'aria-label':'Замеры', hidden:testsOpen ? null : true }, [
                     E('div', { 'class': 'stk-controls stk-test-bar', role: 'group', 'aria-label': 'Параметры проверки' }, [
                         E('label', {}, ['Серверы для замера', E('select', {
                             id: 'stk-test-scope', 'class': 'cbi-input-select', disabled: this.running || this.localBusy ? true : null,
@@ -1907,10 +2915,10 @@ return view.extend({
                         (excluded ? ' · исключено ' + excluded : '') + ' · ' + picked.map(labelFor).join(', ')
                     ])] : []),
                     ...(picked.length === 2 ? [comparison()] : []),
-                    ...(this.progressPanel ? [this.progressPanel] : []),
-                    this.recommendationPanel,
                     this.qualityPanel(s, active, unavailable('measurement'))
                 ]),
+                ...(this.progressPanel ? [this.progressPanel] : []),
+                this.recommendationPanel,
                 ...(nodes.length && !visible.size ? [E('p', {}, 'По фильтру серверов нет.')] : []),
                 nodes.length ? serverSections() :
                     E('div', {}, [
@@ -1918,7 +2926,7 @@ return view.extend({
                         button('Загрузить серверы из MAIN', () => this.operation('seed'), unavailable('selector'))
                     ]),
                 E('div', { 'class': 'stk-history' }, [
-                    (this.uptimeReportPanel ??= uptimePanel()), this.statisticsPanel(nodes), this.diagnosticsPanel(s),
+                    (this.uptimeReportPanel ??= uptimePanel()), this.statisticsPanel(nodes),
                     this.details('maintenance', 'Обслуживание роутера', [
                         E('div', { 'class': 'stk-buttons' }, [button('Ресурсы и отчёт', () => this.inspect(false)),
                             button('Очистить результаты замеров', () => this.confirmReset(), disabled)])
@@ -1929,6 +2937,11 @@ return view.extend({
     },
     render: function(data) {
         this.canWrite = !L.hasViewPermission || L.hasViewPermission();
+        this.siteResults = {};
+        this.siteJob = null;
+        this.via = new Map();
+        this.showFilters = false;
+        this.showTests = false;
         this.statusRevision = 0;
         this.tests = { latency: true, service: true, speed: false }; this.scope = 'all'; this.openDetails = {}; this.failures = {};
         this.scopeMembers = null;
@@ -1938,7 +2951,23 @@ return view.extend({
         this.pin = true; this.compact = false; this.retryGroups = [];
         this.statisticsId = data.preferred_id || (data.nodes || []).find(n => n.selected)?.id || (data.nodes || [])[0]?.id || '';
         this.statisticsPeriod = '24h'; this.statisticsData = null; this.statisticsLoading = false; this.statisticsError = false;
-        this.container = E('div');
+        // Keep the dialog outside the polled dashboard so the picker and an unsaved name survive refreshes.
+        this.dashboard = E('div');
+        this.serverDialog = E('dialog', { 'class':'stk-server-dialog', 'aria-labelledby':'stk-server-name',
+            // A text selection started inside can also produce a click on the backdrop.
+            pointerdown:event => {
+                if (this.inspector) this.inspector.pressedOutside = event.button === 0 && onDialogBackdrop(event);
+            },
+            click:event => {
+                if (this.inspector?.pressedOutside && onDialogBackdrop(event)) event.currentTarget.close();
+            },
+            cancel:event => {
+                if (!this.inspector?.editing) return;
+                event.preventDefault();
+                this.toggleAlias(this.inspector, false);
+            },
+            close:() => this.closeServer() });
+        this.container = E('div', {}, [this.dashboard, this.serverDialog]);
         this.redraw(data);
         if (typeof window !== 'undefined') {
             const changed = event => {

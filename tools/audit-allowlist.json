@@ -1171,5 +1171,233 @@
     "kind": "url",
     "value_sha256": "2a1d4eba0c433b4b514dfb25d2fa6a8a4f7c34ddd3dc0257dec743a532411cbc",
     "reason": "Reviewed diagnostics default endpoint, loopback or synthetic fixture"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "6860776e5611f69c611eb6122f3f227e25d01265c0cb2536a4845797476d60a3",
+    "reason": "Public HTTPS site selected explicitly for router diagnostics"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "7f7ed12dfe7af503db4f7d8cfa1a264a4f9610fd6677b8ae297eb9dfafab279d",
+    "reason": "Public HTTPS site selected explicitly for router diagnostics"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "cbc364be5e9501043540b85c2a8389473e194b5f1ba0798a207b00a4bb1713a2",
+    "reason": "Public HTTPS site selected explicitly for router diagnostics"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "c6240ca88eed5b237451d4ceab51a5df1e8bc3b0a4a0e099fbe4b9f0d5cf23a2",
+    "reason": "Public HTTPS site selected explicitly for router diagnostics"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "5ca704affb6babeebdcfcb6497cb892d79d4a02451068071788e1369fe921705",
+    "reason": "Public HTTPS site selected explicitly for router diagnostics"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "c8e8f9f979e435f9efb6dd72f274fdd609fc813c13b5070eec30da1a080ae5f1",
+    "reason": "Public HTTPS site selected explicitly for router diagnostics"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "6691c31904d6f2b40a92d35dbfdbd72acb5bf900e9ced8ced98f9fe749828a89",
+    "reason": "Synthetic DNS result for FakeIP classification or blocked-address test"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "19e36255972107d42b8cecb77ef5622e842e8a50778a6ed8dd1ce94732daca9e",
+    "reason": "Synthetic DNS result for FakeIP classification or blocked-address test"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "34146ce1ba492ed7acf9a9925a04541645c203d9652183c6e238f55786c8b66f",
+    "reason": "Synthetic DNS result for FakeIP classification or blocked-address test"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "f5047344122f0dee9974ba6761e61c6b8649e1f3968d13a635ebbf7be53a3a0d",
+    "reason": "Synthetic DNS result for FakeIP classification or blocked-address test"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "37d7a80604871e579850a658c7add2ae7557d0c6abcc9b31ecddc4424207eba3",
+    "reason": "Synthetic DNS result for FakeIP classification or blocked-address test"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "c138df8d3b53b19038a6a63dc7280bfac4a7e72ad4fbe7f359b49c55d1df3d4c",
+    "reason": "Synthetic DNS result for FakeIP classification or blocked-address test"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "ipv4",
+    "value_sha256": "9041bae5e191bb5ecaf54b0801e28bf7f18b96e9f654d24aca7761ae7c6c67b1",
+    "reason": "Synthetic DNS result for FakeIP classification or blocked-address test"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/backend.uc",
+    "kind": "hostname_literal",
+    "value_sha256": "191347bfe55d0ca9a574db77bc8648275ce258461450e793528e0cc6d2dcf8f5",
+    "reason": "Google public site for manual router HTTPS checks and its offline fixture"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "url",
+    "value_sha256": "d0e196a0c25d35dd0a84593cbae0f38333aa58529936444ea26453eab28dfc86",
+    "reason": "Google public site for manual router HTTPS checks and its offline fixture"
+  },
+  {
+    "file": "root/usr/libexec/podkop-tools/notify.uc",
+    "kind": "url",
+    "value_sha256": "2d3578068927cda4725b5286254f92a494d64d35f2e26d553db86c5e35f34c18",
+    "reason": "Telegram Bot API fixed HTTPS prefix"
+  },
+  {
+    "file": "tests/podkop-tools/decisions.uc",
+    "kind": "credential_assignment",
+    "value_sha256": "3822cb06b7e01a7acfce699b7bfe120d5d5c9a47e53a8fff88ed4770ca1e5955",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/decisions.uc",
+    "kind": "url",
+    "value_sha256": "ae26e5b53ba5ee1955238d95d5d505b3af9c51f257e586218b1e9edbec6ee5ea",
+    "reason": "Synthetic .invalid URL for redaction of old history labels"
+  },
+  {
+    "file": "tests/podkop-tools/uptime.uc",
+    "kind": "url",
+    "value_sha256": "ae26e5b53ba5ee1955238d95d5d505b3af9c51f257e586218b1e9edbec6ee5ea",
+    "reason": "Synthetic .invalid URL for redaction of uptime labels"
+  },
+  {
+    "file": "tests/podkop-tools/diagnostics.uc",
+    "kind": "url",
+    "value_sha256": "d5ed0ecb2b33635dedac36912486cdff6bacb8c1af63dce1f46cef718f2c8d8b",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/notify.uc",
+    "kind": "url",
+    "value_sha256": "2d3578068927cda4725b5286254f92a494d64d35f2e26d553db86c5e35f34c18",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/notify.uc",
+    "kind": "credential_literal",
+    "value_sha256": "9d2f8eb856ce68ba2f6205b04b4e1acd05507230bf7f238a6f3bf33d6dfcd47a",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/notify.uc",
+    "kind": "credential_assignment",
+    "value_sha256": "9d2f8eb856ce68ba2f6205b04b4e1acd05507230bf7f238a6f3bf33d6dfcd47a",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/notify.uc",
+    "kind": "credential_literal",
+    "value_sha256": "6c7e65be73d07f2cbca73a8228f94f3f5440756ad4aefcd131e115415a0eebbb",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/profile-lab.uc",
+    "kind": "uuid",
+    "value_sha256": "11e594f481958c10e3015d0bf0447a22f068a8a647f475df15ce2c7ab4b8f3f1",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/profile-lab.uc",
+    "kind": "ipv4",
+    "value_sha256": "12ca17b49af2289436f303e0166030a21e525d266e209267433801a8fd4071a0",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/profile-lab.uc",
+    "kind": "credential_literal",
+    "value_sha256": "cd5e45fb121dfe44595e368374f1f0610da3dfb2df7c45a5a168c8c1202b81b0",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/profile-lab.uc",
+    "kind": "credential_assignment",
+    "value_sha256": "cd5e45fb121dfe44595e368374f1f0610da3dfb2df7c45a5a168c8c1202b81b0",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/profile-lab.uc",
+    "kind": "url",
+    "value_sha256": "b0b70b45cf8a2b0e83c3a93dbf49103de1339aa9fa3d3e97aed119239dffc8d3",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/provider.uc",
+    "kind": "ipv4",
+    "value_sha256": "12ca17b49af2289436f303e0166030a21e525d266e209267433801a8fd4071a0",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "docs/COMPATIBILITY.md",
+    "kind": "url",
+    "value_sha256": "8475aa3e49279e86886f6844031e0a547e06668502d544ce7cf37b75a96b8943",
+    "reason": "Public upstream documentation and official source for profile compatibility tests"
+  },
+  {
+    "file": "docs/COMPATIBILITY.md",
+    "kind": "url",
+    "value_sha256": "902e8149f6a619ea27d9da264594c329a2672453af84c93a0e32f761dd756468",
+    "reason": "Public upstream documentation and official source for profile compatibility tests"
+  },
+  {
+    "file": "docs/COMPATIBILITY.md",
+    "kind": "url",
+    "value_sha256": "559abcc4f42f4a3f48c0bc3e3508e5a55c1cd34fe03dd338068b34e725cfbd27",
+    "reason": "Public upstream documentation and official source for profile compatibility tests"
+  },
+  {
+    "file": "docs/COMPATIBILITY.md",
+    "kind": "url",
+    "value_sha256": "ecf004180df98e13d057b779bd60b6a742e6ffc5c59d5f39b75dc3ad11c56fa9",
+    "reason": "Public upstream documentation and official source for profile compatibility tests"
+  },
+  {
+    "file": "tests/podkop-tools/provider.uc",
+    "kind": "credential_literal",
+    "value_sha256": "b4219a4f6593879cc08684ebfd7513ed9f2eb655a4a53af22d1712eb820042a7",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/provider.uc",
+    "kind": "credential_assignment",
+    "value_sha256": "b4219a4f6593879cc08684ebfd7513ed9f2eb655a4a53af22d1712eb820042a7",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/provider.uc",
+    "kind": "ipv6",
+    "value_sha256": "eff8e7ca506627fe15dda5e0e512fcaad70b6d520f37cc76597fdb4f2d83a1a3",
+    "reason": "Isolated test fixture with synthetic data or local transport"
+  },
+  {
+    "file": "tests/podkop-tools/provider.uc",
+    "kind": "credential_literal",
+    "value_sha256": "869aef37037ff32e8a4d27d24e530a5fec437fe41ef1564d0b89732f871294e6",
+    "reason": "Isolated test fixture with synthetic data or local transport"
   }
 ]
