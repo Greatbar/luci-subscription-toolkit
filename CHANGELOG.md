@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2 — 2026-12-26
+
+- Compact the server summary and measurement controls. Group filters and display options on small screens.
+- Restore keyboard focus after a server test, including when the router is still finishing the job.
+- Group settings by task, offer hourly schedule choices and retain values when controls are hidden.
+- Clear obsolete subscription diagnostics when sources change and hide results for a different HTTPS service.
+- Keep manual updates independent of scheduled deferrals. Report high-latency switching only when the rule is active.
+
 ## 0.6.1 — 2026-12-15
 
 - Show the current subscription step and elapsed time, including queued checks and preparation timeouts.

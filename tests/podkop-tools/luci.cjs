@@ -429,8 +429,8 @@ function env(write=true,localStorage) {
   assert.ok(text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('короткая выборка'));
   h.state.nodes[0].test.speed_stale=true;h.state.nodes[0].test.latency_stale=true;h.state.nodes[0].test.latency_at=1;
   await h.polls[0]();assert.ok(!text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('Устарела'));
-  h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
-  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
+  h.state.busy=true;await h.polls[0]();assert.ok(walk(tree).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','Фильтры и вид','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
+  const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());assert.ok(walk(rt).filter(n=>n.tag==='button'&&!['Обновить список','Показать аптайм','?','Фильтры и вид','История изменений','Ресурсы и отчёт'].includes(text(n))).every(n=>n.disabled));
   assert.equal(autoCheckbox(rt).disabled,true,'read-only users cannot change the selection mode');
   const reports=[];
   ro.hooks.uptime=(start,end)=>new Promise((resolve,reject)=>reports.push({start,end,resolve,reject}));
@@ -1169,6 +1169,9 @@ function env(write=true,localStorage) {
   oldSample.latency_expired=oldSample.speed_expired=oldSample.service.expired=true;
   await stale.polls[0]();
   assert.deepEqual(ages(),Array(3).fill('Успех · 1 мин назад'),'expired successes remain attributable to the same context');
+  oldSample.service={stale:true,expired:false};
+  await stale.polls[0]();
+  assert.match(text(byClass(staleTree,'metrics')[0]),/Не проверен/,'a previous service has no result for the new contract');
   console.log('PASS LuCI: private marks, filtered scope, shortlist, explicit picks, comparison, aliases, exclusions and selective retries');
   const readOnlySettings=ro.load('settings');readOnlySettings.render(await readOnlySettings.load());
   assert.ok(!ro.requests.some(request=>request.method==='source_get'));

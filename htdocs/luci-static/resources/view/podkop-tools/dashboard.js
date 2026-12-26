@@ -498,7 +498,7 @@ function diagnosticReport(s, resources) {
         'validation_failed','generation_failed','generation_timeout','apply_rolled_back','rollback_failed','state_write_failed'];
     const code = value => !value ? null : errors.includes(value) ? value : 'other';
     return {
-        toolkit: '0.6.1-r1', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
+        toolkit: '0.6.2-r1', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
         enabled: flag(s.enabled), compatible: flag(s.compatible), servers: s.nodes?.length || 0,
         control_ok: flag(s.control?.ok), delay_ms: metric(s.control?.delay), failures: count(s.control?.failures),
         fetch_error: code(s.fetch_error), fetch_stage_error: code(s.fetch_stage_error), apply_error: code(s.last_apply_error),
@@ -617,6 +617,20 @@ return view.extend({
         ]);
     },
     load: function() { return status(''); },
+    focusKey: function() {
+        const el = this.container.ownerDocument?.activeElement;
+        if (!el?.matches?.('button,input,summary,select') || !this.container.contains(el)) return null;
+        return { server: el.closest('[data-server]')?.dataset.server, tag: el.tagName, id: el.id,
+            name: el.getAttribute('aria-label') || (el.closest('label') || el).textContent };
+    },
+    restoreFocus: function(key) {
+        if (!key) return;
+        const root = key.server ? Array.from(this.container.querySelectorAll('[data-server]'))
+            .find(el => el.dataset.server === key.server) : this.container;
+        const target = root && Array.from(root.querySelectorAll(key.tag)).find(el => key.id ? el.id === key.id :
+            (el.getAttribute('aria-label') || (el.closest('label') || el).textContent) === key.name);
+        target?.focus({ preventScroll: true });
+    },
     redraw: function(s, background = false) {
         if (s) this.state = s;
         if (!this.container) return;
@@ -632,6 +646,7 @@ return view.extend({
             this.redrawPending = true;
             return;
         }
+        const key = this.focusKey();
         const viewport = doc?.defaultView, left = viewport?.scrollX, top = viewport?.scrollY;
         dom.content(this.container, this.content(this.state));
         if (viewport && (viewport.scrollX !== left || viewport.scrollY !== top)) viewport.scrollTo({ left, top, behavior: 'instant' });
@@ -639,6 +654,11 @@ return view.extend({
             const input = this.container.querySelector('#stk-search');
             input?.focus({ preventScroll: true });
             input?.setSelectionRange(active.selectionStart, active.selectionEnd);
+        } else this.restoreFocus(key);
+        // A completed batch can still hold the router lock for one more poll.
+        if (this.testFocus && !this.running && !this.state.busy) {
+            if (!key && doc.activeElement === doc.body) this.restoreFocus(this.testFocus);
+            this.testFocus = null;
         }
         this.renderedStatus = signature;
         this.redrawPending = false;
@@ -1165,6 +1185,7 @@ return view.extend({
         if (this.sortMode !== 'subscription')
             this.sortSnapshot = new Map((this.state.nodes || []).map(node => [node.id, sortScore(node, this.sortMode)]));
         const shownCap = count(this.state.speed_bytes);
+        this.testFocus = this.focusKey();
         this.running = true; this.stopping = false;
         this.batchToken = null;
         this.latencyIds = new Set(kinds.includes('latency') ? ids : []);
@@ -1291,6 +1312,7 @@ return view.extend({
         const subscription = this.subscriptionJob || (s.busy && s.subscription_progress);
         this.subscriptionLabel = subscription ? E('div', {}, subscriptionInfo(subscription)) : null;
         return [
+            E('h2', {}, 'Серверы и подписка'),
             E('dl', { 'class': 'stk-summary stk-grid', 'aria-label': 'Сводка' }, [
                 ...(active && active.id === s.preferred_id
                     ? [['Активный и предпочтительный сервер', this.serverName(active),
@@ -1303,7 +1325,7 @@ return view.extend({
                     this.subscriptionLabel, E('progress', { 'aria-label': 'Обновление подписки' })
                 ])]] : s.pending || !s.fetch_stage_error
                     ? [['Подписка', s.pending_stale ? 'Версия подписки устарела' : s.pending ? 'Ожидает применения'
-                        : s.fetch_error ? 'Ошибка загрузки' : 'Нет изменений',
+                        : s.fetch_error ? 'Ошибка загрузки' : s.last_success ? 'Нет изменений' : 'Ещё не проверена',
                         s.fetch_error ? diagnosticError(s.fetch_error) : timestamp(s.last_success)]]
                     : []),
                 ...(s.enabled === false ? [['Автоматизация', 'Выключена']] : [])
@@ -1316,8 +1338,8 @@ return view.extend({
             ]))),
             ...(s.hold ? [E('p', { role: 'status' }, ['Плановые переключения приостановлены до ' + timestamp(s.hold.until)])] : []),
             E('div', { 'class': 'stk-buttons' }, [
-                ...(s.hold ? [button('Возобновить плановые переключения', () => this.changeDiagnostics(s.hold.id, 0), disabled)] :
-                    active ? [button('Приостановить плановые переключения', () => this.chooseHold(active), unavailable('switch'))] : []),
+                ...(s.hold ? [button('Возобновить переключения', () => this.changeDiagnostics(s.hold.id, 0), disabled)] :
+                    active ? [button('Пауза переключений', () => this.chooseHold(active), unavailable('switch'))] : []),
                 button('История изменений', () => this.inspect(true)),
                 button('Проверить подписку', () => this.operation('fetch'), unavailable('fetch'))
             ].concat(s.pending ? [button('Применить изменения', () => this.confirmApply(), unavailable('apply') || (!s.pending_confirmable && unavailable('fetch')))] : [])),
@@ -1398,7 +1420,7 @@ return view.extend({
                 budgetMiB(total * size) + ' без учёта служебного трафика.' : 'Лимит трафика неизвестен.';
             return 'К проверке ' + total + ' из ' + nodes.length + '.' + (this.tests.speed ? ' ' + speed : '');
         };
-        const traffic = E('p', {}, [cost()]);
+        const traffic = E('p', { 'class': 'stk-traffic' }, [cost()]);
         const shortlistUnavailable = () => unavailable('measurement') || !visible.size || this.scope === 'unavailable';
         const shortlist = button('Выбрать тройку для замера скорости', () => this.pickBest(), shortlistUnavailable());
         // A successful retry in another tab also resolves our local retry offer.
@@ -1426,7 +1448,8 @@ return view.extend({
                 speed = 'Пропущен, обе проверки соединения не удались' + (t.mbps != null && !t.speed_stale ? '. Ранее ' + speed : '');
             else if (speedIssue === 'speed_cooldown' && !t.speed_stale)
                 speed = t.mbps != null ? 'Пропущен, ранее ' + speed : 'Пропущен';
-            const check = service && service.stale ? 'Устарел' : service ? (service.ok ? 'Доступен' : 'Недоступен') : 'Не проверен';
+            const check = !service || (service.stale && !service.at) ? 'Не проверен' :
+                service.stale ? 'Устарел' : service.ok ? 'Доступен' : 'Недоступен';
             const age = (value, at, summary, units) => {
                 const result = value === 'Замер не удался' ? E('span', {}, [value]) : value;
                 const when = successAge(at, now);
@@ -1484,11 +1507,11 @@ return view.extend({
             const details = this.serverDetails(n, serviceName, disabled, unavailable('measurement'));
             const badges = roles.length ? [E('p', { 'class': 'stk-server-role' }, roles.join(' · '))] : [];
             const activeClass = n.selected ? ' stk-server-active' : '';
-            if (this.compact) return E('tr', { 'class': 'stk-server' + activeClass }, [
+            if (this.compact) return E('tr', { 'class': 'stk-server' + activeClass, 'data-server': n.id }, [
                 E('td', {}, [controls, E('strong', {}, [name]), ...badges, details]),
                 ...values.map((v, i) => E('td', { 'data-title': titles[i] }, v)), E('td', {}, [actions])
             ]);
-            return E('article', { 'class': 'stk-card stk-server' + activeClass }, [
+            return E('article', { 'class': 'stk-card stk-server' + activeClass, 'data-server': n.id }, [
                 E(grouped ? 'h5' : 'h4', {}, [name]), controls, ...badges,
                 E('dl', { 'class': 'stk-metrics' }, titles.map((title, i) => E('div', {}, [E('dt', {}, [title]), E('dd', {}, values[i])]))),
                 actions, details
@@ -1545,7 +1568,7 @@ return view.extend({
                 dom.content(allOption, [unfiltered ? 'Все серверы' : 'По фильтру']);
             }
         };
-        const filterBar = E('div', { 'class': 'stk-controls stk-filter' }, [
+        const filterBar = E('div', { id: 'stk-filters', 'class': 'stk-controls stk-filter' }, [
             E('input', { id: 'stk-search', type: 'search', 'aria-label': 'Поиск серверов', placeholder: 'Имя или псевдоним',
                 value: f.query || '', input: search }),
             ...(grouped || f.group ? [chooser('stk-source-filter', 'Источник', [
@@ -1563,10 +1586,10 @@ return view.extend({
             E('label', {}, [E('input', { id: 'stk-favorites', type: 'checkbox', checked: f.favorite ? true : null,
                 change: event => setFilter('favorite', event.target.checked) }), 'Избранное']),
             E('label', {}, [E('input', { id: 'stk-pin', type: 'checkbox', checked: this.pin ? true : null,
-                change: event => { this.pin = event.target.checked; this.redraw(); } }), 'Показывать активный сервер первым']),
+                change: event => { this.pin = event.target.checked; this.redraw(); } }), 'Активный первым']),
             resetFilters
         ]);
-        this.summaryPanel = E('section', { 'class': 'stk-section' }, this.summaryContent(s));
+        this.summaryPanel = E('section', { 'class': 'stk-section stk-summary-panel' }, this.summaryContent(s));
         this.progressPanel = this.progress ? E('div', { 'class': 'stk-progress' }, this.progressContent()) : null;
         return E('div', { 'class': 'stk-dashboard' }, [
             E('style', {}, `
@@ -1575,14 +1598,24 @@ return view.extend({
                 .stk-dashboard .stk-controls, .stk-dashboard .stk-buttons, .stk-dashboard .stk-server-header {
                     display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
                 }
-                .stk-dashboard .stk-controls { gap: 12px 16px; }
                 .stk-dashboard label { display: inline-flex; align-items: center; gap: 6px; }
-                .stk-dashboard .stk-buttons .cbi-button { margin: 0; }
+                .stk-dashboard .cbi-button { margin: 0; max-width: 100%; white-space: normal; min-height: 34px; }
+                .stk-dashboard .stk-server-actions .cbi-button { flex: 1 1 auto; padding-inline: 8px; }
+                .stk-dashboard .stk-summary-panel { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: center; }
+                .stk-dashboard .stk-summary-panel > * { grid-column: 1 / -1; min-width: 0; }
+                .stk-dashboard .stk-summary-panel > h2 { grid-column: 1; margin: 0; }
+                .stk-dashboard .stk-summary-panel > .stk-buttons { grid-area: 1 / 2; justify-content: flex-end; }
+                .stk-dashboard .stk-summary > .stk-card { padding: 0; background: none; border: 0; }
+                .stk-dashboard .stk-summary dt { font-weight: normal; }
+                .stk-dashboard .stk-summary dd > div { font-size: .82rem; opacity: .85; }
+                .stk-dashboard .stk-summary strong { font-size: 1rem; }
+                .stk-dashboard .stk-summary progress { max-width: 100%; }
                 .stk-dashboard .stk-grid {
                     display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 10px;
                 }
                 .stk-dashboard .stk-summary {
-                    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); margin-bottom: 12px;
+                    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); margin: 0;
+                    padding: 10px 12px; border-radius: 6px; background: rgba(34,134,110,.075);
                 }
                 .stk-dashboard .stk-auto-selection label { cursor: pointer; min-height: 2.25rem; }
                 .stk-dashboard .stk-auto-help { border-radius: 50%; width: 2.25rem; height: 2.25rem; padding: 0; }
@@ -1611,7 +1644,10 @@ return view.extend({
                     min-height: 1.75rem; padding: 0; font-size: 1.45rem; line-height: 1;
                 }
                 .stk-dashboard .stk-star[aria-pressed=true] { color: #bf8007; }
-                .stk-dashboard .stk-filter { margin: 12px 0; }
+                .stk-dashboard .stk-filter { margin: 8px 0; }
+                .stk-dashboard .stk-filter select, .stk-dashboard #stk-view { width: auto; }
+                .stk-dashboard .stk-filter input[type=search] { flex: 1 1 12rem; }
+                .stk-dashboard .stk-controls { gap: 8px 12px; }
                 .stk-dashboard .stk-filter [hidden] { display: none; }
                 .stk-dashboard .stk-filter input[type=search] { width: 13rem; min-width: 0; }
                 .stk-dashboard :is(.stk-controls,.stk-buttons) :is(select,label,input) { max-width: 100%; }
@@ -1643,7 +1679,9 @@ return view.extend({
                     .stk-dashboard .stk-list .stk-when { grid-column: 2; }
                     .stk-dashboard .stk-compare :is(th,td) { padding: .3rem .1rem; }
                 }
-                .stk-dashboard .stk-server-header { justify-content: space-between; margin-bottom: 12px; }
+                .stk-dashboard .stk-server-header { justify-content: space-between; margin-bottom: 8px; }
+                .stk-dashboard .stk-server-heading span { padding: 2px 7px; border-radius: 12px; background: color-mix(in srgb, currentColor 8%, transparent); }
+                .stk-dashboard .stk-auto-selection { margin-inline-end: auto; margin-inline-start: 10px; }
                 .stk-dashboard .stk-server-heading { display: flex; align-items: baseline; gap: 8px; }
                 .stk-dashboard .stk-server-active { border-color: #22866e; box-shadow: inset 0 2px #22866e; }
                 .stk-dashboard .stk-server-role { font-size: .875rem; margin: 4px 0 0; }
@@ -1672,7 +1710,12 @@ return view.extend({
                 .stk-dashboard .stk-test-panel {
                     margin-top: 12px; padding: 12px; border: 1px solid var(--stk-border); border-radius: 6px;
                 }
-                .stk-dashboard .stk-test-panel h4 { margin: 0 0 9px; color: inherit; }
+                .stk-dashboard .stk-test-bar > button { background: #136d5c; border-color: #136d5c; color: white; }
+                .stk-dashboard .stk-test-bar > button:enabled:hover { background: #0e594a; }
+                .stk-dashboard .stk-traffic { margin: 7px 0; }
+                .stk-dashboard #stk-filter-toggle { display: none; }
+                .stk-dashboard .stk-controls .stk-test-choice { min-height: 34px; box-sizing: border-box; }
+                .stk-dashboard .stk-test-choice:has(:checked) { background: rgba(34,134,110,.07); }
                 .stk-dashboard .stk-test-choice { padding: 5px 9px; border: 1px solid var(--stk-border); border-radius: 4px; cursor: pointer; }
                 .stk-dashboard .stk-test-choice:has(:checked) { border-color: #22866e; }
                 .stk-dashboard .stk-history { margin-top: 14px; }
@@ -1701,41 +1744,69 @@ return view.extend({
                 @media (prefers-reduced-motion: no-preference) {
                     .stk-dashboard .stk-card progress:indeterminate { animation: stk-subscription 1.3s ease-in-out infinite alternate; }
                 }
+                @media (max-width: 860px) {
+                    .stk-dashboard .stk-summary-panel { display: flex; flex-direction: column; align-items: stretch; }
+                    .stk-dashboard .stk-summary-panel > .stk-buttons { justify-content: flex-start; }
+                }
+                @media (max-width: 700px) {
+                    .stk-dashboard .stk-summary { grid-template-columns: 1fr; gap: 6px; padding: 8px 10px; }
+                    .stk-dashboard .stk-summary .stk-card { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: center; }
+                    .stk-dashboard .stk-summary dd { text-align: right; margin: 0; }
+                    .stk-dashboard .stk-summary dt { line-height: 1.25; }
+                    .stk-dashboard .stk-summary-panel > .stk-buttons button { flex: 1 1 auto; padding-inline: 8px; }
+                    .stk-dashboard .stk-section { margin-bottom: 12px; }
+                    .stk-dashboard #stk-filter-toggle { display: block; }
+                    .stk-dashboard .stk-section:not(.stk-filters-open) :is(#stk-display,#stk-filters) { display: none; }
+                    .stk-dashboard .stk-auto-selection { width: 100%; margin: 0; }
+                    .stk-dashboard #stk-display, .stk-dashboard #stk-display label { width: 100%; justify-content: space-between; }
+                    .stk-dashboard #stk-display select { width: 60%; }
+                    .stk-dashboard .stk-test-panel { padding: 10px; margin-top: 8px; }
+                    .stk-dashboard .stk-test-bar { gap: 6px; }
+                    .stk-dashboard .stk-test-bar > :first-child { width: 100%; justify-content: space-between; }
+                    .stk-dashboard #stk-test-scope { width: 58%; }
+                    .stk-dashboard .stk-controls .stk-test-choice { padding: 4px 6px; flex: 1 1 auto; justify-content: center; }
+                    .stk-dashboard .stk-test-bar > button { width: 100%; }
+                    .stk-dashboard .cbi-button, .stk-dashboard .stk-controls .stk-test-choice, .stk-dashboard select { min-height: 40px; }
+                    .stk-dashboard .stk-auto-help { min-width: 40px; }
+                    .stk-dashboard .stk-auto-selection { flex-wrap: nowrap; }
+                    .stk-dashboard .stk-filter #stk-search { flex-basis: 100%; }
+                    .stk-dashboard .stk-mark { gap: .75rem; }
+                }
                 @keyframes stk-subscription { from { background-position: left; } to { background-position: right; } }
             `),
-            E('h2', {}, 'Серверы и подписка'),
             this.summaryPanel,
-            E('section', { 'class': 'stk-section', 'aria-labelledby': 'stk-servers-title' }, [
+            E('section', { 'class': 'stk-section' + (this.showFilters ? ' stk-filters-open' : ''), 'aria-labelledby': 'stk-servers-title' }, [
                 E('div', { 'class': 'stk-server-header' }, [
                     E('div', { 'class': 'stk-server-heading' }, [
                         E('h3', { id: 'stk-servers-title' }, 'Серверы'), E('span', {}, String(nodes.length))
                     ]),
-                    E('div', { 'class': 'stk-buttons' }, [
+                    E('button', { type: 'button', id: 'stk-filter-toggle', 'class': 'cbi-button',
+                        'aria-controls': 'stk-display stk-filters', 'aria-expanded': String(!!this.showFilters),
+                        click: () => { this.showFilters = !this.showFilters; this.redraw(); }
+                    }, filtered ? 'Фильтры и вид · есть фильтр' : 'Фильтры и вид'),
+                    ...(typeof s.policy?.best_latency_enabled === 'boolean' ? [E('div', { 'class': 'stk-buttons stk-auto-selection' }, [
+                        E('label', {}, [E('input', { id: 'stk-auto-selection', type: 'checkbox', checked: s.policy.best_latency_enabled ? true : null,
+                            'aria-describedby': autoSpeedIssue ? 'stk-auto-speed-status' : null,
+                            disabled: disabled ? true : null, change: event => this.setBestLatency(event.target.checked) }), 'Автоматический выбор сервера']),
+                        E('button', { type: 'button', 'class': 'cbi-button stk-auto-help',
+                            'aria-label': 'Как работает автоматический выбор сервера', click: () => this.showBestLatencyHelp() }, '?')
+                    ])] : []),
+                    E('div', { id: 'stk-display', 'class': 'stk-buttons' }, [
                         chooser('stk-view', 'Вид', [['cards', 'Карточки'], ['table', 'Таблица']],
                             this.compact ? 'table' : 'cards', value => { this.compact = value === 'table'; this.redraw(); }),
                         E('label', {}, ['Сортировка', E('select', {
                             id: 'stk-server-sort', 'class': 'cbi-input-select', disabled: this.running || !nodes.length ? true : null,
                             change: event => {
-                                const focused = this.container.ownerDocument?.activeElement === event.target;
                                 this.sortMode = event.target.value;
                                 this.redraw();
-                                if (focused) this.container.querySelector('#stk-server-sort')?.focus({ preventScroll: true });
                             }
                         }, Object.entries(sortModes).map(([mode, label]) =>
                             E('option', { value: mode, selected: this.sortMode === mode ? true : null }, label)))])
                     ])
                 ]),
                 filterBar,
-                ...(typeof s.policy?.best_latency_enabled === 'boolean' ? [E('div', { 'class': 'stk-buttons stk-auto-selection' }, [
-                    E('label', {}, [E('input', { id: 'stk-auto-selection', type: 'checkbox', checked: s.policy.best_latency_enabled ? true : null,
-                        'aria-describedby': autoSpeedIssue ? 'stk-auto-speed-status' : null,
-                        disabled: disabled ? true : null, change: event => this.setBestLatency(event.target.checked) }), 'Автоматический выбор сервера']),
-                    E('button', { type: 'button', 'class': 'cbi-button stk-auto-help',
-                        'aria-label': 'Как работает автоматический выбор сервера', click: () => this.showBestLatencyHelp() }, '?')
-                ])] : []),
                 ...(autoSpeedIssue ? [E('p', { id: 'stk-auto-speed-status', role: 'status' }, autoSpeedIssue)] : []),
-                E('section', { 'class': 'stk-test-panel', 'aria-labelledby': 'stk-test-title' }, [
-                    E('h4', { id: 'stk-test-title' }, 'Замеры'),
+                E('section', { 'class': 'stk-test-panel', 'aria-label': 'Замеры' }, [
                     E('div', { 'class': 'stk-controls stk-test-bar', role: 'group', 'aria-label': 'Параметры проверки' }, [
                         E('label', {}, ['Серверы для замера', E('select', {
                             id: 'stk-test-scope', 'class': 'cbi-input-select', disabled: this.running || this.localBusy ? true : null,

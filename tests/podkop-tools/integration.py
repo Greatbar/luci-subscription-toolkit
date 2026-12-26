@@ -270,6 +270,16 @@ activate_verified(accepted,current,target,'outage',pending);
            not public()['pending'] and fingerprint()==before and pid()==old_pid and public()['selected_id']==selected)
     blocked=task('apply-prepared',version,check=False)
     record('partial_failure_blocks_prepared_apply',not blocked['ok'] and fingerprint()==before and pid()==old_pid and public()['count']==3)
+    assert save_sources({'urls':combined})['ok']
+    failed_status=public()
+    assert failed_status['fetch_error']==failed['error'] and failed_status['last_apply_error']==blocked['error']
+    assert save_sources({'urls':[primary,third]})['ok']
+    updated=public()
+    record('changing_only_extra_sources_resets_previous_errors',
+           not any(updated.get(key) for key in ('fetch_error','fetch_stage_error','last_apply_error','last_apply_attempt',
+                                               'apply_blocked_reason','apply_trigger','skipped','downloaded_count')) and
+           stored()['urls']==[primary,third] and fingerprint()==before and pid()==old_pid)
+    assert save_sources({'urls':combined})['ok']
     state['extra_sources']['/sub-extra']=[copy.deepcopy(state['extra_sources']['/sub-third'][0])]
     profile=state['extra_sources']['/sub-extra'][0]
     profile['remarks']='/sub-extra'
@@ -684,7 +694,9 @@ def diagnostics_scenarios(state, endpoint, start_exit, direct_ip, proxy_ip):
     assert public()['quality']['stale']
     record('speed_change_invalidates_only_speed', changed['speed_stale'] and not changed['service']['stale'])
     uci('podkop_tools.main.service_url', endpoint + '/service?new')
-    record('service_change_invalidates_old_success', sample()['service']['stale'])
+    changed = sample()
+    record('service_change_invalidates_old_success', changed['service'] == {'stale': True, 'expired': False} and
+           'service_ok_at' not in changed)
     uci('podkop_tools.main.health_url', endpoint + '/service')
     assert not public().get('control')
     task('latency', other['id'])
@@ -1392,6 +1404,16 @@ def main():
             return
         if '--baseline' in sys.argv:
             task('select',next(n['id'] for n in public()['nodes'] if n['name']=='Латвия'))
+            switched=json.loads(dex('cat','/etc/podkop-tools/selection.json').stdout)['last_switch']
+            for pause in (0,30,59,60,600):
+                uci('podkop_tools.main.cooldown_seconds',pause)
+                assert public()['policy']['cooldown_until']==switched+pause
+            uci('podkop_tools.main.latency_enabled',1)
+            uci('podkop_tools.main.priority_recovery',0)
+            assert not public()['policy']['latency_enabled']
+            uci('podkop_tools.main.priority_recovery',1)
+            record('latency_policy_requires_recovery',public()['policy']['latency_enabled'])
+            uci('podkop_tools.main.latency_enabled',0)
             nodes=public()['nodes']
             token=os.urandom(32).hex()
             start=time.monotonic()
@@ -1401,6 +1423,7 @@ def main():
             live_names={name for name,_ in pairs[:3]}
             record('latency_batch_keeps_successful_and_failed_measurements',
                    receipt['state']=='finished' and receipt['done']==len(nodes) and
+                   (receipt['successful'],receipt['failed'],receipt['skipped'],receipt['remaining'])==(3,len(nodes)-3,0,0) and
                    set(receipt['latency'])=={n['id'] for n in nodes} and all(
                        type(receipt['latency'][n['id']]) is int if n['name'] in live_names else receipt['latency'][n['id']] is None
                        for n in nodes))
@@ -1481,8 +1504,16 @@ def main():
         task('due');record('scheduled_labels_apply_no_reload',not public()['pending'] and fingerprint()!=scheduled_hash and pid()==scheduled_pid and public()['selected_id']==selected)
         # Retain the independent explicit runtime-apply test after scheduled apply.
         renamed['outbounds'][0]['settings']['vnext'][0]['port']=14505
-        task('fetch');uci('podkop_tools.main.apply_policy','manual')
-        task('apply');record('explicit_apply_preserves_selected_ID',public()['selected_id']==selected and pid()!=initial_pid)
+        task('fetch')
+        uci('podkop_tools.main.defer_hours',73)
+        record('window_rejects_conflicting_delays',task('due',check=False).get('error')=='invalid_settings')
+        uci('podkop_tools.main.apply_policy','manual')
+        task('due')
+        manual=public()
+        record('manual_policy_ignores_hidden_delays',manual['apply_blocked_reason']=='manual_policy' and not manual.get('pending_deadline_at'))
+        task('apply')
+        record('explicit_apply_preserves_selected_ID',public()['selected_id']==selected and not public()['pending'] and pid()!=scheduled_pid)
+        uci('podkop_tools.main.defer_hours',1)
         task('latency',selected);record('native_latency_retained',any(n['test'].get('latency') is not None for n in public()['nodes'] if n['id']==selected))
         start_exit([14501,14502,14503,14504,14505])
         service_before=fingerprint();service_pid=pid()
@@ -1494,6 +1525,11 @@ def main():
         exit_source='127.0.0.2' if shared else exit_ip
         exit_count=state['counts'].get(exit_source,0);direct_count=state['counts'].get(client_ip,0)
         record('service_specific_VLESS_TLS_status_content',service_result()['ok'] and state['counts'].get(exit_source,0)==exit_count+1 and state['counts'].get(client_ip,0)==direct_count)
+        uci('podkop_tools.main.service_status',201)
+        changed=next(n['test'] for n in public()['nodes'] if n['id']==service_id)
+        record('changed_service_status_hides_single_measurement',
+               changed['service']=={'stale':True,'expired':False} and 'service_ok_at' not in changed)
+        uci('podkop_tools.main.service_status',200)
         for mode,error in [('redirect','service_unexpected_http_status'),('forbidden','service_unexpected_http_status'),('generic','service_content_mismatch'),('blocked','service_block_page'),('oversized','service_response_too_large')]:
             state['service_mode']=mode;r=service_result();record('service_rejects_'+mode,not r['ok'] and r['error']==error)
         state['service_mode']='ok'

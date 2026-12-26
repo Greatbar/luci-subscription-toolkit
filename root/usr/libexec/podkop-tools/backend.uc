@@ -1310,11 +1310,13 @@ function apply_pending(manual, approved_version) {
     if (!pending && (!series || manual)) { status_update({ state: 'no_pending', apply_blocked_reason: null }); return; }
     if (manual && approved_version != pending.source_hash) die('pending_changed');
     let state = state_seed();
-    let delay = number('defer_hours', 6, 1, 168) * 3600, limit = number('max_defer_hours', 24, 1, 168) * 3600;
-    if (limit < delay) die('invalid_settings');
+    let delay, limit;
     if (!manual) {
-        let reason = cfg('apply_policy', 'manual') != 'window' ? 'manual_policy' :
-            localtime(time()).hour != number('apply_hour', 3, 0, 23) ? 'outside_window' :
+        if (cfg('apply_policy', 'manual') != 'window') { status_update({ apply_blocked_reason: 'manual_policy' }); return; }
+        delay = number('defer_hours', 6, 1, 168) * 3600;
+        limit = number('max_defer_hours', 24, 1, 168) * 3600;
+        if (limit < delay) die('invalid_settings');
+        let reason = localtime(time()).hour != number('apply_hour', 3, 0, 23) ? 'outside_window' :
             time() - state.last_apply < 86400 ? 'daily_cooldown' : null;
         let gate = deferred_gate(pending, series, time(), delay, limit);
         if (reason || !gate.ready) { status_update({ apply_blocked_reason: reason ?? gate.trigger }); return; }
@@ -1328,7 +1330,7 @@ function apply_pending(manual, approved_version) {
     pending = expire_pending();
     if (!pending) { status_update({ apply_blocked_reason: null }); return; }
     if (manual && pending.source_hash != version) die('pending_changed');
-    let gate = deferred_gate(pending, load(BASE + '/change-series.json'), time(), delay, limit);
+    let gate = manual ? null : deferred_gate(pending, load(BASE + '/change-series.json'), time(), delay, limit);
     if (!manual && !gate.ready) {
         status_update({ state: 'pending_revision_changed', apply_blocked_reason: gate.trigger }); return;
     }
@@ -2315,9 +2317,13 @@ function visible_test(node, value, endpoint, speed_key, service_key, now) {
         delete test[kind + '_history'];
     }
     test.latency_method = test.latency_basis;
-    if (test.service) {
+    if (test.service && (service_key == null || test.service.context != service_key)) {
+        // Keep the stale marker for older clients without reporting a different service's response.
+        test.service = { stale: true, expired: false };
+        delete test.service_ok_at;
+    } else if (test.service) {
         test.service = { ...test.service };
-        let current = service_key != null && test.service.profile_signature == profile && test.service.context == service_key;
+        let current = test.service.profile_signature == profile;
         if (!current || test.service.ok) delete test.service_ok_at;
         test.service.expired = current && !recent_sample(test.service.at, now, 1800);
         test.service.stale = !current || test.service.expired;
@@ -2355,7 +2361,11 @@ function public_status() {
     status.recovery = load(TMP + '/recovery-v2.json', {});
     let settings = committed_settings(), best_latency = best_latency_enabled(settings), auto_speed = auto_speed_enabled(settings);
     let compare_speed = best_latency && auto_speed, policy_settings = compare_speed ? settings : ctx;
-    status.policy = { latency_enabled: cfg('latency_enabled', '0', policy_settings) == '1', best_latency_enabled: best_latency,
+    status.enabled = cfg('enabled', '0', policy_settings) == '1';
+    // The high-latency rule only runs after recovery is enabled, outside best-server mode.
+    let high_latency = status.enabled && !best_latency && cfg('priority_recovery', '1', policy_settings) == '1' &&
+        cfg('latency_enabled', '0', policy_settings) == '1';
+    status.policy = { latency_enabled: high_latency, best_latency_enabled: best_latency,
         auto_speed_enabled: auto_speed,
         auto_select_hour: cfg('auto_select_hour', 'anytime', settings),
         auto_select_window_open: timed_selection(selection, settings, time()).allowed,
@@ -2366,7 +2376,6 @@ function public_status() {
         // Keep the auto-speed diagnosis readable even if a download limit is invalid.
         status.speed_bytes = 4194304;
     }
-    status.enabled = cfg('enabled', '0', policy_settings) == '1';
     status.selected_id = state.selected_id; status.last_apply = state.last_apply;
     if (!compare_speed || !status.enabled) status.auto_speed = null;
     status.pending = pending != null; status.count = length(state.nodes ?? []); status.pending_count = length(pending?.nodes ?? []);
@@ -2377,7 +2386,8 @@ function public_status() {
     status.pending_verified_at = pending?.verified_at;
     let series = load(BASE + '/change-series.json');
     status.pending_series_started_at = series?.started_at;
-    status.pending_deadline_at = series?.started_at ? series.started_at + number('max_defer_hours', 24, 1, 168) * 3600 : null;
+    status.pending_deadline_at = series?.started_at && cfg('apply_policy', 'manual') == 'window' ?
+        series.started_at + number('max_defer_hours', 24, 1, 168) * 3600 : null;
     let group = snapshot.group;
     if (status.compatible && group) {
         let chosen = (state.nodes ?? [])[index(group.all, group.now)]?.id;
@@ -2530,7 +2540,9 @@ try {
             if (!ctx.commit(SUBSCRIPTION_CONFIG)) die('state_write_failed');
             fs.chmod('/etc/config/' + SUBSCRIPTION_CONFIG, 0600);
             fs.unlink(BASE + '/change-series.json'); fs.unlink(BASE + '/download.json');
-            status_update({ state: 'source_saved', error: null, last_success: null, downloaded_count: null, fetch_error: null, fetch_stage_error: null, fetch_path: null, pending: false });
+            status_update({ state: 'source_saved', error: null, last_success: null, downloaded_count: null, skipped: null,
+                fetch_error: null, fetch_stage_error: null, fetch_path: null, pending: false,
+                last_apply_attempt: null, last_apply_error: null, apply_blocked_reason: null, apply_trigger: null });
         }
     }
     else if (command == 'migrate') migrate_state();

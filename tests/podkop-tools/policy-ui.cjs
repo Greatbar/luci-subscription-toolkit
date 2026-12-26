@@ -19,7 +19,7 @@ function harness() {
   ], totals: { attempts: 4, successes: 3, failures: 1, switches: 1 } };
   const rpc = { declare: spec => async (...args) => { requests.push({ method: spec.method, args }); return spec.method === 'status' ? state : spec.method === 'statistics' ? response : { ok: true }; } };
   const document = { addEventListener() {}, createElementNS(ns, tag) { const el = E(tag); el.ns = ns; el.setAttribute = (k, v) => { el.attrs[k] = String(v); }; el.appendChild = c => el.children.push(c); return el; } };
-  const form = { NamedSection: 0, Flag: 1, Value: 2, ListValue: 3, DynamicList: 4, Map: class { section() { return { option(type, name) { const o = { name, type, values: [], value(k,v) { this.values.push([k,v]); }, depends() {} }; options.push(o); return o; } }; } render() { return E('form'); } } };
+  const form = { NamedSection: 0, Flag: 1, Value: 2, ListValue: 3, DynamicList: 4, Map: class { section() { return { option(type, name) { const o = { name, type, values: [], value(k,v) { this.values.push([k,v]); }, depends() {}, checkDepends() { return false; } }; options.push(o); return o; } }; } render() { return E('form'); } } };
   const globals = { E, rpc, document, form, view: { extend: v => v }, dom: { content: (n, c) => { n.children = [c]; } }, poll: { add: f => polls.push(f) }, ui: { addNotification() {} }, L: { hasViewPermission: () => true } };
   return { a, b, state, requests, polls, options, setResponse(v) { response = v; }, load(name) { return new Function(...Object.keys(globals), fs.readFileSync(path.join(root, name + '.js'), 'utf8'))(...Object.values(globals)); } };
 }
@@ -164,6 +164,17 @@ function harness() {
   const automaticSpeed = h.options.find(o => o.name === 'auto_speed_enabled');
   assert.equal(automaticSpeed?.type, 1, 'settings expose speed-aware automatic selection');
   assert.equal(automaticSpeed?.default, '0', 'scheduled speed tests require opt-in');
+  const applyHour = h.options.find(o => o.name === 'apply_hour');
+  assert.deepEqual(applyHour.values.map(([value]) => value), Array.from({length:24}, (_, i) => String(i)));
+  for (const value of ['0','00','08','23']) assert.equal(applyHour.validate('main',value),true);
+  for (const value of ['','24','1.5','-1']) assert.notEqual(applyHour.validate('main',value),true);
+  for (const name of ['apply_hour','failure_count','latency_enabled','latency_threshold_ms','failback_enabled'])
+    assert.equal(h.options.find(o => o.name === name).retain,true,name + ' survives hiding');
+  const failureCount = h.options.find(o => o.name === 'failure_count');
+  failureCount.cfgvalue = () => '0';
+  assert.equal(failureCount.checkDepends('main'),true,'invalid stored limits stay editable when recovery is off');
+  failureCount.cfgvalue = () => '3';
+  assert.equal(failureCount.checkDepends('main'),false,'valid stored limits follow the recovery flag');
   const automaticHour = h.options.find(o => o.name === 'auto_select_hour');
   assert.equal(automaticHour?.default, 'anytime', 'existing installations keep the unrestricted policy');
   assert.ok(automaticHour.values.some(([value, label]) => value === '4' && label === '04:00–04:59'));
