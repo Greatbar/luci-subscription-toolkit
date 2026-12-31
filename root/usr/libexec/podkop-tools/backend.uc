@@ -7,20 +7,22 @@ import { queue_notification } from '/usr/libexec/podkop-tools/notify.uc';
 import * as journal from '/usr/libexec/podkop-tools/journal.uc';
 import { compatibility_report } from '/usr/libexec/podkop-tools/compatibility.uc';
 import { best_result, conservative_sample, ru_name, automatic_allowed, automatic_candidates, explicit_manual_selection, allowed_runtime_selection, priority_order, rank_by_latency, latency_target, observe, reserve_slot, nonemergency_allowed, auto_selection_window, latency_better, latency_improves, performance_better, performance_target, remaining, selection_event, nonnegative_measurement } from '/usr/libexec/podkop-tools/policy.uc';
-import { quarantine_step, stability_penalties, survey_finalist, latency_finalist } from '/usr/libexec/podkop-tools/policy.uc';
+import { fast_failure, quarantine_step, stability_penalties, survey_finalist, latency_finalist } from '/usr/libexec/podkop-tools/policy.uc';
 import { history_record, history_query, history_snapshot, history_restore, history_week } from '/usr/libexec/podkop-tools/statistics.uc';
 import { uptime_event, uptime_report, uptime_snapshot } from '/usr/libexec/podkop-tools/uptime.uc';
 import { cursor } from 'uci';
-import { canonical, parse_provider, valid_hysteria2, safe_hy2_label, public_label, reconcile, preview_nodes, plan, proxy_uri, legacy_proxy_uri, normalized_outbound, encode, decode,
+import { canonical, parse_provider, valid_hysteria2, safe_hy2_label, public_label, reconcile, plan_resolved, plan, proxy_uri, legacy_proxy_uri, normalized_outbound, encode, decode,
     subscription_urls, merge_subscriptions, import_protocols, import_reasons, transfer_error, sample, service_sample, deferred_gate } from '/usr/libexec/podkop-tools/model.uc';
 
 const BASE = '/etc/podkop-tools', TMP = '/tmp/podkop-tools', JOB = TMP + '/job', SETTINGS = '/etc/config/podkop_tools';
 const DECISIONS = BASE + '/decisions.json', WATCH = TMP + '/switch-watch.json';
+const FAST_FAILURES = TMP + '/fast-failures.json';
 let begin_watch, may_return;
 const BEST_LATENCY_SETTING = BASE + '/best-latency.json';
 const SPEED_MIN_SECONDS = 0.5;
 const SUBSCRIPTION_CONFIG = 'podkop_tools_subscription', SOURCE_PAYLOAD_LIMIT = 65536;
-const PENDING_IDENTITY_VERSION = 2;
+// Version 2 could attach a rotated namesake to the last unmatched old ID.
+const PENDING_IDENTITY_VERSION = 3;
 let ctx = cursor(), probe_pid = null, batch_request = null;
 let execution_deadline = null, runtime_cache = null;
 function monotime() { return +split(trim(fs.readfile('/proc/uptime')), ' ')[0]; }
@@ -615,13 +617,15 @@ function remember_measurement(item, kind, at, comparable) {
     if (length(rows)) item[kind + '_history'] = slice(rows, max(0, length(rows)-4));
     else delete item[kind + '_history'];
 }
-function measurement_summary(item, kind, now) {
-    let values = map(measurement_window(item, kind, now), row => row[1]);
+function sample_summary(values) {
     let count = length(values);
-    if (count < 2) return null;
     sort(values, (a,b) => a < b ? -1 : a > b ? 1 : 0);
     return { count, min: values[0], max: values[count-1],
         median: (values[int((count-1)/2)] + values[int(count/2)]) * 0.5 };
+}
+function measurement_summary(item, kind, now) {
+    let values = map(measurement_window(item, kind, now), row => row[1]);
+    return length(values) >= 2 ? sample_summary(values) : null;
 }
 function write_latency_test(item, node, result, basis, endpoint, at) {
     delete item.batch_token;
@@ -672,18 +676,27 @@ function selection_journal(fallback) {
         meta.preferred_id = intent.from;
     return meta;
 }
-function healthy_fallback(nodes, chosen, exclusions) {
+// Rank only unlisted servers. For an explicit ID,
+// try both the provider revision and its saved profile before the next ID.
+function reserve_order(nodes, preferred, now, incoming) {
+    let reserves = priorities();
+    let ranked = best_latency_enabled() ? ranked_reserves(nodes, now) : [];
+    if (!length(incoming ?? []))
+        return priority_order(nodes, preferred, [...reserves, ...map(ranked, n => n.id)]);
+    let profiles = [...incoming, ...nodes], candidates = [];
+    for (let id in [preferred, ...reserves])
+        for (let node in profiles)
+            if (node.id == id) push(candidates, node);
+    // Recovery deduplicates by outbound, including aliases across IDs.
+    return [...candidates, ...ranked, ...profiles];
+}
+let recovery_order;
+function healthy_fallback(nodes, chosen, exclusions, state) {
     nodes = automatic_candidates(nodes, exclusions ?? automatic_exclusions(ctx));
-    let meta = selection_journal();
-    let preferred = meta.preferred_id, reserves = priorities();
-    if (best_latency_enabled()) {
-        let ranked = ranked_reserves(nodes, time());
-        reserves = [...map(ranked, n => n.id), preferred, ...reserves];
-        preferred = null;
-    }
-    let order=filter(priority_order(nodes,preferred,reserves),n=>n.id!=chosen);
+    let order = recovery_order(state ?? {nodes}, selection_journal(), time(), null, nodes);
     let deadline = time() + 90;
     for (let node in order) {
+        if (node.id == chosen) continue;
         if (time() >= deadline || (execution_deadline != null && monotime() >= execution_deadline)) break;
         if (health(node)) return node.id;
     }
@@ -736,7 +749,7 @@ function candidate_snapshot(state, nodes, selected, verified_at, skipped, source
     let eligible = automatic_candidates(nodes, automatic_exclusions(ctx, state.nodes, nodes));
     let fallback = filter(eligible, n => n.id == cfg('fallback_id', ''))[0]?.id ?? eligible[0]?.id;
     // Candidate planning never switches MAIN or verifies a recovery choice.
-    let candidate = plan(state.nodes, nodes, selected, hash, fallback, legacy_primary_key(state, source_order));
+    let candidate = plan_resolved(state.nodes, nodes, selected, fallback);
     candidate.identity_version = PENDING_IDENTITY_VERSION;
     candidate.source_hash = snapshot_version(nodes);
     let previous = expire_pending();
@@ -881,6 +894,67 @@ function read_journal() {
     if (type(data?.switches) == 'array' && type(data?.changes) == 'array') return data;
     return { switches: [], changes: [] };
 }
+const OUTAGES = TMP + '/outages.json';
+const RECENT_FAILURES = TMP + '/recent-failures.json';
+// Keep the one-hour guard independent of the 16-row diagnostic display.
+function recent_failures(now) {
+    let result = {};
+    try {
+        let failed = load(RECENT_FAILURES);
+        if (type(failed) == 'object') for (let id, at in failed) {
+            if (match(id, /^[a-f0-9]{64}$/) && type(at) == 'int' && at <= now && now - at < 3600)
+                result[id] = at;
+        }
+    } catch (e) { }
+    return result;
+}
+function read_outages() {
+    try { return journal.outages(load(OUTAGES)); } catch (e) { return []; }
+}
+function outage_snapshot() {
+    // One ordinary router request, with no explicit proxy. A transparent
+    // routing rule can still apply. Unobserved steps stay unknown.
+    let outer = execution_deadline, deadline = monotime() + 2.8, row = {};
+    execution_deadline = min(outer ?? deadline, deadline);
+    try {
+        let wan = run(['/bin/ubus', '-t', '1', 'call', 'network.interface.wan', 'status']);
+        if (!wan.code) row.wan = json(wan.out).up;
+    } catch (e) { }
+    try {
+        let url = health_endpoint(), host = match(url, /^https:\/\/([^:\/]+)(:[0-9]+)?\//)?.[1];
+        let response = curl_request(url, null, '/dev/null', 2, 65536), code = response.code, data = response.metrics;
+        // A numeric address needs no DNS. A timeout before lookup completion
+        // does not establish a resolver failure.
+        if (host && !match(host, /^[0-9.]+$/)) {
+            if (code == 6) row.dns = false;
+            else if (!code || data.remote_ip || +data.time_namelookup > 0) row.dns = true;
+        }
+        row.http_status = +data.http_code;
+        if (code < 124 && index([2,3,4,6,23,27,43,48], code) < 0)
+            row.direct = !code && row.http_status == 204;
+    } catch (e) { }
+    execution_deadline = outer;
+    return row;
+}
+function outage_open(selected, first_failed, checked_at) {
+    try {
+        let rows = read_outages(), last = rows[0];
+        if (last?.id == selected && !last.ended_at && last.at <= checked_at) return;
+        try { save(RECENT_FAILURES, {...recent_failures(checked_at), [selected]:checked_at}); } catch (e) { }
+        let start = type(first_failed) == 'int' && first_failed > 0 && first_failed <= checked_at ? first_failed : checked_at;
+        let row = { id:selected, first_failed:start, at:checked_at, vpn:false, ...outage_snapshot() };
+        save(OUTAGES, journal.outages([row, ...rows]));
+    } catch (e) { /* Optional diagnostics must never prevent recovery. */ }
+}
+function outage_close(selected, checked_at, switched) {
+    try {
+        let rows = read_outages(), last = rows[0];
+        if (last?.id != selected || last.ended_at || last.at > checked_at) return;
+        last.ended_at = checked_at;
+        last.switched = switched;
+        save(OUTAGES, rows);
+    } catch (e) { }
+}
 function journal_report() {
     let state = load(BASE + '/state.json', {}), pending = load(BASE + '/pending.json');
     // Podkop can change MAIN between health ticks. Use the same live
@@ -891,30 +965,24 @@ function journal_report() {
         selected = (state.nodes ?? [])[index(group.all, group.now)]?.id ?? selected;
     }
     let hold = active_hold(selected), preview = null;
-    let version = null, conflict = null;
+    let version = null;
     if (!fs.stat(BASE + '/transaction.json')) {
         if (current_pending(pending)) {
             preview = journal.changes(state.nodes ?? [], pending.nodes, hold?.id);
             version = pending.source_hash;
-        } else if (!pending) {
-            let status = load(TMP + '/status.json', {});
-            if (status.fetch_stage_error == 'ambiguous_identity') {
-                let downloaded = load(BASE + '/download.json');
-                if (downloaded && downloaded.verified_at == status.last_success && pending_fresh(downloaded)) {
-                    let before = state.nodes ?? [];
-                    let rows = preview_nodes(before, downloaded.nodes, legacy_primary_key(state, downloaded.source_order));
-                    conflict = journal.changes(before, rows);
-                }
-            }
+            let preferred = selection_journal().preferred_id ?? state.selected_id;
+            if (preview && preferred && !length(filter(pending.nodes, n => n.id == preferred)))
+                preview.preferred_removed = index(map(state.nodes, n => n.id), preferred) + 1;
         }
     }
-    return journal.public_history({ ok: true, ...read_journal(), hold, preview, preview_version: version, conflict });
+    return journal.public_history({ ok: true, ...read_journal(), outages:read_outages(), hold, preview, preview_version: version });
 }
 // Only called under the task lock, after the selector or transaction was
 // confirmed. Optional history failure must never trigger rollback.
 function journal_commit(from, to, reason, nodes, previous, observed) {
     try {
         let at = time(), delta = null, event = null;
+        if (from && (from != to || reason == 'profile_update')) outage_close(from, at, from != to);
         if (previous) delta = journal.changes(previous, nodes, active_hold(from)?.id);
         if (from && from != to) {
             // A delayed observation may follow an explicit hold on the new
@@ -957,7 +1025,8 @@ function select_node(state, id, reason, previous_id, settings, in_transaction, d
     let position = index(map(state.nodes, n => n.id), id);
     if (position < 0) die('unknown_node');
     let target = state.nodes[position], exclusions = automatic_exclusions(settings ?? cursor());
-    let meta = selection_journal({ preferred_id: state.selected_id, selected_id: state.selected_id, version: 1 });
+    let initial = in_transaction ? (previous_id ?? state.selected_id) : state.selected_id;
+    let meta = selection_journal({ preferred_id: decision?.initial_preference ?? initial, selected_id: initial, version: 1 });
     let manual_restore = reason == 'restored_manual' && explicit_manual_selection(meta, id);
     if (reason != 'selected' && reason != 'rolled_back' && id != previous_id &&
         !manual_restore && !automatic_allowed(target, exclusions)) die('selection_changed');
@@ -1007,6 +1076,7 @@ function select_node(state, id, reason, previous_id, settings, in_transaction, d
     if (from != id && (reason == 'best_latency' || reason == 'latency')) begin_watch(state, from, meta, decision?.rates);
     fs.unlink(TMP + '/health.json');
     fs.unlink(TMP + '/health-v2.json');
+    fs.unlink(FAST_FAILURES);
     fs.unlink(TMP + '/recovery-v2.json');
     if ((previous_id ?? from) != id || reason == 'profile_update' || reason == 'rolled_back')
         record_uptime(state.nodes[position], switched_at, null);
@@ -1039,7 +1109,7 @@ function selection_state(state, boot, settings) {
         let target = filter(state.nodes, node => node.id == allowed)[0];
         let manual_restore = explicit_manual_selection(old, allowed) && !automatic_allowed(target, exclusions);
         if (!manual_restore && allowed != old.selected_id && allowed != old.preferred_id)
-            allowed = healthy_fallback(state.nodes, actual, settings != null ? exclusions : null);
+            allowed = healthy_fallback(state.nodes, actual, settings != null ? exclusions : null, state);
         if (!allowed) die('no_automatic_server');
         if (actual_selection(state) != actual || selector_runtime() != instance) die('selection_changed');
         select_node(state, allowed, manual_restore ? 'restored_manual' : 'restored_eligible', actual, settings);
@@ -1086,6 +1156,8 @@ function rollback() {
     if (run(['/usr/bin/sha256sum', '-c', backup + '/SHA256SUMS']).code) die('rollback_failed');
     let old = load(backup + '/state.json'), current = load(BASE + '/state.json'), before_rollback = null;
     validate_state(old); validate_state(current);
+    let preference = old.rollback_preference;
+    delete old.rollback_preference;
     // A legacy interrupted transaction lacks a trustworthy post-write ownership record.
     if (tx && (tx.schema_version != 2 || !tx.after_managed || !tx.before_state)) die('recovery_conflict');
     if (tx) {
@@ -1135,13 +1207,19 @@ function rollback() {
             if (actual_selection(old) != old.selected_id ||
                 run(['/usr/bin/dig', '+short', '+time=3', '+tries=1', '@127.0.0.42', 'openwrt.org', 'A']).out == '') die('rollback_failed');
             sections.assert_preserved(rollback_independent, independent_snapshot(runtime()));
+            let selection = selection_journal();
+            if (preference && selection.origin == 'applied' && selection.preferred_id == preference.replacement) {
+                selection.preferred_id = preference.id;
+                selection.origin = preference.origin;
+                save(BASE + '/selection.json', selection);
+            }
             if (!tx) journal_commit(before_rollback, old.selected_id, 'rolled_back', old.nodes, current.nodes);
             return;
         } catch (e) { run(['/bin/sleep', '2']); }
     }
     die('rollback_failed');
 }
-function apply_candidate(candidate, urgent, selection_reason, confirmed) {
+function apply_candidate(candidate, urgent, selection_reason, confirmed, planned_exclusions) {
     // Rollback must be able to validate the installed snapshot even if reload fails.
     if (length(candidate.nodes) > 128) die('subscription_server_limit');
     validate_state({ nodes: candidate.nodes, selected_id: candidate.selected_id });
@@ -1149,6 +1227,7 @@ function apply_candidate(candidate, urgent, selection_reason, confirmed) {
     let accepted_from = filehash(BASE + '/state.json');
     let state = state_seed(), selected = actual_selection(state);
     if (selected != candidate.before_selected) die('selection_changed');
+    planned_exclusions ??= automatic_exclusions(ctx);
     stage(candidate);
     subscription_stage('apply');
     if (filehash('/etc/config/podkop') != candidate.staged_from) die('uci_changed');
@@ -1158,6 +1237,8 @@ function apply_candidate(candidate, urgent, selection_reason, confirmed) {
     if (actual_selection(state) != selected) die('selection_changed');
     if (filehash(BASE + '/state.json') != accepted_from) die('state_conflict');
     let config = cursor(), exclusions = automatic_exclusions(config, state.nodes, candidate.nodes);
+    // A newly excluded old ID might already be absent from the staged list.
+    if (canonical(automatic_exclusions(config)) != canonical(planned_exclusions)) die('uci_changed');
     let previous_nodes = state.nodes, current_profile = filter(state.nodes, n => n.id == selected)[0];
     if (!automatic_allowed(chosen, exclusions) &&
         (urgent || candidate.selected_id != selected || automatic_allowed(current_profile, automatic_exclusions(config))))
@@ -1165,6 +1246,11 @@ function apply_candidate(candidate, urgent, selection_reason, confirmed) {
     if (confirmed && !pending_confirmable(confirmed)) die('pending_expired');
     must(['/bin/mkdir', '-p', BASE + '/rollback'], 'backup_failed');
     for (let file in ['podkop', 'dhcp', 'sing-box']) must(['/bin/cp', '/etc/config/' + file, BASE + '/rollback/' + file], 'backup_failed');
+    let original = selection_journal({ preferred_id: state.selected_id });
+    let replace_preference = original.preferred_id && length(filter(previous_nodes, n => n.id == original.preferred_id)) &&
+        !length(filter(candidate.nodes, n => n.id == original.preferred_id));
+    if (replace_preference)
+        state.rollback_preference = { id:original.preferred_id, origin:original.origin, replacement:candidate.selected_id };
     state.selected_id = selected; save_state(BASE + '/rollback/state.json', state);
     let checksums = '';
     for (let file in ['podkop', 'dhcp', 'sing-box', 'state.json']) checksums += filehash(BASE + '/rollback/' + file) + '  ' + BASE + '/rollback/' + file + '\n';
@@ -1197,7 +1283,8 @@ function apply_candidate(candidate, urgent, selection_reason, confirmed) {
         transaction.after_state = hash(sprintf('%J', state)); save(BASE + '/transaction.json', transaction);
         save(BASE + '/state.json', state);
         let reason = selection_reason ?? (urgent ? 'recovered' : 'applied');
-        select_node(state, candidate.selected_id, reason, selected, null, true);
+        // The live selector may have moved since seed, before the first journal entry.
+        select_node(state, candidate.selected_id, reason, selected, null, true, { initial_preference: original.preferred_id });
         let live = runtime(), generated = load(JOB + '/generated.json');
         if (proxy_signature(live) != proxy_signature(generated)) die('apply_failed');
         actual_selection(state);
@@ -1207,6 +1294,14 @@ function apply_candidate(candidate, urgent, selection_reason, confirmed) {
         if (!health(chosen)) die('selected_endpoint_unreachable');
         let verified_at = time();
         if (filehash(BASE + '/state.json') != transaction.after_state || actual_selection(state) != candidate.selected_id) die('state_conflict');
+        // A missing preference must not attach to an unrelated namesake.
+        // Wait for the live selector, DNS and endpoint checks before replacing it.
+        if (replace_preference) {
+            let selection = selection_journal();
+            selection.preferred_id = candidate.selected_id;
+            selection.origin = 'applied';
+            save(BASE + '/selection.json', selection);
+        }
         fs.unlink(BASE + '/pending.json'); fs.unlink(BASE + '/transaction.json');
         if (!urgent) fs.unlink(BASE + '/change-series.json');
         record_uptime(chosen, verified_at, true);
@@ -1407,13 +1502,13 @@ function fetch() {
     try {
         if (fs.stat(BASE + '/transaction.json')) die('recovery_required');
         let state = state_seed(), selected = actual_selection(state);
-        incoming = reconcile(state.nodes, downloaded.nodes, hash, legacy_primary_key(state, downloaded.source_order));
+        incoming = reconcile(state.nodes, downloaded.nodes, hash, legacy_primary_key(state, downloaded.source_order), automatic_exclusions(ctx).ids);
         accept_snapshot(state, incoming, selected, verified_at, downloaded.skipped, downloaded.source_order);
     } catch (e) {
         let expired = e.message == 'budget_exhausted' || monotime() >= execution_deadline;
         let safe = ['generation_timeout', 'recovery_required', 'unsupported_main', 'unsupported_runtime', 'api_unavailable', 'runtime_unavailable', 'state_conflict',
             'generator_unavailable', 'dependency_missing', 'sing_box_unavailable', 'validation_failed', 'generation_failed', 'fallback_not_verified',
-            'generated_nodes_mismatch', 'routing_changed', 'uci_changed', 'unrepresentable_stock_uri', 'ambiguous_identity'];
+            'generated_nodes_mismatch', 'routing_changed', 'uci_changed', 'unrepresentable_stock_uri', 'ambiguous_exclusion'];
         stage_error = expired ? 'generation_timeout' : index(safe, e.message) >= 0 ? e.message : 'operation_failed';
         // Never allow an older staged candidate to masquerade as this download.
         fs.unlink(BASE + '/pending.json');
@@ -1421,6 +1516,11 @@ function fetch() {
     }
     execution_deadline = outer;
     if (stage_error) queue_notification('subscription');
+    else {
+        let prior = load(TMP + '/status.json', {});
+        if (prior.fetch_stage_error && prior.last_apply_error == prior.fetch_stage_error)
+            status_update({ last_apply_error: null, apply_blocked_reason: null });
+    }
     save(TMP + '/fetch-path.json', used);
     status_update({ last_success: verified_at, downloaded_count: length(downloaded.nodes), skipped: length(downloaded.skipped),
         fetch_path: used == 'system' ? 'system' : used == 'direct' ? 'direct' : 'saved_server', error: null, fetch_error: null, fetch_stage_error: stage_error });
@@ -1428,8 +1528,8 @@ function fetch() {
 }
 function apply_pending_candidate(state, pending, confirmed) {
     let selected = actual_selection(state), present = filter(pending.nodes, n => n.id == selected)[0], fallback = null;
-    if (!present) fallback = healthy_fallback(pending.nodes, selected, automatic_exclusions(ctx, state.nodes, pending.nodes));
-    let candidate = plan(state.nodes, pending.nodes, selected, hash, fallback, legacy_primary_key(state, pending.source_order));
+    if (!present) fallback = healthy_fallback(pending.nodes, selected, automatic_exclusions(ctx, state.nodes, pending.nodes), state);
+    let candidate = plan(state.nodes, pending.nodes, selected, hash, fallback, legacy_primary_key(state, pending.source_order), automatic_exclusions(ctx).ids);
     candidate.before_selected = selected;
     candidate.source_order = pending.source_order;
     if (confirmed && snapshot_version(candidate.nodes) != confirmed.source_hash) die('pending_changed');
@@ -1522,8 +1622,13 @@ function apply_verified(approved_version) {
     status_update({ apply_trigger: 'manual_verified' });
     apply_candidate(candidate, false);
 }
+function fast_recovery_enabled(settings) {
+    return settings?.get('podkop_tools','main','enabled') == '1' &&
+        cfg('priority_recovery','1',settings) == '1' && cfg('fast_recovery','0',settings) == '1';
+}
 function planned_rules(settings) {
     return {
+        fast_recovery: fast_recovery_enabled(settings),
         stability_enabled: settings?.get('podkop_tools', 'main', 'stability_enabled') == '1',
         quarantine_enabled: settings?.get('podkop_tools', 'main', 'quarantine_enabled') == '1'
     };
@@ -1586,10 +1691,19 @@ function quarantine_deadlines(state, enabled, now) {
     }
     return blocked;
 }
-// Never remove the current server from the comparison baseline. Use a single
-// weekly pass for the entire candidate set, never from a status poll.
-function planned_candidates(state, active, eligible, config, now) {
+// The server ID survives subscription rotations. A recently failed server
+// must not win a scheduled choice just because the profile list changed.
+function return_deadlines(state, config, now) {
     let blocked = quarantine_deadlines(state, config.quarantine_enabled, now);
+    if (config.stability_enabled || config.quarantine_enabled || config.fast_recovery) {
+        for (let id, at in recent_failures(now))
+            if (id != state.selected_id) blocked[id] = max(blocked[id] ?? 0, at + 3600);
+    }
+    return blocked;
+}
+// Never remove the current server from the comparison baseline.
+function planned_candidates(state, active, eligible, config, now) {
+    let blocked = return_deadlines(state, config, now);
     return filter(eligible, n => n.id == active || !blocked[n.id]);
 }
 function weekly_penalties(state, config, now, health_state) {
@@ -1627,7 +1741,8 @@ function observed(state,node,now,records,config,preferred) {
     return observation;
 }
 function activate_verified(state,selected,chosen,reason,pending,settings,decision) {
-    let exclusions = automatic_exclusions(settings ?? cursor(), state.nodes, expire_pending()?.nodes);
+    let config = settings ?? cursor();
+    let exclusions = automatic_exclusions(config, state.nodes, expire_pending()?.nodes);
     if (!automatic_allowed(chosen, exclusions)) die('selection_changed');
     if(actual_selection(state)!=selected)die('selection_changed');
     let meta=selection_state(state, false, settings);
@@ -1641,12 +1756,17 @@ function activate_verified(state,selected,chosen,reason,pending,settings,decisio
     }
     else {
         if (reason == 'verified_return') die('selection_changed');
+        // A manual exclusion may have been saved after the last download.
+        let planned = automatic_exclusions(config);
+        if (pending && length(planned.ids))
+            reconcile(state.nodes, pending.nodes, hash, legacy_primary_key(state, pending.source_order),
+                planned.ids);
         let nodes=map(state.nodes,n=>n.id==chosen.id?chosen:n);
         if (!length(filter(nodes, n => n.id == chosen.id))) {
             if (length(nodes) >= 128) die('subscription_server_limit');
             push(nodes, chosen);
         }
-        let candidate=plan(state.nodes,nodes,selected,hash,chosen.id,legacy_primary_key(state,pending?.source_order));
+        let candidate=plan_resolved(state.nodes,nodes,selected,chosen.id);
         candidate.source_order=pending?.source_order;
         candidate.before_selected=selected;candidate.selected_id=chosen.id;
         let position=index(map(state.nodes,n=>n.id),selected), target=index(map(candidate.nodes,n=>n.id),chosen.id);
@@ -1654,7 +1774,7 @@ function activate_verified(state,selected,chosen,reason,pending,settings,decisio
         let temp=candidate.nodes[position];candidate.nodes[position]=candidate.nodes[target];candidate.nodes[target]=temp;
         candidate.selected_tag=sprintf('main-%d-out',position+1);
         status_update({state:'recovery_apply',recovery_stage:'apply'});
-        apply_candidate(candidate,true,chosen.id==selected?'profile_update':reason);
+        apply_candidate(candidate,true,chosen.id==selected?'profile_update':reason,null,planned);
     }
     fs.unlink(TMP+'/recovery-v2.json');
 }
@@ -1816,7 +1936,7 @@ may_return = (watch, state, meta, now, config) => {
         !watch_current(watch, state, meta, now) || now - watch.row.at < 900 ||
         !nonemergency_allowed(meta, now, config) || priority_waiting() || !speed_probe_ready() ||
         fs.stat(BASE + '/transaction.json') || fs.stat(TMP + '/recovery-v2.json') ||
-        quarantine_deadlines(state, config.quarantine_enabled, now)[watch.row.active_id]) return false;
+        return_deadlines(state, config, now)[watch.row.active_id]) return false;
     if (watch.reason == 'best_latency' ? !best_latency_enabled(s) : cfg('latency_enabled','0',s) != '1') return false;
     // The nightly allowance was consumed by the outgoing choice. Never
     // grant a second regular choice, run outside that hour, or use "anytime".
@@ -1968,7 +2088,8 @@ function daily_survey(state, active, eligible, config, contents) {
         decision = survey_finalist(candidates, survey.results, active.id, config, penalties);
         winner = decision.winner;
         survey.bypassed = decision.bypassed;
-        survey.quarantined = config.quarantine_enabled ? length(eligible) - length(candidates) : null;
+        survey.quarantined = config.quarantine_enabled || length(eligible) != length(candidates)
+            ? length(eligible) - length(candidates) : null;
         survey.active_penalty_percent = penalties[active.id];
         survey.winner_penalty_percent = winner ? penalties[winner.id] : null;
     }
@@ -2194,11 +2315,20 @@ function recovery_fetch(progress, now, reserve_seconds) {
     fs.unlink(JOB + '/subscription.json');
     subscription_started = null;
 }
-function recover_active(state,selected,settings) {
+// Preserve the configured order within each group. Recently failed servers
+// remain available if every other allowed reserve fails its live probe.
+recovery_order = (state, meta, now, incoming, nodes) => {
+    let order = reserve_order(nodes ?? state.nodes, meta.preferred_id, now, incoming);
+    let blocked = return_deadlines(state, planned_rules(committed_settings()), now);
+    return [...filter(order, n => !blocked[n.id]), ...filter(order, n => blocked[n.id])];
+};
+function recover_active(state,selected,settings,first_failed,fast_settings) {
     let position = index(map(state.nodes, n => n.id), selected);
     let node = state.nodes[position], signature = hash(canonical(node.outbound));
     let progress=load(TMP+'/recovery-v2.json',{}), now=time();
-    if(progress.selected_id!=selected || progress.signature!=signature)progress={selected_id:selected,signature,stage:'confirm',cursor:0,seen:{},fetch_at:0};
+    if(progress.selected_id!=selected || progress.signature!=signature)
+        progress={selected_id:selected,signature,stage:'confirm',cursor:0,seen:{},fetch_at:0,
+            first_failed,fast:fast_settings != null};
     let instant=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
     if(progress.boot==boot && progress.attempt_mono!=null && instant>=progress.attempt_mono && instant-progress.attempt_mono<60){status_update({state:'recovery_wait'});return;}
     progress.boot=boot;progress.attempt_mono=instant;save(TMP+'/recovery-v2.json',progress);
@@ -2210,6 +2340,10 @@ function recover_active(state,selected,settings) {
     if (meta.selected_id != selected) die('selection_changed');
     record_uptime(node, checked_at, confirmation);
     if (confirmation == null) {
+        if (first && progress.fast) {
+            fs.unlink(FAST_FAILURES);
+            fs.unlink(TMP + '/recovery-v2.json');
+        }
         status_update({ state: 'control_unknown', control: { selected_id: selected, ok: null,
             at: checked_at, basis: 'HTTPS_CONTROL_ENDPOINT' } });
         return;
@@ -2218,6 +2352,8 @@ function recover_active(state,selected,settings) {
     // skip that function, so account for their actual HTTPS observations here.
     if (!first || confirmation) record_history(selected, confirmation, null, null);
     if (confirmation) {
+        outage_close(selected, checked_at, false);
+        fs.unlink(FAST_FAILURES);
         let health_state = load(TMP + '/health-v2.json', { boot, records: {}, cursor: 0 });
         delete health_state.records[selected];
         health_state.at = checked_at;
@@ -2230,13 +2366,41 @@ function recover_active(state,selected,settings) {
     }
     if (first) {
         progress.stage = 'fetch';
+        fs.unlink(WATCH);
         record_history(selected, null, null, 'outage');
         queue_notification('outage');
         save(TMP + '/recovery-v2.json', progress);
+        outage_open(selected, progress.first_failed, checked_at);
     } else {
         let last = load(TMP + '/status.json', {}).control;
         status_update({ control: { selected_id: selected, ok: false, at: checked_at, basis: 'HTTPS_CONTROL_ENDPOINT',
             failures: (last?.selected_id == selected ? (last.failures ?? 0) : 0) + 1 } });
+    }
+    let rules = planned_rules(settings ?? committed_settings());
+    function switch_verified(candidate, pending) {
+        if (actual_selection(state) != selected) die('selection_changed');
+        let current = selection_state(state, false, settings);
+        if (current.preferred_id != meta.preferred_id) die('selection_changed');
+        let latest = settings != null ? committed_settings() : null;
+        if (settings != null && latest == null) die('selection_changed');
+        if (fast_settings != null && (!fast_recovery_enabled(latest) || fs.readfile(SETTINGS) != fast_settings))
+            die('selection_changed');
+        activate_verified(state, selected, candidate, 'outage', pending, latest);
+    }
+    // Give two already accepted profiles a short head start. No download,
+    // generation or MAIN reload is needed for an ordinary selector switch.
+    if (first && fast_settings != null && rules.fast_recovery) {
+        let pending = expire_pending(), excluded = automatic_exclusions(ctx, state.nodes, pending?.nodes);
+        let end = min(execution_deadline - 17, monotime() + 13), tried = 0;
+        for (let candidate in recovery_order(state, meta, now)) {
+            if (candidate.id == selected || !automatic_allowed(candidate, excluded)) continue;
+            if (tried >= 2 || end - monotime() < 6) break;
+            let key = hash(canonical(candidate.outbound));
+            if (progress.seen[key]) continue;
+            tried++;
+            if (strict_probe(candidate, 5)) return switch_verified(candidate, null);
+            progress.seen[key] = true;
+        }
     }
     if(progress.stage=='fetch') {
         // Allow 2 s for probe cleanup, 2 s for bookkeeping, the 7 s
@@ -2258,13 +2422,8 @@ function recover_active(state,selected,settings) {
     // Current stable ID with provider-rotated parameters precedes all reserves.
     let changed=filter(incoming,n=>n.id==selected && canonical(n.outbound)!=canonical(node.outbound))[0];
     add(changed);
-    if (best_latency_enabled()) {
-        for (let n in ranked_reserves(state.nodes, now)) if (n.id != selected) add(n);
-    }
-    let order=priority_order([...incoming,...state.nodes],meta.preferred_id,priorities());
-    for(let n in order)if(n.id!=selected)add(n);
-    // Include saved profiles even when provider offers an unreachable new revision.
-    for(let n in priority_order(state.nodes,meta.preferred_id,priorities()))if(n.id!=selected)add(n);
+    for (let n in recovery_order(state, meta, now, incoming))
+        if (n.id != selected) add(n);
     let search_end=min(execution_deadline-2,monotime()+20), exhausted=true, local_errors=0;
     for(let candidate in candidates) {
         let key=hash(canonical(candidate.outbound));
@@ -2277,14 +2436,8 @@ function recover_active(state,selected,settings) {
         progress.seen[key]=true;save(TMP+'/recovery-v2.json',progress);
         if(ok==null){local_errors++;continue;}
         if(ok){
-            if(actual_selection(state)!=selected)die('selection_changed');
-            // A late external choice cancels the recovery rather than being overwritten.
-            let current=selection_state(state, false, settings);
-            if(current.preferred_id!=meta.preferred_id)die('selection_changed');
             let from_pending=length(filter(incoming,n=>n.id==candidate.id && canonical(n.outbound)==canonical(candidate.outbound)));
-            let latest = settings != null ? committed_settings() : null;
-            if (settings != null && latest == null) die('selection_changed');
-            activate_verified(state,selected,candidate,'outage',from_pending?pending:null,latest);return;
+            return switch_verified(candidate, from_pending ? pending : null);
         }
     }
     if(exhausted){progress.seen={};progress.cursor=0;progress.stage='reserves';}
@@ -2308,20 +2461,43 @@ function track_control(history, selected, current, now, recovery) {
         history.samples = [];
     history.active_id = selected;
     if (current?.ok && current.at == now && nonnegative_measurement(current.delay)) {
+        outage_close(selected, now, false);
         let recent = filter(history.samples ?? [], pair => recent_sample(pair[0], now, 1200));
         history.samples = [...slice(recent, -4), [now, int(current.delay)]];
     }
     if (!current?.confirmed) return;
     fs.unlink(WATCH);
     if (!recovery && history.reported_failure != current.first_failed) {
+        outage_open(selected, current.first_failed, now);
         queue_notification('outage');
         history.reported_failure = current.first_failed;
     }
 }
-function check_active(speed_settings_contents) {
+// Extra probes share only the failure streak. They never add four samples
+// per minute to the latency, uptime, quarantine or failback windows.
+function fast_sample(state, active, ok, now, mono, contents) {
+    if (ok !== false) {
+        fs.unlink(FAST_FAILURES);
+        if (ok) outage_close(active.id, now, false);
+        return null;
+    }
+    let previous;
+    try { previous = load(FAST_FAILURES); } catch (e) { }
+    let key = hash(canonical([active.id, active.outbound, state.managed_hash, selector_runtime(), contents]));
+    let record = fast_failure(previous, key, now, mono, ok);
+    save(FAST_FAILURES, record);
+    return record;
+}
+function check_active(speed_settings_contents, fast_settings, extra) {
     let settings = speed_settings_contents != null ? ctx : null;
+    if (extra && (fast_settings == null || fs.stat(TMP + '/recovery-v2.json'))) return;
     let pending = expire_pending();
-    let state=state_seed(), meta=selection_state(state, false, settings), selected=meta.selected_id;
+    let state=state_seed(), meta=extra ? selection_journal() : selection_state(state, false, settings);
+    let selected=meta.selected_id;
+    if (extra && (!selected || actual_selection(state) != selected)) {
+        fs.unlink(FAST_FAILURES);
+        return;
+    }
     let config=policy_config(settings), recovery_enabled=cfg('priority_recovery','1')=='1';
     let now=time(), tick_mono=monotime(), boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
     state.selected_id=selected;
@@ -2334,15 +2510,42 @@ function check_active(speed_settings_contents) {
         fs.unlink(TMP+'/recovery-v2.json');
     }
     let progress=load(TMP+'/recovery-v2.json');
-    if(progress && progress.selected_id==selected && recovery_enabled){recover_active(state,selected,settings);return;}
-    if(health_state.at!=null && now>=health_state.at && now-health_state.at<45)return;
+    if (progress && (progress.selected_id != selected || !recovery_enabled || (progress.fast && fast_settings == null))) {
+        fs.unlink(TMP + '/recovery-v2.json');
+        fs.unlink(FAST_FAILURES);
+        progress = null;
+    }
+    if(progress){
+        recover_active(state,selected,fast_settings != null ? ctx : settings,null,fast_settings);
+        return;
+    }
+    if(!extra && health_state.at!=null && now>=health_state.at && now-health_state.at<45)return;
     let active=filter(state.nodes,n=>n.id==selected)[0];
-    let current=observed(state,active,now,health_state.records,config,meta.preferred_id);
+    let current=extra ? delay_probe(state,active) : observed(state,active,now,health_state.records,config,meta.preferred_id);
+    if (fast_settings != null) {
+        if (actual_selection(state) != selected || fs.readfile(SETTINGS) != fast_settings) die('selection_changed');
+        let rapid = fast_sample(state, active, current?.ok, now, tick_mono, fast_settings);
+        if (rapid?.confirmed) {
+            if (extra) record_history(selected, false, null, null);
+            else {
+                health_state.at = now;
+                health_state.mono = tick_mono;
+            }
+            save(TMP + '/health-v2.json', health_state);
+            status_update({state:'control_checked',error:null,control:{selected_id:selected,ok:false,
+                at:now,failures:rapid.failures,basis:'HTTPS_CONTROL_ENDPOINT'}});
+            recover_active(state, selected, ctx, rapid.first_failed, fast_settings);
+            return;
+        }
+        if (extra) return;
+        if (current) current.confirmed = false;
+    }
     let excluded=automatic_exclusions(ctx, state.nodes, pending?.nodes), eligible=automatic_candidates(state.nodes,excluded);
     let slot=reserve_slot(eligible,selected,meta.preferred_id,health_state,now), reserve=null;
     let pending_preferred=filter(pending?.nodes ?? [],n=>n.id==meta.preferred_id && automatic_allowed(n,excluded))[0];
     let on_reserve = selected != meta.preferred_id;
-    let allow_failback = on_reserve && recovery_enabled && cfg('failback_enabled', '1') == '1';
+    let allow_failback = on_reserve && recovery_enabled && cfg('failback_enabled', '1') == '1' &&
+        !return_deadlines(state, config, now)[meta.preferred_id];
     if(slot && execution_deadline-monotime()>2) {
         let node=filter(state.nodes,n=>n.id==slot.id)[0];
         if (allow_failback && slot.id==meta.preferred_id && pending_fresh(pending) && pending_preferred && canonical(pending_preferred.outbound)!=canonical(node.outbound)) {
@@ -2365,7 +2568,7 @@ function check_active(speed_settings_contents) {
     track_control(health_state, selected, current, now, recovery_enabled);
     health_state.at=now;health_state.mono=tick_mono;save(TMP+'/health-v2.json',health_state);
     status_update({state:'control_checked',error:null,control:{selected_id:selected,ok:current?.ok,at:now,failures:current?.failures ?? 0,basis:'HTTPS_CONTROL_ENDPOINT',delay:current?.delay}});
-    if(current?.confirmed && recovery_enabled){recover_active(state,selected,settings);return;}
+    if(current?.confirmed && recovery_enabled){recover_active(state,selected,settings,current.first_failed);return;}
     if (assess_switch(state, meta, active, health_state.samples, config, time())) return;
     if(!recovery_enabled && !config.best_latency)return;
     if (!current?.ok) return;
@@ -2611,6 +2814,9 @@ function control_checkpoint(state) {
             h = {boot,records:{},cursor:0,endpoint:health_endpoint()};
         }
         if (!recent_sample(h.at,now,44)) {
+            // A checkpoint can run between two cron samples. Start a new
+            // fast streak afterwards, even if this observation is unknown.
+            fs.unlink(FAST_FAILURES);
             execution_deadline = mono + 12;
             let selected = actual_selection(state), active = filter(state.nodes,n=>n.id==selected)[0];
             let current = observed({...state,selected_id:selected},active,now,h.records,policy_config(),selected);
@@ -2953,6 +3159,10 @@ function public_status() {
             !recent_sample(status.auto_speed.at, time(), 3600)))
         status.auto_speed = status.policy.auto_speed_full ? { reason: 'survey_interrupted' } : null;
     status.pending = pending != null; status.count = length(state.nodes ?? []); status.pending_count = length(pending?.nodes ?? []);
+    let window_hour = cfg('apply_hour', '3', settings);
+    status.pending_window_hour = pending && settings?.get('podkop_tools','main','enabled') == '1' &&
+        cfg('apply_policy', 'manual', settings) == 'window' && match(window_hour, /^(0?[0-9]|1[0-9]|2[0-3])$/)
+        ? int(window_hour) : null;
     status.pending_version = pending?.source_hash;
     status.pending_stale = pending != null && !current_pending(pending);
     status.pending_confirmable = pending_confirmable(pending);
@@ -2983,7 +3193,7 @@ function public_status() {
         } catch (e) { status.control = null; }
     }
     let service_key = service_context(), speed_key = speed_context(), now = time();
-    let quarantines = quarantine_deadlines(state, status.policy.quarantine_enabled, now);
+    let quarantines = return_deadlines(state, status.policy, now);
     let source_groups = {}, next_source_group = 1, source_order = state.source_order;
     status.nodes = map(state.nodes ?? [], n => {
         let test = visible_test(n, tests[n.id] ?? {}, endpoint, speed_key, service_key, now);
@@ -3031,6 +3241,7 @@ function task_log(result) {
     try {
         let s = load(TMP + '/status.json', {}), state = load(BASE + '/state.json', {});
         if (ARGV[0] == 'health' && result == 'ok' && s.state == 'control_checked') return;
+        if (ARGV[0] == 'check' && result == 'ok' && s.fetch_stage_error) result = s.fetch_stage_error;
         run(['logger', '-t', 'podkop-tools', sprintf('task=%s result=%s state=%s servers=%d pending=%s',
             ARGV[0], result, s.state ?? 'unknown', length(state.nodes ?? []), fs.stat(BASE + '/pending.json') ? 'yes' : 'no')]);
     } catch (e) { /* Diagnostics cannot turn a committed operation into a failure. */ }
@@ -3052,12 +3263,12 @@ function site_address_kind(ip) {
         return 'blocked';
     return 'address';
 }
-function site_head(site, host, route) {
+function site_head(site, host, route, seconds) {
     let url = 'https://' + host + (site == 'telegram' ? '/k/' : '/');
     let result = { ok:true, site, at:time(), http_status:null, delay_ms:null, error:null };
     let transfer = run(['/usr/bin/curl', '--disable', '--silent', '--head', '--globoff',
         '--proto', '=https', ...route, '--max-redirs', '0', '--connect-timeout', '2',
-        '--max-time', '3', '--output', '/dev/null', '--write-out', '%{http_code} %{time_starttransfer}', url]);
+        '--max-time', sprintf('%.2f', seconds ?? 3), '--output', '/dev/null', '--write-out', '%{http_code} %{time_starttransfer}', url]);
     result.curl_code = transfer.code;
     let fields = split(transfer.out, ' ');
     if (match(fields[0], /^[1-5][0-9]{2}$/)) result.http_status = int(fields[0], 10);
@@ -3068,6 +3279,37 @@ function site_head(site, host, route) {
         result.delay_ms = int((micros + 500) / 1000);
     }
     return result;
+}
+// Shared by the site tile and "check all". Leave room for DNS and startup
+// under the seven-second watchdog. Never retry an HTTP refusal or TLS error.
+function router_site_samples(site, host, addresses) {
+    let deadline = monotime() + 4.5, ip = addresses[0], attempts = 0;
+    let delays = [], reply, success, retry_error, minimum = 1;
+    while (attempts < 3) {
+        let seconds = min(3, deadline - monotime());
+        if (seconds < minimum) break;
+        attempts++;
+        reply = site_head(site, host, ['--noproxy', '*', '--resolve', host + ':443:' + ip], seconds);
+        if (reply.error) {
+            if (reply.http_status || index(['transfer_timeout','connect_failed'], reply.error) < 0)
+                return { ...reply, attempts, samples:length(delays), retry_error };
+            if (retry_error) break;
+            retry_error = reply.error;
+            if (!length(delays) && addresses[1]) ip = addresses[1];
+            continue;
+        }
+        if (reply.http_status >= 400 || reply.delay_ms == null)
+            return { ...reply, attempts, samples:length(delays), retry_error };
+        success = reply;
+        push(delays, reply.delay_ms);
+        // Avoid creating a timeout by giving a slow site less time than it
+        // just needed. Allow a little headroom for normal variation.
+        minimum = max(minimum, reply.delay_ms / 1000.0 + 0.25);
+    }
+    if (!success) return { ...reply, attempts, samples:0, retry_error };
+    let stats = sample_summary(delays);
+    return { ...success, attempts, samples:stats.count, retry_error,
+        delay_ms:int(stats.median + 0.5), min_ms:stats.min, max_ms:stats.max };
 }
 function site_check(site, via) {
     let hosts = { youtube: 'www.youtube.com', telegram: 'web.telegram.org', x: 'x.com',
@@ -3093,13 +3335,20 @@ function site_check(site, via) {
     let dns = run(['/usr/bin/dig', '-r', '+short', '+time=1', '+tries=1', '@127.0.0.1', host + '.', 'A']);
     if (dns.code) return result;
     result.dns = 'no_answer';
+    let addresses = [];
     for (let ip in split(dns.out, '\n')) {
         let kind = site_address_kind(ip);
         if (!kind) continue; // dig +short can include CNAMEs
-        if (kind == 'blocked') return { ...result, dns:'address', error:'address_blocked' };
-        return { ...site_head(site, host, ['--noproxy', '*', '--resolve', host + ':443:' + ip]), dns:kind };
+        if (!length(addresses)) {
+            if (kind == 'blocked') return { ...result, dns:'address', error:'address_blocked' };
+            result.dns = kind;
+        }
+        // A retry must stay on the original DNS path (FakeIP or public IPv4).
+        if (kind == result.dns && ip != addresses[0]) push(addresses, ip);
+        if (length(addresses) == 2) break;
     }
-    return result;
+    if (!length(addresses)) return result;
+    return { ...router_site_samples(site, host, addresses), dns:result.dns };
 }
 
 function measurement_finished(kind, id, error) {
@@ -3176,13 +3425,18 @@ try {
         try { batch_request = json(id); } catch (e) { die('invalid_settings'); }
         if (type(batch_request?.token) != 'string' || !match(batch_request.token, /^[a-f0-9]{64}$/)) die('invalid_settings');
     }
-    let speed_settings_contents = null;
+    let speed_settings_contents = null, fast_settings = null;
     if (command == 'health') {
         let contents = fs.readfile(SETTINGS);
         let settings = committed_settings();
         // One applied config for probe endpoints, limits, thresholds and exclusions.
         // The cursor still loads other UCI packages from their normal locations.
         if (settings) ctx = settings;
+        if (contents != null && fast_recovery_enabled(settings)) fast_settings = contents;
+        else {
+            fs.unlink(FAST_FAILURES);
+            if (id == 'fast') { print('{"ok":true,"disabled":true}\n'); exit(0); }
+        }
         if (auto_speed_enabled(settings) && best_latency_enabled(settings)) {
             speed_settings_contents = contents ?? '';
         }
@@ -3221,7 +3475,7 @@ try {
     else if (command == 'migrate') migrate_state();
     else if (command == 'seed') state_seed();
     else if (command == 'fetch' || command == 'check') fetch();
-    else if (command == 'health') check_active(speed_settings_contents);
+    else if (command == 'health') check_active(speed_settings_contents, fast_settings, id == 'fast');
     else if (command == 'apply') apply_pending(true, id);
     else if (command == 'apply-prepared') apply_prepared(id);
     else if (command == 'apply-verified') apply_verified(id);
@@ -3249,11 +3503,14 @@ try {
     // Never serialize parser/native/curl exceptions or credentials into diagnostics.
     let known = ['generation_timeout','body_too_large','state_write_failed','budget_exhausted', 'generator_unavailable', 'dependency_missing', 'sing_box_unavailable', 'unsupported_main', 'unsupported_runtime', 'api_unavailable', 'runtime_unavailable', 'state_conflict',
         'uci_changed', 'uci_changed_after_write', 'uci_busy', 'recovery_conflict', 'recovery_required', 'legacy_transaction_requires_recovery', 'invalid_url', 'invalid_settings', 'unknown_node', 'validation_failed', 'generation_failed', 'generated_nodes_mismatch', 'routing_changed',
-        'subscription_unavailable_or_invalid', 'subscription_incompatible', 'subscription_server_limit', 'subscription_input_limit', 'fallback_not_verified', 'ambiguous_identity', 'unrepresentable_stock_uri',
+        'subscription_unavailable_or_invalid', 'subscription_incompatible', 'subscription_server_limit', 'subscription_input_limit', 'fallback_not_verified', 'ambiguous_exclusion', 'unrepresentable_stock_uri',
         'apply_rolled_back', 'rollback_failed', 'rollback_unavailable', 'selection_changed', 'speed_cooldown', 'router_busy', 'probe_start_failed',
         'pending_changed', 'pending_expired', 'selected_endpoint_unreachable', 'candidate_endpoint_unreachable', 'batch_failed', 'speed_cap_changed',
         'no_automatic_server', 'automatic_target_excluded'];
-    if (command == 'health' && !fs.stat(BASE + '/transaction.json')) fs.unlink(TMP + '/health-v2.json');
+    if (command == 'health' && !fs.stat(BASE + '/transaction.json')) {
+        fs.unlink(FAST_FAILURES);
+        if (id != 'fast') fs.unlink(TMP + '/health-v2.json');
+    }
     let code = index(known, e.message) >= 0 ? e.message : 'operation_failed';
     if (command == 'site-via') { print(sprintf('%J\n', {ok:false, error:code})); exit(0); }
     status_update({ state: 'error', error: code });

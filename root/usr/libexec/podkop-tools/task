@@ -4,6 +4,7 @@ set -eu
 umask 077
 base=/tmp/podkop-tools
 subscription_token=
+fast_health=0
 for private_dir in "$base" /etc/podkop-tools; do
     if [ -L "$private_dir" ] || { [ -e "$private_dir" ] && { [ ! -d "$private_dir" ] || [ "$(ls -nd "$private_dir" | awk '{print $3}')" != 0 ]; }; }; then
         printf '{"ok":false,"error":"unsafe_state_directory"}\n'; exit 1
@@ -68,7 +69,12 @@ case "${1:-}" in
         token=$(printf '%s' "$2" | jq -er '.token | select(type == "string" and length == 64)')
         case "$token" in *[!a-f0-9]*) exit 2;; esac
         ;;
-    source|seed|migrate|check|health|due|restore|rollback) [ "$#" -eq 1 ] ;;
+    health)
+        if [ "$#" -ne 1 ]; then
+            [ "$#" -eq 2 ] && [ "$2" = fast ] || exit 2
+            fast_health=1
+        fi ;;
+    source|seed|migrate|check|due|restore|rollback) [ "$#" -eq 1 ] ;;
     fetch)
         if [ "$#" -ne 1 ]; then
             [ "$#" -eq 2 ] && [ "${#2}" -eq 64 ] || exit 2
@@ -136,10 +142,12 @@ scheduler_receipt() {
         (if $reason != "" then $reason elif $code != 0 then ($r.error // "backend_exit")
          elif $r.disabled then "disabled" elif $family == "due" then
             (if $s.state == "no_pending" then "no_pending" else ($s.apply_blocked_reason // "") end)
-         else "" end) as $why |
+         else ($s.fetch_stage_error // "") end) as $why |
         {command:$command,family:$family,queued_at:$queued,started_at:(if $started==0 then null else $started end),
          finished_at:$finished,wait_seconds:$wait,duration_seconds:$duration,exit_code:$code,
-         result:(if (["duplicate","lock_timeout"]|index($why)) != null or ($code==0 and $why!="") then "skipped" elif $code!=0 then "failed" else "success" end),
+         result:(if (["duplicate","lock_timeout","disabled"]|index($why)) != null then "skipped"
+                 elif $code!=0 or ($family=="fetch" and $why!="") then "failed"
+                 elif $why!="" then "skipped" else "success" end),
          reason:(if $why=="" then null else $why end),state:$s.state,last_success:$s.last_success,
          last_apply:$s.last_apply,last_apply_attempt:$s.last_apply_attempt,apply_blocked_reason:$s.apply_blocked_reason}' \
         > "$receipt.new"; then
@@ -233,7 +241,7 @@ if [ -n "$priority_family" ]; then
 else
     if ! flock -n 9; then
         # The owner handles the due control probe between diagnostic completions.
-        if [ "$task_kind" = health ] && [ -f "$base/job/batch-token" ]; then
+        if [ "$task_kind" = health ] && [ "$fast_health" = 0 ] && [ -f "$base/job/batch-token" ]; then
             touch "$base/job/health.request" 2>/dev/null || :
         fi
         logger -t podkop-tools "task=$task_kind result=busy" || :
@@ -242,6 +250,11 @@ else
 fi
 started_at=$(date +%s)
 started_mono=$(monotime)
+# A delayed cron tick may outlive its setting. Leave existing transactions
+# for the regular health job, even if the backend would skip this tick.
+if [ "$fast_health" = 1 ] && [ -f /etc/podkop-tools/transaction.json ]; then
+    reject "$1" recovery_required
+fi
 # Measurement commands must not recover an interrupted MAIN transaction.
 # Leave recovery to an explicit maintenance operation; never reload for a metric.
 case "$1" in migrate|site-via|service|speed|latency|batch|quality|apply-prepared|apply-verified|hold|reset-tests)

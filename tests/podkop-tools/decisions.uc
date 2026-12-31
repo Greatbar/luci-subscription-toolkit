@@ -6,10 +6,10 @@ let a = replace(sprintf('%064d',0),'0','a'), b = replace(a,'a','b');
 let prior = {id:a,name:'Before',outbound:{server:'a'}}, next = {id:b,name:'After',outbound:{server:'b'}};
 let unsafeName = 'Location https://example.invalid/private';
 let visible = journal.public_history({switches:[{from_name:'A',to_name:unsafeName}],
-    changes:[{added:[unsafeName]}], preview:{removed:[unsafeName]}, conflict:{changed:['A → ' + unsafeName]}});
+    changes:[{added:[unsafeName]}], preview:{removed:[unsafeName], changed:['A → ' + unsafeName]}});
 expect(visible.switches[0].from_name == 'A' && visible.switches[0].to_name == 'Server' &&
     visible.changes[0].added[0] == 'Server' && visible.preview.removed[0] == 'Server' &&
-    visible.conflict.changed[0] == 'Server', 'old_and_pending_names_redacted');
+    visible.preview.changed[0] == 'Server', 'old_and_pending_names_redacted');
 let base = time(), rows = [];
 for (let i=0; i<10; i++) push(rows,{at:base - i*86400, active_id:a, winner_id:b, reason:'margin', secret:'skip'});
 let log = journal.decisions([{...rows[0], reason:'switched', assessment:'pending'}, ...rows],base);
@@ -87,6 +87,11 @@ function fixture(test) {
     if (test=='hold') pause=true;
     if (test=='disabled') options.verify_switch_enabled='0';
     if (test=='excluded') options.automatic_excluded_ids=[a];
+    if (test=='recent_outage') {
+        options.stability_enabled='1';
+        config.stability_enabled=true;
+        files[RECENT_FAILURES]={[a]:base-950};
+    }
     if (test=='closed') options.auto_select_hour=''+((int(hour)+1)%24);
     if (test=='anytime') options.auto_select_hour='anytime';
     if (test=='cooldown') config.cooldown_seconds=1800;
@@ -112,8 +117,20 @@ function fixture(test) {
 }
 for (let scenario in ['off','disabled','reboot','profile','apply','hold','hold_late','clock','manual','manual_same',
     'excluded','closed','anytime','cooldown','recent_speed_missing','improved','spike','sparse','mixed','stable','fail','tied',
-    'lower_budget','speed_veto','return'])
+    'lower_budget','speed_veto','recent_outage','return'])
     fixture(scenario);
+files[RECENT_FAILURES] = {[a]:base};
+for (let rules in [{stability_enabled:true},{quarantine_enabled:true},{fast_recovery:true}]) {
+    let updated = {...state,selected_id:b,managed_hash:'updated'};
+    expect(length(planned_candidates(updated,b,state.nodes,rules,base+3599))==1 &&
+        planned_candidates(updated,b,state.nodes,rules,base+3599)[0].id==b,
+        'confirmed_failure_survives_profile_refresh');
+    expect(length(planned_candidates(updated,b,state.nodes,rules,base+3600))==2 &&
+        length(planned_candidates(updated,b,state.nodes,rules,base-1))==2 &&
+        length(planned_candidates(updated,a,state.nodes,rules,base+1))==2,
+        'expired_future_and_active_baseline_allowed');
+}
+expect(length(planned_candidates(state,b,state.nodes,{},base+1))==2, 'opt_out_preserves_existing_choices');
 let observations = {active_id:b,samples:times(base-60,[120,150,180])};
 save(WATCH,{});
 track_control(observations,b,{ok:false,confirmed:true,at:base},base,true);
@@ -123,4 +140,29 @@ track_control(observations,b,{ok:true,at:base+60,delay:122},base+60,true);
 expect(journal.typical_delay(observations.samples,base+60)==null, 'new_probe_does_not_restore_stale_samples');
 track_control(observations,b,{ok:true,at:base+120,delay:123},base+120,true);
 expect(journal.typical_delay(observations.samples,base+120)==122, 'shared_control_median');
+// An intervening ordinary checkpoint can happen during a long manual batch.
+// Neither its success nor an unknown observation may leave two failures armed.
+ctx=committed_settings();
+state_seed=()=>state;
+meta.selected_id=state.selected_id;
+let boot_id = trim(fs.readfile('/proc/sys/kernel/random/boot_id'));
+for (let sample in [true,null]) {
+    files={};
+    observed=()=>sample ? {at:time(),ok:true,delay:125} : null;
+    fs.writefile(FAST_FAILURES,'{}');
+    fs.writefile(JOB + '/health.request','1');
+    control_checkpoint(state);
+    expect(!fs.stat(FAST_FAILURES) && files[TMP+'/health-v2.json']?.at != null,
+        'batch_checkpoint_cancels_pending_fast_failure');
+}
+let progress_path=TMP+'/recovery-v2.json';
+for (let id in [state.selected_id,b]) {
+    files[progress_path]={selected_id:id,fast:true};
+    fs.writefile(progress_path,'{}');
+    fs.writefile(FAST_FAILURES,'{}');
+    files[TMP+'/health-v2.json']={boot:boot_id,endpoint:health_endpoint(),at:time(),mono:monotime(),records:{}};
+    recover_active=()=>die('stale_fast_progress_resumed');
+    check_active(null,id == state.selected_id ? null : fs.readfile(SETTINGS));
+    expect(!fs.stat(FAST_FAILURES) && !fs.stat(progress_path),'selector_or_mode_change_cancels_old_recovery');
+}
 print(sprintf('%J\n',{passed:tests}));

@@ -8,7 +8,7 @@ export function public_history(report) {
         item.from_name = public_label(item.from_name);
         item.to_name = public_label(item.to_name);
     }
-    for (let row in [...report.changes, report.preview, report.conflict]) {
+    for (let row in [...report.changes, report.preview]) {
         if (!row) continue;
         for (let key in ['added','removed','changed'])
             if (type(row[key]) == 'array') row[key] = map(row[key], public_label);
@@ -50,6 +50,30 @@ export function append(previous, event, delta) {
         while (length(changes) > 1 && length(sprintf('%J', changes)) > 65536) pop(changes);
     }
     return { switches, changes };
+};
+
+// Keep only the observations needed to explain a failed control request.
+// Neither the endpoint nor curl/ubus output belongs in the journal or RPC.
+export function outages(rows) {
+    let result = [];
+    if (type(rows) != 'array') return result;
+    for (let r in slice(rows, 0, 16)) {
+        if (type(r?.id) != 'string' || !match(r.id, /^[a-f0-9]{64}$/) ||
+            type(r.at) != 'int' || type(r.first_failed) != 'int' || r.first_failed <= 0 ||
+            r.first_failed > r.at || r.vpn !== false) continue;
+        let row = { id:r.id, at:r.at, first_failed:r.first_failed, vpn:false };
+        for (let key in ['wan','dns','direct']) row[key] = type(r[key]) == 'bool' ? r[key] : null;
+        if (type(r.http_status) == 'int' && r.http_status >= 100 && r.http_status < 600)
+            row.http_status = r.http_status;
+        row.reason = row.direct ? 'vpn' : row.wan === false ? 'wan' : row.dns === false ? 'dns' :
+            row.direct === false ? 'control' : 'unknown';
+        if (type(r.ended_at) == 'int' && r.ended_at >= row.at && type(r.switched) == 'bool') {
+            row.ended_at = r.ended_at;
+            row.switched = r.switched;
+        }
+        push(result, row);
+    }
+    return result;
 };
 
 // Use a whitelist even on the private on-disk file: nothing else can be

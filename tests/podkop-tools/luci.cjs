@@ -15,9 +15,11 @@ function walk(n) { return !n || typeof n !== 'object' ? [] : [n,...n.children.fl
 function text(n) { return n == null ? '' : typeof n !== 'object' ? String(n) : n.children.map(text).join(' '); }
 function button(n,label) { return walk(n).find(n=>n.tag==='button' && text(n)===label); }
 function openInfo(card) {
-  const trigger=walk(card).find(n=>n.tag==='button'&&text(n).trim()==='Подробности');
-  assert.equal(trigger?.attrs['aria-haspopup'],'dialog','details should not expand the server grid');
-  const panel=trigger.attrs.click();
+  const heading=walk(card).find(n=>['h4','h5','strong'].includes(n.tag));
+  const trigger=walk(heading).find(n=>n.tag==='button');
+  assert.equal(trigger?.attrs['aria-haspopup'],'dialog','the server name opens the dialog');
+  const panel=card.attrs.click({detail:0,target:{matches:selector=>selector==='.'+trigger.attrs.class},
+    currentTarget:{dataset:{server:card.attrs['data-server']}}});
   assert.ok(panel.open && panel.tag==='dialog');
   return panel;
 }
@@ -383,6 +385,10 @@ async function reportsAndDiagnostics(){
   report().attrs.click();
   assert.match(text(sites.modal.tree),/FakeIP.*HTTP 405.*201 мс.*отклонил запрос/);
   assert.deepEqual(sites.requests.filter(r=>r.method==='site_check'),[{method:'site_check',args:['youtube'],nobatch:true}]);
+  sites.hooks.site=site=>({ok:true,site,at,http_status:403,dns:'address',delay_ms:81,attempts:2,samples:1});
+  await tile('google').attrs.click();
+  report().attrs.click();
+  assert.match(text(sites.modal.tree),/HTTP 403 · ответ с ошибкой за 81 мс.*Успешных замеров 1 из 2/);
   sites.hooks.site=site=>({ok:true,site,at,dns:'no_answer',error:'dns_failed'});
   await tile('x').attrs.click();
   report().attrs.click();
@@ -394,7 +400,8 @@ async function reportsAndDiagnostics(){
     if(site==='youtube')await new Promise(r=>release=r);
     if(site==='telegram')throw Error('offline');
     if(site==='instagram')return {ok:true,site,at,error:'transfer_timeout'};
-    return {ok:true,site,at,http_status:200,dns:'address',delay_ms:site==='x'?0:146};
+    return {ok:true,site,at,http_status:200,dns:'address',delay_ms:site==='x'?0:146,
+      ...(site==='discord'?{attempts:3,samples:2,min_ms:142,max_ms:150,retry_error:'transfer_timeout'}:{})};
   };
   const run=all().attrs.click();
   assert.ok(all().disabled && tile('google').disabled);
@@ -407,6 +414,11 @@ async function reportsAndDiagnostics(){
   assert.match(text(tile('telegram')),/Сбой/);
   assert.match(text(tile('instagram')),/Тайм-аут/);
   assert.match(text(tile('discord')),/146 мс/);
+  assert.match(tile('discord').attrs.class,/stk-site-warning/);
+  report().attrs.click();
+  assert.match(text(sites.modal.tree),/Успешных замеров 2 из 3.*142–150 мс.*Истекло время/);
+  await tile('discord').attrs.click();
+  assert.match(text(tile('discord')),/146 мс/,'same sample set shown identically for individual and group checks');
   assert.ok(!sites.requests.some(r=>['select','apply','fetch','batch'].includes(r.method)));
   sites.state.nodes.forEach(n=>n.selected=!n.selected);
   await sites.polls[0]();
@@ -507,7 +519,7 @@ async function reportsAndDiagnostics(){
     assert.equal(button(row(quarantined.id),'Переключиться').disabled,false);
     assert.equal(button(row(quarantined.id),'Проверить').disabled,false);
     const displayed=()=>walk(autoTree).filter(el=>el.attrs['data-server']).map(el=>el.attrs['data-server']);
-    assert.deepEqual(displayed(),[normal.id,slowServer.id,quarantined.id],'the quarantined server follows eligible servers even when faster');
+    assert.deepEqual(displayed(),compact?[quarantined.id,normal.id,slowServer.id]:[normal.id,slowServer.id,quarantined.id],'quarantine affects subscription order only');
     const hide=()=>walk(autoTree).find(n=>n.attrs.id==='stk-hide-quarantine');
     hide().attrs.change({target:{checked:true}});
     assert.deepEqual(displayed(),[normal.id,slowServer.id]);
@@ -773,17 +785,41 @@ async function reportsAndDiagnostics(){
   }
   assert.equal(searchEnv.requests.length,1);
   const mismatch=env(), mv=mismatch.load('dashboard');
-  mv.render(await mv.load());
+  const mismatchTree=mv.render(await mv.load());
   mismatch.hooks.history=()=>({ok:true,preview_version:'f'.repeat(64),preview:{added:['Другая версия']}});
   await mv.confirmApply();
   assert.ok(!mismatch.modal.tree && /изменилась/i.test(mismatch.modal.notification),'never confirm a mismatched preview');
   mismatch.hooks.history=()=>({ok:false});
   await mv.confirmApply();
   assert.ok(!mismatch.modal.tree && /состав/i.test(mismatch.modal.notification));
-  mismatch.hooks.history=()=>({ok:true,conflict:{added:['Одинаковое'],removed:['Одинаковое'],changed:[]}});
+  mismatch.hooks.history=()=>({ok:true,preview_version:mismatch.state.pending_version,
+    preview:{added:['Одинаковое'],removed:['Одинаковое'],changed:[],preferred_removed:3}});
+  mismatch.state.pending_window_hour=0;
+  await mismatch.polls[0]();
+  assert.match(text(mismatchTree),/Автообновление с 00:00 по времени роутера/);
   await mv.inspect(true);
-  assert.match(text(mismatch.modal.tree),/неоднозначно.*Добавлены.*Одинаковое.*Удалены.*Одинаковое/i);
+  assert.match(text(mismatch.modal.tree),/Предпочтительный сервер №3.*Добавлены.*Одинаковое.*Удалены.*Одинаковое/i);
   assert.equal(button(mismatch.modal.tree,'Применить'),undefined);
+  await mv.confirmApply();
+  assert.match(text(mismatch.modal.tree),/Предпочтительный сервер №3/);
+  assert.equal(mismatch.requests.some(r=>r.method==='apply_prepared'),false);
+  mismatch.state.pending_window_hour=null;
+  await mismatch.polls[0]();
+  assert.match(text(mismatchTree),/Ожидает применения/);
+  const beforeHistory=mismatch.requests.length;
+  mismatch.hooks.history=()=>({ok:true,outages:[
+    {id:mismatch.state.nodes[0].id,first_failed:1000,at:1030,ended_at:1038,switched:true,
+      wan:true,dns:true,direct:true,vpn:false,reason:'vpn',http_status:204},
+    {id:'e'.repeat(64),first_failed:900,at:930,ended_at:942,switched:false,wan:true,dns:false,direct:null,vpn:false,reason:'dns'},
+    {id:'e'.repeat(64),first_failed:800,at:830,wan:null,dns:null,direct:null,vpn:false,reason:'unknown'}
+  ]});
+  await mv.inspect(true);
+  const outages=text(mismatch.modal.tree);
+  assert.match(outages,/Обрывы.*Швеция.*Сервер сменился через 38 с.*WAN.*DNS.*204.*VPN/);
+  assert.match(outages,/Не удалось разрешить имя.*Связь восстановилась через 42 с/);
+  assert.match(outages,/Причина не определена.*Нет данных о восстановлении/);
+  assert.doesNotMatch(outages,/[a-f0-9]{64}/);
+  assert.deepEqual(mismatch.requests.slice(beforeHistory).map(r=>r.method),['history']);
   const beforeConfirm=h.requests.length;
   await button(tree,'Применить изменения').attrs.click();assert.ok(h.modal.tree);
   assert.deepEqual(h.requests.slice(beforeConfirm).map(r=>r.method),['history'],'preview uses the local candidate without downloading');
@@ -959,7 +995,8 @@ async function reportsAndDiagnostics(){
   h.state.nodes[0].test.speed_stale=true;h.state.nodes[0].test.latency_stale=true;h.state.nodes[0].test.latency_at=1;
   await h.polls[0]();assert.ok(!text(tree).includes('4,5 Мбит/с'));assert.ok(text(tree).includes('Устарела'));
   const writeButtons=tree=>walk(tree).filter(n=>n.tag==='button' && n.attrs['aria-label']!=='Закрыть' &&
-    !['Обновить список','Показать аптайм','?','Фильтры и вид','Замеры','Замеры · скорость','Почему выбран?','История','Ресурсы и отчёт','Подробности'].includes(text(n).trim()));
+    n.attrs.class!=='stk-open-server' &&
+    !['Обновить список','Показать аптайм','?','Фильтры и вид','Замеры','Замеры · скорость','Почему выбран?','История','Ресурсы и отчёт'].includes(text(n).trim()));
   h.state.busy=true;await h.polls[0]();assert.ok(writeButtons(tree).every(n=>n.disabled));
   const ro=env(false),rv=ro.load('dashboard'),rt=rv.render(await rv.load());
   assert.ok(writeButtons(rt).every(n=>n.disabled));
@@ -1121,7 +1158,7 @@ async function reportsAndDiagnostics(){
     return receipts.state;
   };
   await receiptsView.runTests(receipts.state.nodes.map(n=>n.id),['latency','service']);
-  assert.match(text(receiptsTree),/Успешно: 1.*Ошибок: 1.*Не запущено: 2/);
+  assert.match(text(receiptsTree),/Всего замеров 4.*Успешно: 1.*Ошибок: 1.*Не запущено: 2/);
   assert.doesNotMatch(text(receiptsTree),/batch_timeout/);
   const retry=env(), retryView=retry.load('dashboard'), retryTree=retryView.render(await retryView.load());
   const retryIds=retry.state.nodes.map(n=>n.id), firstId=retryIds[0];
@@ -1432,13 +1469,20 @@ async function reportsAndDiagnostics(){
     assert.ok(select,'the server dashboard offers a sort selector');
     select.attrs.change({target:{value}});
   };
+  sorter.state.nodes[2].quarantine_until=2000;
+  Object.assign(sorter.state.nodes[3].test,{latency_expired:true,speed_expired:true});
   chooseSort('latency');
-  assert.equal(cardNames()[0],'№2 Лучший сервер','active pin wins until disabled');
-  walk(sorterTree).find(n=>n.attrs.id==='stk-pin').attrs.change({target:{checked:false}});
-  assert.deepEqual(cardNames(),['№3 Лучший сервер','№2 Лучший сервер','Устаревший','№1 Лучший сервер'],
-    'duplicate server labels retain their MAIN numbers when sorted within groups');
+  assert.ok(walk(sorterTree).find(n=>n.attrs.id==='stk-pin').attrs.disabled);
+  assert.deepEqual(cardNames(),['Устаревший','№1 Лучший сервер','№3 Лучший сервер','№2 Лучший сервер'],
+    'visible latencies sort globally across groups, pin and quarantine');
   chooseSort('speed');
-  assert.deepEqual(cardNames(),['№2 Лучший сервер','№3 Лучший сервер','Устаревший','№1 Лучший сервер']);
+  assert.deepEqual(cardNames(),['№1 Лучший сервер','Устаревший','№2 Лучший сервер','№3 Лучший сервер']);
+  Object.assign(sorter.state.nodes[3].test,{latency_expired:false,speed_expired:false});
+  chooseSort('speed');
+  assert.equal(cardNames().at(-1),'Устаревший','hidden metrics cannot win');
+  chooseSort('subscription');
+  assert.equal(cardNames()[0],'№2 Лучший сервер');
+  walk(sorterTree).find(n=>n.attrs.id==='stk-pin').attrs.change({target:{checked:false}});
   assert.deepEqual(sorter.state.nodes.map(node=>node.id),['a','b','c','d'].map(char=>char.repeat(64)),
     'display sort never changes original order');
   chooseSort('subscription');
@@ -1478,7 +1522,8 @@ async function reportsAndDiagnostics(){
     test:{latency_method:'isolated',latency,latency_at:900,latency_stale:false,...test}});
   const alpha={...local('1','[SE] Альфа',60),selected:true};
   const beta={...local('2','🇱🇻 Бета',20,{short_sample:true,mbps:480,at:990}),source_group:2};
-  const activeError=local('3','[DE] Гамма',null,{latency_error:'tls_failed',latency_ok_at:700});
+  const activeError=local('3','[DE] Гамма',null,{latency_error:'tls_failed',latency_ok_at:700,
+    error:'unexpected_http_status',http_status:403});
   const inactive=local('4','Дельта',1,{latency_stale:true,latency_expired:true});
   const clash=local('5','Эпсилон',2,{latency_method:'clash'});
   const spare=local('6','[SE] Зета',36),skip=local('7','[SE] Тета',3);
@@ -1559,7 +1604,7 @@ async function reportsAndDiagnostics(){
   }
   assert.equal(byClass(lt,'server').length,7);
   assert.match(text(byClass(lt,'server')[0]),/Альфа/,'pin also brings the active subscription first');
-  assert.match(text(card('Гамма')),/Замер не удался.*Успех · 5 мин назад/);
+  assert.match(text(card('Гамма')),/Сбой TLS.*Успех · 5 мин назад.*HTTP 403/);
   assert.match(text(card('Бета')),/короткая выборка.*Успех · только что/);
   forServer('star','Бета').attrs.click();
   const betaPanel=openInfo(card('Бета'));

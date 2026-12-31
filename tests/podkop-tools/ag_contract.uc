@@ -105,7 +105,7 @@ assert(healthy_fallback([fixture_node, alternate], null, exclusions) == alternat
     'automatic_apply_skips_pending_copy_of_accepted_RU_profile');
 ctx = original_configuration;
 health = original_health;
-// Exercise fetch -> read-only conflict preview without touching production files.
+// Replaced namesakes stage normally, without touching production files.
 let duplicate_nodes = map(['a','b'], (label,i) => ({
     ...fixture_node, id:label, name:'Alpha', outbound:{...fixture_node.outbound,server:label+'.example'}
 }));
@@ -120,15 +120,21 @@ download_subscription = () => ({
     nodes:map(duplicate_nodes, n => ({name:n.name, outbound:{...n.outbound,server:'new-'+n.outbound.server}})),
     verified_at:now, used:'direct', skipped:[], source_order:{}
 });
+let saved_stage = stage, staged = 0;
+stage = function(candidate) { staged++; };
+hash = value => value;
+mem[TMP + '/status.json'] = { fetch_stage_error:'prior_error', last_apply_error:'prior_error' };
 fetch();
-assert(mem[TMP + '/status.json'].fetch_stage_error == 'ambiguous_identity' && !mem[BASE+'/pending.json'],
-    'ambiguous_fetch_never_stages');
+assert(!mem[TMP + '/status.json'].fetch_stage_error && !mem[TMP + '/status.json'].last_apply_error &&
+    staged == 1 && mem[BASE+'/pending.json']?.fallback_used, 'namesakes_staged_after_validation');
 let view = journal_report();
-assert(!view.preview_version && !view.preview && length(view.conflict.added)==2 &&
-    length(view.conflict.removed)==2 && !length(view.conflict.changed) &&
-    index(canonical(view),'.example')<0, 'conflict_preview_lists_labels_only');
-mem[TMP + '/status.json'].last_success = now-1;
-assert(!journal_report().conflict,'unrelated_download_is_not_a_preview');
+assert(view.preview_version && length(view.preview.added)==2 && length(view.preview.removed)==2 &&
+    !length(view.preview.changed) && view.preview.preferred_removed == 1 &&
+    index(canonical(view.preview),'.example')<0, 'replacement_preview_lists_labels_and_lost_preference');
+assert(mem[BASE+'/state.json'].selected_id=='a','fetch_keeps_live_selection');
+delete mem[BASE+'/pending.json'];
+stage = saved_stage;
+hash = original_hash;
 // A manual check also needs an inner deadline so it can invalidate the
 // previous preview before the 300-second task watchdog kills the worker.
 let elapsed = monotime(), previous_clock = monotime;
@@ -207,5 +213,76 @@ mem={}; attempted=[];
 strict_probe = function(node) { push(attempted,node.id); return node==fixture_node ? null : true; };
 recover_active(cluster,fixture_node.id);
 assert(!chosen && length(attempted)==1, 'unknown_active_result_does_not_authorize_recovery');
+// An explicit reserve must not be overtaken by a faster unlisted server.
+best_latency_enabled = () => true;
+priorities = () => [later.id];
+ranked_reserves = () => [alternate];
+health = () => true;
+assert(healthy_fallback(cluster.nodes,fixture_node.id) == later.id, 'apply_honors_explicit_reserve_before_ranking');
+mem={}; chosen=null; attempted=[];
+let rotated = { ...later, outbound:{...later.outbound,server_port:447} };
+expire_pending = () => ({verified_at:time(),nodes:[rotated]});
+strict_probe = function(node) {
+    push(attempted,node.outbound.server_port);
+    return node != fixture_node && node != rotated;
+};
+recover_active(cluster,fixture_node.id);
+assert(chosen == later.id && join(',',attempted)=='443,447,445', 'recovery_checks_both_explicit_profiles_before_ranking');
+mem={}; chosen=null;
+strict_probe = node => node == alternate;
+recover_active(cluster,fixture_node.id);
+assert(chosen == alternate.id, 'unreachable_explicit_reserve_does_not_block_ranked_fallback');
+mem={}; chosen=null;
+selection_state = () => ({selected_id:fixture_node.id,preferred_id:last.id});
+strict_probe = node => node != fixture_node;
+recover_active(cluster,fixture_node.id);
+assert(chosen == last.id, 'preferred_precedes_configured_reserves_and_ranking');
+// Simulate provider delays and UCI changes around a saved-profile switch.
+let options = {enabled:'1',fast_recovery:'1'}, downloads = 0;
+ctx = {get:(pkg,section,key) => options[key]};
+committed_settings = () => ctx;
+let contents = fs.readfile(SETTINGS);
+fetch = () => {downloads++;};
+expire_pending = () => null;
+outage_snapshot = () => ({});
+selection_state = () => ({selected_id:fixture_node.id,preferred_id:fixture_node.id});
+strict_probe = function(node) { push(attempted,node.id); return node != fixture_node; };
+mem={}; chosen=null; attempted=[];
+recover_active(cluster,fixture_node.id,ctx,time()-30,contents);
+assert(!downloads && chosen == later.id && attempted[1] == later.id, 'fast_recovery_preserves_explicit_reserve');
+mem={}; chosen=null; attempted=[];
+options.automatic_excluded_ids = [later.id];
+recover_active(cluster,fixture_node.id,ctx,time()-30,contents);
+assert(!downloads && chosen == alternate.id && index(attempted,later.id)<0, 'fast_recovery_skips_excluded');
+delete options.automatic_excluded_ids;
+mem={}; chosen=null; attempted=[];
+strict_probe = function(node) { push(attempted,node.id); return node == last; };
+recover_active(cluster,fixture_node.id,ctx,time()-30,contents);
+assert(downloads == 1 && chosen == last.id && length(attempted) == 4,
+    'two_bad_saved_reserves_then_fetch_and_probe_remaining');
+mem={}; chosen=null; attempted=[];
+strict_probe = node => true;
+recover_active(cluster,fixture_node.id,ctx,time()-30,contents);
+assert(downloads == 1 && !chosen, 'independent_active_success_vetoes_fast_switch');
+mem={}; chosen=null; attempted=[];
+strict_probe = function(node) {
+    if (node == fixture_node) return false;
+    options.fast_recovery = '0';
+    return true;
+};
+let interrupted;
+try { recover_active(cluster,fixture_node.id,ctx,time()-30,contents); }
+catch (e) { interrupted = e.message; }
+assert(!chosen && interrupted == 'selection_changed', 'disabled_during_probe_cannot_switch');
+options.fast_recovery = '1';
+let failed_preferred = {...later,id:sprintf('%064x',7)};
+mem={[RECENT_FAILURES]:{[failed_preferred.id]:time()}};
+priorities = () => [failed_preferred.id];
+ranked_reserves = () => [];
+let backups = [failed_preferred,alternate];
+health = () => true;
+assert(healthy_fallback(backups,null) == alternate.id, 'apply_defers_recently_failed_reserve');
+health = n => n.id == failed_preferred.id;
+assert(healthy_fallback(backups,null) == failed_preferred.id, 'apply_keeps_last_resort');
 monotime = previous_clock;
 print(sprintf('%J\n',{passed}));

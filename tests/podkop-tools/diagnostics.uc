@@ -2,7 +2,7 @@
 // Executed with the unmodified backend function definitions, in disposable tmpfs.
 let count = 0;
 function check(condition, name) { if (!condition) die(name); count++; }
-// No network. Exercise a strict, one-address HEAD probe independently of
+// No network. Exercise a bounded HEAD check independently of
 // the measurement service and ensure DNS cannot redirect it to a local IP.
 let site_runner = run, dig_result = { out:'alias.example.\n198.18.1.1\n', code:0 };
 run = () => ({out:'Tags: with_utls,with_clash_api\n',code:0});
@@ -10,6 +10,7 @@ check(!native_hy2_available(),'stock_generator_without_quic_cannot_import_hy2');
 native_hy2 = null;
 run = site_runner;
 let head_result = { out:'405 0.500500', code:0 }, head_args, lookups = 0;
+let site_replies = [], site_requests = [];
 run = args => {
     if (args[0] == '/usr/bin/dig') {
         lookups++;
@@ -21,7 +22,8 @@ run = args => {
         args[index(args,'--max-redirs') + 1] == '0', 'site_head_without_redirect');
     check(args[index(args,'--write-out') + 1] == '%{http_code} %{time_starttransfer}', 'site_uses_time_to_first_byte');
     head_args = args;
-    return head_result;
+    push(site_requests, args);
+    return length(site_replies) ? shift(site_replies) : head_result;
 };
 check(site_check('localhost').error == 'invalid_site' && !lookups, 'site_whitelist_before_dns');
 for (let key in ['youtube','telegram','x','chatgpt','google','instagram','discord']) {
@@ -60,6 +62,55 @@ check(failed_site.dns == 'fakeip' && failed_site.error == 'tls_failed' && failed
 head_result = { out:'200 0.532100', code:28 };
 let interrupted = site_check('x');
 check(interrupted.error == 'transfer_timeout' && interrupted.delay_ms == null, 'site_timeout_omits_partial_timing');
+let ok_head = {out:'200 0.120000',code:0}, slow_head = {out:'200 1.600000',code:0};
+let timeout_head = {out:'000 0.000000',code:28};
+for (let replies in [[slow_head,ok_head,ok_head],[ok_head,slow_head,ok_head]]) {
+    site_requests = []; site_replies = replies;
+    let response = site_check('x');
+    check(response.delay_ms == 120 && response.attempts == 3 && response.samples == 3 &&
+        response.min_ms == 120 && response.max_ms == 1600, 'site_median_resists_single_slow_reply');
+}
+site_requests = []; site_replies = [timeout_head,ok_head,ok_head];
+dig_result.out = '198.19.0.1\n198.18.1.1\n';
+let recovered_site = site_check('x');
+check(recovered_site.delay_ms == 120 && recovered_site.samples == 2 && recovered_site.attempts == 3 &&
+    recovered_site.retry_error == 'transfer_timeout' && !recovered_site.error &&
+    index(site_requests[0],'x.com:443:198.19.0.1') >= 0 && index(site_requests[1],'x.com:443:198.18.1.1') >= 0 &&
+    index(site_requests[2],'x.com:443:198.18.1.1') >= 0, 'site_recovers_on_another_validated_address');
+site_requests = []; site_replies = [ok_head,{out:'200 0.140000',code:0},timeout_head];
+let late_timeout = site_check('x');
+check(late_timeout.samples == 2 && late_timeout.delay_ms == 130 && late_timeout.retry_error == 'transfer_timeout',
+    'last_timeout_preserves_valid_samples');
+let site_clock = monotime, ticks = [0,0,3,4];
+monotime = () => shift(ticks);
+site_requests = []; site_replies = [timeout_head,ok_head];
+dig_result.out = '198.19.0.1\n8.8.8.8\n';
+let bounded = site_check('x');
+monotime = site_clock;
+check(bounded.attempts == 2 && bounded.samples == 1 && bounded.delay_ms == 120 &&
+    index(site_requests[1],'x.com:443:198.19.0.1') >= 0 &&
+    +head_args[index(head_args,'--max-time')+1] == 1.5, 'site_retry_shares_deadline_without_bypassing_fakeip');
+ticks = [0,0,1.6,3.2];
+monotime = () => shift(ticks);
+site_replies = [slow_head,slow_head,timeout_head];
+let stable_slow = site_check('x');
+monotime = site_clock;
+check(stable_slow.attempts == 2 && stable_slow.delay_ms == 1600 && !stable_slow.retry_error,
+    'no_artificial_timeout_from_short_final_budget');
+site_replies = [timeout_head,{out:'403 0.081000',code:0}];
+let refused_site = site_check('x');
+check(refused_site.http_status == 403 && refused_site.delay_ms == 81 && refused_site.retry_error == 'transfer_timeout' &&
+    refused_site.attempts == 2 && !refused_site.samples, 'site_refusal_ends_retries_and_keeps_timeout');
+site_requests = []; site_replies = [timeout_head,timeout_head];
+dig_result.out = '198.19.0.1\n127.0.0.1\n';
+let lost_site = site_check('x');
+check(lost_site.error == 'transfer_timeout' && lost_site.delay_ms == null && length(site_requests)==2 &&
+    index(site_requests[1],'x.com:443:198.19.0.1') >= 0, 'site_retry_bounded_and_never_uses_private_address');
+for (let reply in [{out:'403 0.081000',code:0},{out:'000 0.000000',code:60},head_result]) {
+    site_requests = []; site_replies = [reply];
+    let response = site_check('x');
+    check(length(site_requests)==1 && response.curl_code==reply.code, 'site_never_retries_tls_http_or_partial_response');
+}
 let saved_load = load, saved_actual = actual_selection, saved_ready = speed_probe_ready;
 let saved_start = start_probe, saved_stop = stop_probe, starts = 0, stops = 0, previous_dns = lookups;
 load = path => ({nodes:[{id:'one',outbound:{type:'vless',server:'fixture'}}]});
@@ -356,6 +407,61 @@ check(load(oversized).ok, 'oversize_preserves_previous');
 fs.unlink(oversized);
 // Inspect real API request arguments without sending a network request.
 fs.mkdir(JOB, 0700);
+// A confirmed outage takes one bounded snapshot. Repeated recovery, polling
+// and a switch on an unrelated server must not replace the first observation.
+let prior_outages = fs.readfile(OUTAGES), prior_failures = fs.readfile(RECENT_FAILURES), prior_traffic = traffic, outage_runner = run;
+let outage_id = sprintf('%064x', 123), outage_calls = 0, outage_url = health_endpoint() + '?fixture-only';
+fake.health_url = outage_url;
+let outage_response = { code:0, out:'{"http_code":204,"remote_ip":"private","url":"fixture-only"}' };
+let wan_response = { code:0, out:'{"up":true,"device":"private"}' };
+let outer_deadline = monotime() + 40, direct_request;
+execution_deadline = outer_deadline;
+run = args => {
+    outage_calls++;
+    if (args[0] == '/bin/ubus') return wan_response;
+    direct_request = { args, cfg:fs.readfile(JOB + '/curl.cfg'), remaining:execution_deadline - monotime() };
+    return outage_response;
+};
+fs.writefile(OUTAGES, '{');
+outage_open(outage_id, 1000, 1030);
+outage_open(outage_id, 1000, 1060);
+outage_close(sprintf('%064x', 456), 1061, true);
+let incident = journal_report().outages[0];
+check(outage_calls == 2 && incident.id == outage_id && incident.first_failed == 1000 && incident.at == 1030 &&
+    incident.wan && incident.dns && incident.direct && incident.vpn === false && !incident.ended_at &&
+    incident.reason == 'vpn' && incident.http_status == 204, 'one_snapshot_per_confirmed_outage');
+check(execution_deadline == outer_deadline && direct_request.remaining <= 2.81 &&
+    +direct_request.args[index(direct_request.args, '--max-time')+1] <= 2 &&
+    index(direct_request.cfg, 'noproxy = "*"') >= 0 && index(direct_request.cfg, outage_url) >= 0 &&
+    index(canonical(direct_request.args), outage_url) < 0 && !match(fs.readfile(OUTAGES), /private|fixture-only/),
+    'outage_bounded_no_explicit_proxy_or_private_data');
+outage_close(outage_id, 1062, true);
+outage_close(outage_id, 1063, false);
+check(read_outages()[0].ended_at == 1062 && read_outages()[0].switched && outage_calls == 2,
+    'outage_close_records_first_result_only');
+for (let sample in [[6,'{}',true,'dns'], [28,'{}',false,'wan'], [28,'{"time_namelookup":0.1}',true,'control'],
+    [0,'{"http_code":403}',true,'control'], [127,'{}',null,'unknown']]) {
+    outage_response = {code:sample[0],out:sample[1]};
+    wan_response = {code:0,out:sprintf('%J',{up:sample[2]})};
+    outage_open(outage_id, 1100, 1130);
+    incident = read_outages()[0];
+    check(incident.reason == sample[3] && (sample[0] != 6 || (incident.dns === false && incident.direct === null)) &&
+        (sample[0] != 127 || (incident.dns === null && incident.wan === null && incident.direct === null)),
+        'outage_classification_' + sample[3]);
+    outage_close(outage_id, 1131, false);
+}
+let extra = [];
+for (let i=0; i<20; i++) push(extra, {...incident, reason:'private', wan:'private', url:'private'});
+save(OUTAGES, extra);
+check(length(read_outages()) == 16 && index(canonical(journal_report().outages), 'private') < 0,
+    'outage_history_bounded_whitelisted_on_read');
+check(recent_failures(1200)[outage_id] == 1130, 'return_guard_independent_of_truncated_history');
+if (prior_failures == null) fs.unlink(RECENT_FAILURES);
+else fs.writefile(RECENT_FAILURES, prior_failures);
+if (prior_outages == null) fs.unlink(OUTAGES);
+else fs.writefile(OUTAGES, prior_outages);
+delete fake.health_url;
+run = outage_runner; traffic = prior_traffic; execution_deadline = null;
 // Scheduled health samples are the only source of quarantine events. A reserve
 // is still monitored and stays eligible for emergency recovery and manual use.
 let original_run = run, saved_probe = delay_probe, saved_history = record_history;

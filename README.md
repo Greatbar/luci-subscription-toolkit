@@ -1,15 +1,15 @@
-# LuCI Subscription Toolkit — v0.8.3
+# LuCI Subscription Toolkit — v0.8.5
 
 An independent LuCI extension for subscription management and VLESS measurements.
 Checks installed Podkop/sing-box capabilities; unknown versions do not block operations. This is not an official Podkop product and is
 not affiliated with its maintainers. [Русский](README.ru.md).
 
-v0.2.0: [policy, deadlines and history](docs/V0.2.0.md). [Changelog](CHANGELOG.md).
+[Install the APK](#install) · [Changelog](CHANGELOG.md) · [Policy, deadlines and history in v0.2.0](docs/V0.2.0.md)
 
 ## Features
 
-- Preferred server and stable-ID reserve priorities; recovery refreshes the subscription first.
-- Deadline-bound minute monitoring, optional latency switching and guarded failback.
+- Preferred server and reserve priorities keyed by stable IDs. Fast recovery checks saved reserves before refreshing the subscription.
+- Minute monitoring with optional 15-second checks, latency switching and guarded failback.
 - Bounded hourly HTTPS sample/switch history with 24h, 7d and 30d SVG charts.
 - Preserve independent native Podkop Proxy, VPN, Exclusion and Block sections and their DNS/routes.
 - Serialized scheduled fetch/due with bounded priority waits; clock-jump-safe minute health.
@@ -30,16 +30,22 @@ v0.2.0: [policy, deadlines and history](docs/V0.2.0.md). [Changelog](CHANGELOG.m
 
 ## After updating
 
+If a previous version staged a subscription update under the old identity rules, click **Проверить подписку** again. The current configuration stays active until the new list is applied.
+
 Reload open LuCI tabs after installing the package. A tab still running 0.6.0-r1 can show a single extended measurement as one of three samples. If a previous manual switch failed, check the preferred server and select the intended server again if necessary. Older isolated results lack the resolver settings and are marked stale until the next test. Changing the Bootstrap DNS address or port also requires fresh measurements.
 
 Each subscription source may return up to 2 MiB. A larger HTTP 200 response cancels the prepared update and stops further attempts for that source. The active configuration stays in place.
 
 ## Compatibility
 
-Real AX6S: OpenWrt 25.12.5 / Podkop 0.7.22 / sing-box 1.14.2.
-The first overnight auto-apply updated five profiles and retained the active choices
-and independent routing. Podkop 0.7.14 / sing-box 1.12.17 has been tested only in
-Docker. Emergency recovery/rollback has not been exercised on a physical router.
+On an AX6S running OpenWrt 25.12.6, Podkop 0.7.24 and sing-box 1.14.6,
+we tested a subscription update with duplicate display names and the upgrade
+to `0.8.5-r2`. We observed automatic failover on this router. Rollback was
+tested only in the lab.
+
+An earlier overnight update on an AX6S running OpenWrt 25.12.5, Podkop 0.7.22
+and sing-box 1.14.2 updated five profiles and retained the active choices and
+independent routing. Podkop 0.7.14 / sing-box 1.12.17 was tested only in Docker.
 Successful control probes do not certify individual applications or other builds.
 
 Unknown OpenWrt, Podkop and sing-box versions produce a diagnostic warning, not
@@ -103,8 +109,8 @@ python3 -B tools/prepublish.py
 python3 tests/reproducibility.py
 ```
 
-Outputs in `dist/`: `luci-app-subscription-toolkit-0.8.3-r2.apk`,
-`luci-subscription-toolkit-0.8.3-r2-source.tar.gz` and `SHA256SUMS`.
+Outputs in `dist/`: `luci-app-subscription-toolkit-0.8.5-r2.apk`,
+`luci-subscription-toolkit-0.8.5-r2-source.tar.gz` and `SHA256SUMS`.
 The builder normalizes timestamps/permissions and verifies root ownership. The
 APK is unsigned. For an OpenWrt SDK build, place this directory in
 `package/luci-app-subscription-toolkit`, then run
@@ -112,22 +118,32 @@ APK is unsigned. For an OpenWrt SDK build, place this directory in
 
 ## Install
 
-Check compatibility and make your own configuration backup first. Prepare the
-dependencies listed in `Makefile`; no mandatory Podkop/sing-box upgrade is required.
-The old `luci-app-podkop-tools` package and this package cannot coexist because
-they share internal files. Migration of an existing home installation is outside
-this publication's scope.
+The release APK targets OpenWrt with the `apk` package manager. Check that LuCI,
+Podkop, sing-box and the other [dependencies](Makefile) are available. Back up
+your configuration first. The old `luci-app-podkop-tools` package and this
+package cannot coexist because they share internal files.
 
-Transfer your **locally built and verified** APK to the router, then run there:
+Download `luci-app-subscription-toolkit-0.8.5-r2.apk` and `SHA256SUMS`
+from **Releases → v0.8.5 → Assets** on GitHub. Copy the APK to `/tmp` on
+the router. Connect to the router over SSH and run
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.8.3-r2.apk
+sha256sum /tmp/luci-app-subscription-toolkit-0.8.5-r2.apk
 ```
 
-`--allow-untrusted` is required for this unsigned local APK. Installation does
-not fetch a subscription, reload MAIN or enable periodic checks. Open
-**Services → Subscription Toolkit: подписка и скорость**. The existing UI remains
-in Russian; the English documentation does not imply an English UI translation.
+Compare the result with the APK entry in `SHA256SUMS`. Stop if they differ.
+The APK is unsigned, so installation from a trusted source requires
+`--allow-untrusted`.
+
+```sh
+apk add --allow-untrusted /tmp/luci-app-subscription-toolkit-0.8.5-r2.apk
+```
+
+Refresh LuCI with Ctrl+F5. Open **Services → Subscription Toolkit: подписка и
+скорость → Настройки**. On a new installation, save your subscription URL,
+then click **Проверить подписку** on the **Серверы** tab. Review the list
+before applying it. Automation starts disabled and application is manual by
+default. The interface is in Russian.
 
 ## Active-node uptime
 
@@ -191,8 +207,9 @@ action selects up to three profiles with the lowest fresh isolated HTTPS latency
 and prepares a speed test. Start it explicitly. Retry sends only failed probe kinds
 to the affected servers. A speed retry skipped during cooldown remains available for manual retry.
 Server cards show latency and speed, sharing a timestamp when the last successes coincide.
-See **Подробности**, the table or the comparison for Telegram Web or the configured service
+Open the server dialog, table or comparison for Telegram Web or the configured service
 through that server. The separate Telegram card above the list tests access from the router.
+An HTTP 403 under speed means the download endpoint refused the request. The server may still be reachable.
 In a combined multi-server batch,
 two transport failures before any HTTP response on different URLs skip that
 server's speed download. This leaves its cooldown and last reading intact.
@@ -210,24 +227,56 @@ Different servers run without a fixed pause; repeated speed probes of the same s
 within 60 seconds are skipped with an explicit cooldown result. A busy backend
 rejects the batch rather than silently losing it. Latency, speed and Telegram Web
 availability remain independent; stale measurements are marked. Technical data
-is under Details. Pending candidates are excluded from this panel.
+is in the server dialog. Pending candidates are excluded from this panel.
 
 1. Enter an HTTPS subscription URL in settings. An empty replacement field keeps
    the existing URL. Redirects and URL userinfo are rejected; TLS is verified.
 2. Fetch the subscription. This validates a candidate without applying MAIN.
-3. Confirm the exact candidate shown in LuCI. LuCI refreshes it before asking for
+3. In manual mode, confirm the exact candidate shown in LuCI. LuCI refreshes it before asking for
    confirmation when it is more than five minutes old. The router checks the
    approved snapshot and chosen profile before applying. The scheduled window
    and the original `task apply` command download the source again.
 4. Enable automation explicitly. Defaults: fetch every 6 hours, health every
    minute, candidate TTL 12 hours, window deferral 6 hours and maximum change
-   series delay 24 hours.
+   series delay 24 hours. Choose scheduled application to update without a prompt.
+   The scheduler checks every five minutes during the configured hour in router
+   time, with at least 24 hours between full applications. When automation is
+   enabled, writing the schedule starts cron if enabled at boot but idle.
 
 An apply requiring reload can interrupt connections. Removing the selected node
 requires a verified fallback. If all candidates fail, MAIN remains unchanged;
 there is no automatic DIRECT fallback for PROXY. Recovery defaults to three
 consecutive failed HTTPS probes covering at least two minutes, followed by a
-confirmation probe.
+confirmation probe. A gap over 90 seconds breaks the failure streak. After
+confirmation, the router refreshes the subscription and checks a changed profile
+for the current ID first. It then tries the preferred server and configured
+reserves in order. Automatic latency ranking applies to the remaining candidates.
+Recovery verifies each candidate before switching.
+
+### Fast recovery and outage history
+
+Enable automation, recovery and **Быстрое восстановление** (`fast_recovery`,
+off by default). Cron checks the active route at seconds 15, 30 and 45
+in addition to the normal minute check. This costs three more HTTPS requests
+per minute. The regular failure thresholds are retained for use when disabled.
+
+Fast recovery requires three consecutive failures over roughly 30 seconds
+followed by an independent test of the active profile in a temporary sing-box
+instance. A success or an inconclusive observation breaks the streak. The
+router checks up to two eligible saved reserves before fetching the subscription.
+A verified saved reserve only requires a Selector switch. If neither works,
+normal recovery continues. The 30–60 second target assumes an available
+worker and a working reserve. Lock contention, internet outages or a required
+profile update can take longer.
+
+**История → Обрывы** shows the last 16 confirmed outages since boot, with
+first failure, confirmation, recovery or switch times. At confirmation the
+router checks WAN and makes one extra GET to the health URL without an
+explicit proxy. System routing rules still apply. The DNS result comes from
+that request and stays unknown for numeric addresses or inconclusive results.
+The observations help compare the router and VPN paths. They cannot establish
+a provider outage. The log omits addresses and response bodies. Reading it
+does not launch new probes.
 
 ### Recommendations and scheduled selection
 
@@ -304,11 +353,16 @@ Both are off by default and require no extra downloads.
   for six hours after its third consecutive failed control probe within six hours.
   Repeated episodes within a day of release extend the next quarantine to
   12 hours and then 24 hours. The tier resets after one quiet day. Servers in
-  quarantine appear last in each group and can be hidden. The active server remains the baseline.
+  quarantine appear last in each group in subscription order and can be hidden. The active server remains the baseline.
   Monitoring and the full daily survey continue. Rebooting or changing Toolkit
   settings or the applied profiles clears the in-memory quarantine.
 
-Manual choices and recommendations, emergency recovery and failback remain available.
+When fast recovery, stability weighting or quarantine is enabled, a confirmed
+outage delays scheduled selection and failback to the same server ID for an
+hour. A profile refresh preserves this delay. A reboot clears it. Any longer
+active quarantine takes precedence. Emergency recovery still tries these
+reserves after the other eligible servers, retaining the configured order
+within each group. Manual choices and recommendations remain available.
 
 ### Checking a decision
 
@@ -325,14 +379,16 @@ After a full manual run, **Сравнить результаты → Повто�
 currently checked tests for both finalists. The table uses only those new
 results.
 
-Open **Подробности** on a card or table row to repeat one measurement using
-the button next to its result. Click the pencil next to the server name.
+Tap a server card or table row, or focus the server name and press Enter or
+Space. Scrolling, favorites, checkboxes and action buttons leave the dialog
+closed. In the dialog, use the button next to a result to repeat one measurement.
+Click the pencil next to the server name.
 Use the checkmark or Enter to save, or the cross or Esc to cancel. Save an
 empty name to restore the subscription name. The checkbox at the bottom
 excludes this server from group tests. Both preferences are local to this browser.
 Click or tap outside the dialog to close it and discard any unsaved name.
 
-**Подробности → Проверить сайт** sends one HTTPS HEAD through that
+In the server dialog, **Проверить сайт** sends one HTTPS HEAD through that
 server. It cannot fall back to a direct connection. Both actions preserve the
 active selector. The top-level site cards still check the router's own path.
 
@@ -361,8 +417,12 @@ Hold the current server for 1, 3 or 12 hours to pause planned changes and failba
 Confirmed outages can still trigger recovery. Cancel the hold manually or let it
 expire. Switching servers or rebooting also ends the hold. History shows pending
 changes, up to 32 recent transitions and up to eight subscription updates.
-Ambiguous name matches block activation. History shows unmatched rows as removals
-and additions while the download is fresh. The confirmation dialog shows changes
+Toolkit matches connection parameters first. A changed connection keeps its ID by
+name only when that name is unique in both lists for the source and protocol.
+Unmatched namesakes appear as removals and additions with independent history.
+An unresolved manual exclusion blocks the update until reviewed. If the preferred
+server disappears, the verified active server becomes the preference after apply.
+The confirmation dialog shows changes
 for the exact version submitted for manual activation.
 
 Open maintenance for a one-time process memory sample, daily and monthly
@@ -379,12 +439,16 @@ cancel markers are removed under the next exclusive task lock.
 On **Серверы**, click a site card for a single check or **Проверить все** to check
 YouTube, Telegram Web, X, ChatGPT, Google, Instagram and Discord in sequence.
 Opening the dashboard sends no probes. The controls require write permission.
-**Фильтры и вид** opens the server filters, view options and sorting.
+**Фильтры и вид** opens the server filters, view options and sorting. Metric sorting combines sources and orders visible values, including expired measurements, with missing values last. Pinning and quarantine ordering apply only in subscription order.
 
-The router resolves an IPv4 address using local DNS, then sends one HTTPS HEAD
-request without following redirects. The cards show time to first byte in
-milliseconds, excluding the separate DNS lookup. **Подробности проверки сайтов**
-shows the DNS result, HTTP status and any errors. Results stay in the page for
+Both actions resolve IPv4 using local DNS and send up to three HTTPS HEAD
+requests per site within a shared 4.5-second budget, without following redirects.
+A timeout or connection failure before an HTTP response allows a retry, using
+a second validated address of the same type if available. TLS errors and HTTP
+refusals stop the check. Cards show median time to first byte in milliseconds
+excluding DNS. Each run takes fresh samples, so values can vary.
+**Подробности проверки сайтов** shows sample counts, range, DNS result, HTTP
+status and errors. Results stay in the page for
 up to five minutes and clear on an active server change. Checks leave server
 selection untouched. Browser DNS, a separate VPN, login and media playback can
 all affect access from a particular device.

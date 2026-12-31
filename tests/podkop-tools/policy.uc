@@ -5,6 +5,20 @@ import * as journal from '/usr/libexec/podkop-tools/journal.uc';
 let n=0;
 function check(ok,label){if(!ok)die(label);n++;}
 let nodes=[{id:'a'},{id:'b'},{id:'c'},{id:'d'}];
+let first = policy.fast_failure(null,'route',1000,100,false);
+let second = policy.fast_failure(first,'route',1015,115,false);
+check(!first.confirmed && !second.confirmed && second.failures == 2, 'two_fast_failures_cannot_switch');
+check(policy.fast_failure(second,'route',1030,130,false).confirmed &&
+    policy.fast_failure(second,'route',1029,129,false).first_failed == 1000, 'third_spaced_failure_confirms');
+check(!policy.fast_failure(second,'route',1020,120,false).confirmed &&
+    !policy.fast_failure(second,'route',1025,125,false).confirmed, 'rapid_retries_cannot_shorten_window');
+check(!policy.fast_failure(second,'route',1030,130,true) &&
+    !policy.fast_failure(second,'route',1030,130,null), 'success_or_inconclusive_resets_fast_streak');
+check(policy.fast_failure(second,'other',1030,130,false).failures == 1 &&
+    policy.fast_failure(second,'route',1130,230,false).failures == 1 &&
+    policy.fast_failure(second,'route',1030,80,false).failures == 1 &&
+    policy.fast_failure(second,'route',1060,130,false).failures == 1,
+    'route_gap_reboot_or_clock_change_resets_fast_streak');
 let missed = policy.quarantine_step(null, 100000, false);
 missed = policy.quarantine_step(missed, 101000, false);
 check(!missed.until && !policy.quarantine_step(missed, 101100, true), 'success_breaks_failure_streak');

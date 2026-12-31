@@ -32,11 +32,36 @@ assert(reconcile(scoped, [{ ...rotated, source_key: 'second' }], hash)[0].id != 
     'matching_names_from_different_providers_do_not_reuse_id');
 let twins = map(slice(previous,0,2), n => ({...n, name:'Alpha', source_key:'one'}));
 let moved = map(twins, (n,i) => ({ name:'Alpha', source_key:'one', outbound:{...n.outbound,server:'moved-'+i+'.example'} }));
-rejected(() => reconcile(twins,moved,hash), 'ambiguous_identity');
-let preview = model.preview_nodes([...twins,previous[2]],[...moved,incoming[2]]);
-assert(preview[0].id != twins[0].id && preview[1].id != twins[1].id &&
-    preview[0].id != preview[1].id && preview[2].id == previous[2].id, 'ambiguous_preview_keeps_only_unambiguous_ids');
-assert(!match(preview[0].id, /^[a-f0-9]{64}$/), 'preview_only_ids_cannot_be_applied');
+let replaced = reconcile(twins, moved, hash);
+let old_ids = map(twins, n => n.id);
+assert(!length(filter(replaced, n => index(old_ids,n.id) >= 0)) && replaced[0].id != replaced[1].id,
+    'namesakes_do_not_inherit_removed_ids');
+let reversed = reconcile([twins[1],twins[0]], [moved[1],moved[0]], hash);
+assert(reversed[0].id == replaced[1].id && reversed[1].id == replaced[0].id, 'replacement_ids_ignore_order');
+assert(reconcile(replaced, moved, hash)[0].id == replaced[0].id, 'replacement_is_stable_after_apply');
+assert(reconcile(twins, [moved[0]], hash)[0].id != twins[0].id, 'many_to_one_does_not_guess');
+assert(!length(filter(reconcile([twins[0]], moved, hash), n => n.id == twins[0].id)), 'one_to_many_does_not_guess');
+let exactTwin = reconcile(twins, [moved[0],twins[0]], hash);
+assert(exactTwin[1].id == twins[0].id && index(old_ids,exactTwin[0].id)<0, 'only_exact_twins_keep_identity');
+let splitGroup = reconcile([twins[0]], moved, hash);
+let urgent = model.plan_resolved([twins[0]],[twins[0],splitGroup[0]],twins[0].id);
+let afterUrgent = reconcile(urgent.nodes,moved,hash);
+assert(afterUrgent[0].id == splitGroup[0].id && afterUrgent[1].id == splitGroup[1].id,
+    'partial_emergency_update_never_turns_a_namesake_into_a_unique_match');
+rejected(() => plan(twins,moved,twins[0].id,hash), 'fallback_not_verified');
+rejected(() => reconcile(twins,moved,hash,null,[twins[0].id]), 'ambiguous_exclusion');
+// 19 accepted -> 13 compatible, 4 new namesakes, 10 removed and one unique rotation.
+let accepted19 = reconcile([], map(split('abcdefghijklmnopqrs',''), (c,i) => ({
+    name:i < 12 ? 'WiFi' : c, outbound:{...incoming[0].outbound,server:c+'.example'}
+})), hash);
+let next13 = [...slice(accepted19,3,8),...slice(accepted19,12,16)];
+next13[5] = {...next13[5],outbound:{...next13[5].outbound,server_port:8443}};
+for (let i=0;i<4;i++) push(next13,{name:'WiFi',outbound:{...incoming[0].outbound,server:'new'+i+'.example'}});
+let planned = plan(accepted19,next13,accepted19[4].id,hash);
+let kept = filter(planned.nodes,n=>index(map(accepted19,old=>old.id),n.id)>=0);
+assert(length(accepted19)==19 && length(planned.nodes)==13 && length(kept)==9 &&
+    planned.nodes[4].id==accepted19[4].id && !planned.fallback_used &&
+    index(map(kept,n=>n.id),accepted19[2].id)<0, 'rotation_preserves_fifth_but_drops_third');
 let legacy_profile = previous[0];
 let adopted = plan([legacy_profile], [{ ...first, name: legacy_profile.name }], legacy_profile.id, hash);
 assert(adopted.sources_changed && !adopted.runtime_changed && !adopted.labels_changed,

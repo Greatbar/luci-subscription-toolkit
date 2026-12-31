@@ -19,7 +19,7 @@ function harness() {
   ], totals: { attempts: 4, successes: 3, failures: 1, switches: 1 } };
   const rpc = { declare: spec => async (...args) => { requests.push({ method: spec.method, args }); return spec.method === 'status' ? state : spec.method === 'statistics' ? response : { ok: true }; } };
   const document = { addEventListener() {}, createElementNS(ns, tag) { const el = E(tag); el.ns = ns; el.setAttribute = (k, v) => { el.attrs[k] = String(v); }; el.appendChild = c => el.children.push(c); return el; } };
-  const form = { NamedSection: 0, Flag: 1, Value: 2, ListValue: 3, DynamicList: 4, Map: class { section() { return { option(type, name, label, description) { const o = { name, type, label, description, values: [], value(k,v) { this.values.push([k,v]); }, depends() {}, checkDepends() { return false; } }; options.push(o); return o; } }; } render() { return E('form'); } } };
+  const form = { NamedSection: 0, Flag: 1, Value: 2, ListValue: 3, DynamicList: 4, Map: class { section() { return { option(type, name, label, description) { const o = { name, type, label, description, values: [], value(k,v) { this.values.push([k,v]); }, dependencies: [], depends(key,v) { this.dependencies.push(typeof key === 'object' ? key : { [key]: v }); }, checkDepends() { return false; } }; options.push(o); return o; } }; } render() { return E('form'); } } };
   const globals = { E, rpc, document, form, view: { extend: v => v }, dom: { content: (n, c) => { n.children = [c]; } }, poll: { add: f => polls.push(f) }, ui: { addNotification() {} }, L: { hasViewPermission: () => true } };
   return { a, b, state, requests, polls, options, setResponse(v) { response = v; }, load(name) { return new Function(...Object.keys(globals), fs.readFileSync(path.join(root, name + '.js'), 'utf8'))(...Object.values(globals)); } };
 }
@@ -170,13 +170,18 @@ function harness() {
   const excludeRussia = h.options.find(o => o.name === 'exclude_ru_automatic');
   assert.equal(excludeRussia?.type, 1, 'country exclusion can be enabled explicitly');
   assert.equal(excludeRussia?.default, '0', 'existing settings remain opt-in');
-  for (const name of ['stability_enabled','quarantine_enabled','telegram_enabled','verify_switch_enabled']) {
+  for (const name of ['fast_recovery','stability_enabled','quarantine_enabled','telegram_enabled','verify_switch_enabled']) {
     const setting = h.options.find(o => o.name === name);
     assert.equal(setting?.type, 1, name);
     assert.equal(setting.default, '0', 'no change until opted in');
     assert.equal(setting.rmempty, false);
   }
   const help = name => h.options.find(o => o.name === name).description;
+  assert.deepEqual(h.options.find(o => o.name === 'fast_recovery').dependencies, [{ priority_recovery: '1' }]);
+  for (const name of ['failure_seconds', 'failure_count'])
+    assert.deepEqual(h.options.find(o => o.name === name).dependencies, [{ priority_recovery: '1', fast_recovery: '0' }]);
+  assert.match(help('fast_recovery'), /15 с.*трафик.*3 ошиб.*30–60 с/);
+  for (const name of ['stability_enabled', 'quarantine_enabled']) assert.match(help(name), /1 час/);
   assert.match(help('stability_enabled'), /20 проб.*сутки.*8 проб.*недел.*поровну.*3 разных часах/);
   assert.match(help('quarantine_enabled'), /6 ч.*12 ч.*24 ч/);
   assert.match(help('verify_switch_enabled'), /15 минут.*оба сервера.*один раз.*В любое время/);
@@ -198,7 +203,7 @@ function harness() {
   assert.deepEqual(applyHour.values.map(([value]) => value), Array.from({length:24}, (_, i) => String(i)));
   for (const value of ['0','00','08','23']) assert.equal(applyHour.validate('main',value),true);
   for (const value of ['','24','1.5','-1']) assert.notEqual(applyHour.validate('main',value),true);
-  for (const name of ['apply_hour','failure_count','latency_enabled','latency_threshold_ms','failback_enabled'])
+  for (const name of ['apply_hour','fast_recovery','failure_seconds','failure_count','latency_enabled','latency_threshold_ms','failback_enabled'])
     assert.equal(h.options.find(o => o.name === name).retain,true,name + ' survives hiding');
   const failureCount = h.options.find(o => o.name === 'failure_count');
   failureCount.cfgvalue = () => '0';

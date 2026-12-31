@@ -51,6 +51,10 @@ def record(name,condition):
     assert condition,name
     results.append(name);print('PASS',name,flush=True)
 def public():return task('status')
+def main_connected(endpoint):
+    reply=dex('curl','-fsS','--max-time','3','--proxy','http://127.0.0.1:2080',
+              '--noproxy','','--output','/dev/null','--write-out','%{http_code}',endpoint+'/health',check=False)
+    return not reply.returncode and reply.stdout=='204'
 
 def sources(state, endpoint, start_exit):
     # A size error is final. No retries through the active or reserve servers.
@@ -1093,10 +1097,10 @@ def recovery_scenarios(state,start_exit,endpoint):
     baseline=dex('cat','/etc/config/podkop').stdout
     provider=copy.deepcopy(state['profiles'])
     def read(path):return json.loads(dex('cat',path).stdout)
-    def reset(ports=(14501,14502,14503)):
+    def reset(ports=(14501,14502,14503),main=baseline):
         state.update(profiles=copy.deepcopy(provider),mode='valid',direct=True,service_mode='ok')
         start_exit(ports)
-        write('/etc/config/podkop',baseline)
+        write('/etc/config/podkop',main)
         dex('rm','-rf','/etc/podkop-tools','/tmp/podkop-tools')
         dex('/etc/init.d/podkop','reload');task('seed')
         selected=next(n['id'] for n in public()['nodes'] if n['name']=='Латвия')
@@ -1116,13 +1120,92 @@ def recovery_scenarios(state,start_exit,endpoint):
         record('rapid_retry_cannot_confirm_failure',read('/tmp/podkop-tools/health.json')['failures']==1 and public()['selected_id']==selected and fingerprint()==before)
         age_observation(spacing)
     def window():
-        uci('podkop_tools.main.apply_policy','window');uci('podkop_tools.main.apply_hour',int(dex('date','+%H').stdout));uci('podkop_tools.main.defer_hours',1)
+        uci('podkop_tools.main.apply_policy','window');uci('podkop_tools.main.defer_hours',1)
+    def due_in_window(check=True):
+        # A stock reload can span a wall-clock hour boundary between simulated nights.
+        hour=int(dex('date','+%H').stdout)
+        if dex('uci','-q','get','podkop_tools.main.apply_hour',check=False).stdout.strip()!=str(hour):
+            uci('podkop_tools.main.apply_hour',hour)
+        return task('due',check=check)
     def age_pending(hours=2,verified_age=0):
         p=read('/etc/podkop-tools/pending.json');p['first_seen']=int(time.time())-hours*3600
         p['version_at']=p['first_seen'];p['verified_at']=int(time.time())-verified_age*3600
         write('/etc/podkop-tools/pending.json',json.dumps(p));return p
 
     if '--rotation' in sys.argv:
+        # All three VLESS profiles share a label. Only an exact connection can
+        # retain its ID when two other connections rotate together.
+        same_name=baseline.replace('#Швеция','#Латвия').replace('#Германия','#Латвия')
+        def ids_by_port(snapshot):
+            assert {n['name'] for n in snapshot['nodes']}=={'Латвия'}
+            return {n['outbound']['server_port']:n['id'] for n in snapshot['nodes']}
+        config_path='/etc/config/podkop_tools'
+        saved_config=dex('cat',config_path).stdout
+        try:
+            for keep_active in (True,False):
+                case='exact' if keep_active else 'removed'
+                ports=(14501,14502,14503)
+                selected=reset(ports+(14504,14505) if keep_active else ports,same_name)
+                old=ids_by_port(read('/etc/podkop-tools/state.json'))
+                assert selected==old[14501]
+                # The selector is on a reserve. Its former preference also rotates.
+                journal='/etc/podkop-tools/selection.json'
+                write(journal,json.dumps(dict(read(journal),preferred_id=old[14502],reason='outage')))
+                change('Латвия',14504);change('Германия',14505)
+                if not keep_active:state['profiles']=[p for p in state['profiles'] if p['remarks']!='Швеция']
+                for profile in state['profiles']:profile['remarks']='Латвия'
+                before=fingerprint();old_pid=pid()
+                task('check');view=public()
+                record('same_name_check_preserves_MAIN_'+case,
+                       view['pending_confirmable'] and view['pending_count']==len(state['profiles']) and
+                       not view.get('fetch_stage_error') and
+                       view['selected_id']==selected and view['preferred_id']==old[14502] and
+                       fingerprint()==before and pid()==old_pid)
+                if keep_active:
+                    path='/etc/podkop-tools/pending.json'
+                    legacy=dict(read(path),identity_version=2)
+                    write(path,json.dumps(legacy))
+                    stale=public()
+                    rejected=task('apply-prepared',legacy['source_hash'],check=False)
+                    task('fetch')
+                    fresh=read(path)
+                    record('version_two_pending_requires_refetch_and_retains_series',
+                           stale['pending_stale'] and not stale['pending_confirmable'] and
+                           rejected.get('error')=='pending_expired' and fresh['identity_version']==3 and
+                           fresh['series_started_at']==legacy['series_started_at'] and
+                           fingerprint()==before and pid()==old_pid)
+                pending=age_pending();incoming=ids_by_port(pending)
+                record('same_name_rotation_assigns_fresh_ids_'+case,
+                       pending['fallback_used']==(not keep_active) and
+                       (not keep_active or incoming[14501]==pending['selected_id']==selected) and
+                       len({incoming[14504],incoming[14505]}-set(old.values()))==2)
+                window()
+                if not keep_active:
+                    blocked=due_in_window(check=False);view=public()
+                    record('same_name_rotation_requires_a_live_fallback',
+                           blocked.get('error')=='fallback_not_verified' and view['pending_version']==pending['source_hash'] and
+                           view['selected_id']==selected and view['preferred_id']==old[14502] and
+                           fingerprint()==before and pid()==old_pid and main_connected(endpoint))
+                    start_exit((14501,14505))
+                    # A newly seeded router may not have a selection journal yet.
+                    dex('rm',journal)
+                state['on_sub']=state['profiles'].reverse
+                due_in_window();view=public()
+                record('same_name_reordered_refetch_applies_'+case,
+                       'on_sub' not in state and not view['pending'] and pid()!=old_pid and fingerprint()!=before and
+                       ids_by_port(read('/etc/podkop-tools/state.json'))==incoming and
+                       view['preferred_id']==view['selected_id']==(selected if keep_active else incoming[14505]) and
+                       main_connected(endpoint))
+                task('rollback')
+                restored=public()
+                record('same_name_rollback_restores_preference_and_selection_'+case,
+                       restored['preferred_id']==(old[14502] if keep_active else selected) and
+                       restored['selected_id']==selected and
+                       ids_by_port(read('/etc/podkop-tools/state.json'))==old and main_connected(endpoint))
+        finally:
+            state.pop('on_sub',None)
+            write(config_path,saved_config)
+
         selected=reset()
         backend='/usr/libexec/podkop-tools/backend.uc'
         original=dex('cat',backend).stdout
@@ -1421,29 +1504,29 @@ print(snapshot_version(reconcile(accepted.nodes, parsed.nodes, hash)));
         p=read('/etc/podkop-tools/pending.json')
         record('rotating_candidate_preserves_series_age_not_version_age',p.get('series_started_at')==series_start and p['first_seen']>=int(time.time())-10)
         window();uci('podkop_tools.main.defer_hours',6);uci('podkop_tools.main.max_defer_hours',24)
-        old_pid=pid();before=fingerprint();task('due')
+        old_pid=pid();before=fingerprint();due_in_window()
         record('rotation_under_deadline_does_not_apply_young_version',pid()==old_pid and fingerprint()==before and public()['pending'])
         for age in [25,49]:
             write('/etc/podkop-tools/change-series.json',json.dumps({'started_at':int(time.time())-age*3600}))
             saved=read('/etc/podkop-tools/state.json');saved['last_apply']=int(time.time())-90000;write_signed_state(saved)
             # Provider rotates again in the mandatory pre-apply fetch.
             change('Латвия',14504 if age==25 else 14505)
-            old_pid=pid();task('due')
+            old_pid=pid();due_in_window()
             record('daily_or_frequent_rotation_applies_fresh_revision_at_deadline_'+str(age),not public()['pending'] and public()['selected_id']==selected and pid()!=old_pid)
             change('Латвия',14505 if age==25 else 14504);task('fetch')
         write('/etc/podkop-tools/change-series.json',json.dumps({'started_at':int(time.time())-49*3600}))
         saved=read('/etc/podkop-tools/state.json');saved['last_apply']=int(time.time())-90000;write_signed_state(saved)
-        state['mode']='unavailable';before=fingerprint();old_pid=pid();task('due',check=False)
+        state['mode']='unavailable';before=fingerprint();old_pid=pid();due_in_window(check=False)
         record('deadline_never_applies_without_fresh_subscription',fingerprint()==before and pid()==old_pid and public()['apply_blocked_reason']=='subscription_unavailable_or_invalid')
-        state['mode']='valid';start_exit((14501,14503));task('due',check=False)
+        state['mode']='valid';start_exit((14501,14503));due_in_window(check=False)
         record('deadline_never_activates_unreachable_selected_endpoint',fingerprint()==before and pid()==old_pid and public()['apply_blocked_reason']=='selected_endpoint_unreachable')
-        start_exit((14501,14502,14503,14504,14505));task('due')
+        start_exit((14501,14502,14503,14504,14505));due_in_window()
         record('blocked_deadline_retries_fresh_and_recovers_apply',not public()['pending'] and public()['selected_id']==selected)
         # TTL expiration retains only the series clock, never the old endpoint data.
         change('Латвия',14505);task('fetch');age_pending(30,30)
         write('/etc/podkop-tools/change-series.json',json.dumps({'started_at':int(time.time())-30*3600}))
         saved=read('/etc/podkop-tools/state.json');saved['last_apply']=int(time.time())-90000;write_signed_state(saved)
-        change('Латвия',14502);task('due')
+        change('Латвия',14502);due_in_window()
         record('stale_pending_is_refetched_at_preserved_deadline',not public()['pending'] and next(n['outbound']['server_port'] for n in read('/etc/podkop-tools/state.json')['nodes'] if n['id']==selected)==14502)
         # A legacy r3 pending has no verification; preserve history, demand fresh data.
         change('Латвия',14504);task('fetch');p=age_pending(30,0);p.pop('verified_at',None);p.pop('series_started_at',None);p.pop('version_at',None)
@@ -1526,21 +1609,21 @@ print(snapshot_version(reconcile(accepted.nodes, parsed.nodes, hash)));
     record('application_error_separate_from_control_health_no_switch',not tests['service']['ok'] and public()['selected_id']==selected and fingerprint()==before and pid()==old_pid)
 
     selected=reset();change('Швеция',14504);task('fetch');age_pending();window()
-    change('Швеция',14505);before=fingerprint();old_pid=pid();task('due')
+    change('Швеция',14505);before=fingerprint();old_pid=pid();due_in_window()
     record('ordinary_apply_refetch_new_version_defers_again',public()['pending'] and read('/etc/podkop-tools/pending.json')['first_seen']>=int(time.time())-10 and fingerprint()==before and pid()==old_pid)
 
-    p=age_pending();state['mode']='unavailable';before=fingerprint();task('due',check=False)
+    p=age_pending();state['mode']='unavailable';before=fingerprint();due_in_window(check=False)
     record('ordinary_apply_requires_successful_fresh_fetch',fingerprint()==before and pid()==old_pid and public()['pending'])
-    age_pending(20,20);task('due',check=False)
+    age_pending(20,20);due_in_window(check=False)
     record('stale_pending_expired_without_MAIN_apply',not public()['pending'] and fingerprint()==before and pid()==old_pid)
 
     selected=reset();change('Швеция',14504);task('fetch');version=public()['pending_version'];change('Швеция',14505)
     before=fingerprint();old_pid=pid();out=task('apply',version,check=False)
     record('manual_confirmation_bound_to_exact_candidate_version',not out['ok'] and out['error']=='pending_changed' and fingerprint()==before and pid()==old_pid)
 
-    selected=reset((14501,14502,14503,14504));change('Латвия',14504);task('fetch');age_pending();window();old_pid=pid();task('due')
+    selected=reset((14501,14502,14503,14504));change('Латвия',14504);task('fetch');age_pending();window();old_pid=pid();due_in_window()
     record('fresh_unchanged_version_applies_verified_Latvia_once',not public()['pending'] and public()['selected_id']==selected and pid()!=old_pid)
-    old_pid=pid();before=fingerprint();task('check');task('due')
+    old_pid=pid();before=fingerprint();task('check');due_in_window()
     record('unchanged_fetch_no_reload_after_recovery_changes',not public()['pending'] and fingerprint()==before and pid()==old_pid)
     (LAB/'recovery-results.json').write_text(json.dumps({'passed':results,'environment':'isolated OpenWrt userspace, real VLESS endpoints and sing-box 1.14.2; no router changes'},ensure_ascii=False,indent=2)+'\n')
 

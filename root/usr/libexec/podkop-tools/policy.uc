@@ -112,6 +112,19 @@ export function rank_by_latency(nodes, metrics, penalties) {
         return a.position - b.position;
     }), item => item.node);
 };
+// A 15 s cron cadence has second-level jitter. Never count rapid reruns,
+// unknown outcomes, a different route, or a discontinuity in either clock.
+export function fast_failure(previous, key, now, mono, ok) {
+    if (ok !== false) return null;
+    let gap = mono - previous?.mono, skew = now - previous?.at - gap;
+    if (previous?.key != key || gap < 0 || gap > 90 || skew < -5 || skew > 5 ||
+        type(previous?.failures) != 'int' || previous.failures < 1 ||
+        !(previous.first_failed <= previous.at && previous.start <= previous.mono))
+        return {key, at:now, mono, start:mono, failures:1, first_failed:now, confirmed:false};
+    if (gap < 10) return previous;
+    let failures = previous.failures + 1;
+    return {...previous, at:now, mono, failures, confirmed:failures >= 3 && mono - previous.start >= 28};
+};
 export function observe(previous, key, now, ok, delay, config) {
     let timeout=config.failure_seconds ?? 120, count=config.failure_count ?? 3;
     let contiguous=previous?.key==key && now>=previous.at && now-previous.at<=90;

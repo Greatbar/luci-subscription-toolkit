@@ -80,6 +80,16 @@ health=function(node){must(['/bin/sh','-c',"uci add_list podkop.main.user_domain
 let error=null;try{apply_candidate(candidate,false);}catch(e){error=e.message;}
 print(sprintf('%J',{error,transaction:fs.stat(BASE+'/transaction.json')!=null,domain:cursor().get('podkop','main','user_domains')}));""")
  check('edit_during_apply_aborts_without_reload',out['error']=='uci_changed' and not out['transaction'] and 'during-health.example' in out['domain'] and l.pid()==oldpid)
+ # A newly saved exclusion can refer to an ID missing from the proposed list.
+ out=driver("""let st=load(BASE+'/state.json'),selected=actual_selection(st);
+let removed=filter(st.nodes,n=>n.id!=selected)[0].id;
+let candidate=plan(st.nodes,filter(st.nodes,n=>n.id!=removed),selected,hash,selected);candidate.before_selected=selected;
+health=function(node){must(['/sbin/uci','add_list','podkop_tools.main.automatic_excluded_ids='+removed],'test_failed');
+must(['/sbin/uci','commit','podkop_tools'],'test_failed');return true;};
+let error=null;try{apply_candidate(candidate,false);}catch(e){error=e.message;}
+print(sprintf('%J',{error,transaction:fs.stat(BASE+'/transaction.json')!=null}));""")
+ check('new_exclusion_during_apply_blocks_removal',out['error']=='uci_changed' and not out['transaction'] and l.pid()==oldpid)
+ l.dex('uci','delete','podkop_tools.main.automatic_excluded_ids');l.dex('uci','commit','podkop_tools')
  # Post-acceptance failure exercises the real durable rollback, including state checksums.
  out=driver("""let st=load(BASE+'/state.json'),nodes=json(sprintf('%J',st.nodes));nodes[0].name='Fail label';
 let candidate=plan(st.nodes,nodes,actual_selection(st),hash,st.selected_id);candidate.before_selected=actual_selection(st);
@@ -110,6 +120,18 @@ print(sprintf('%J',{error,transaction:fs.stat(BASE+'/transaction.json')!=null,id
  check('migration_preserves_MAIN_PID_ids',l.pid()==oldpid and 'legacy-new.example' in l.dex('uci','get','podkop.main.user_domains').stdout and [x['id'] for x in read('/etc/podkop-tools/state.json')['nodes']]==[x['id'] for x in legacy['nodes']])
  check('health_after_migration',l.task('health').get('ok') is True)
  check('due_after_migration',l.task('due').get('ok') is True)
+ # A native selector switch between seed and the first health tick must not
+ # make a disappearing live server the implicit preference.
+ l.dex('rm','-f','/etc/podkop-tools/selection.json')
+ out=driver("""let st=state_seed(),prior=st.selected_id;
+api('/proxies/main-out','PUT',{name:st.nodes[0].id==prior?'main-2-out':'main-1-out'});
+let live=actual_selection(st),nodes=filter(st.nodes,n=>n.id!=live);
+let fallback=filter(nodes,n=>n.id!=prior)[0].id;
+let candidate=plan_resolved(st.nodes,nodes,live,fallback);candidate.before_selected=live;
+apply_candidate(candidate,false);
+print(sprintf('%J',{preserved:live!=prior && selection_journal().preferred_id==prior &&
+    actual_selection(state_seed())==fallback}));""")
+ check('first_apply_keeps_seed_preference_after_native_switch',out['preserved'])
  (l.LAB/'ownership-results.json').write_text(json.dumps({'passed':passed,'environment':'isolated OpenWrt + synthetic HTTPS/DNS/VLESS'},indent=2)+'\n')
 if __name__=='__main__':
  sys.argv.append('--ownership');l.main()

@@ -115,8 +115,8 @@ function serviceMetric(test, now) {
 
 function sortScore(node, mode) {
     const test = node.test || {};
-    if (mode === 'latency' && !test.latency_stale && !test.latency_error) return metric(test.latency) ?? Infinity;
-    if (mode === 'speed' && !test.speed_stale && !test.error) {
+    if (mode === 'latency' && (!test.latency_stale || test.latency_expired)) return metric(test.latency) ?? Infinity;
+    if (mode === 'speed' && (!test.speed_stale || test.speed_expired)) {
         const value = metric(test.mbps);
         return value === null ? Infinity : -value;
     }
@@ -212,7 +212,7 @@ function policyLabel(value) {
         held_removed:'Активный сервер удалён из подписки', node_removed:'Сервер удалён из подписки'})[value] || '—';
 }
 const compatibilityReasons = {
-    ambiguous_identity: 'Сопоставление одноимённых серверов неоднозначно. Откройте «Историю изменений». Применение приостановлено.',
+    ambiguous_exclusion: 'Среди одноимённых серверов есть исключённые из автовыбора. Проверьте исключения в настройках перед обновлением.',
     generator_unavailable: 'Нет подходящего генератора Podkop',
     unsupported_main: 'Конфигурация MAIN не поддерживает эту операцию',
     unsupported_runtime: 'Рабочая конфигурация sing-box не поддерживает эту операцию',
@@ -337,6 +337,11 @@ function measurementDetail(error, curl, http) {
     if (count(http)) parts.push('HTTP ' + http);
     return parts.filter(Boolean).join(' · ');
 }
+function measurementFailure(error, http) {
+    if (error === 'unexpected_http_status' && count(http)) return 'HTTP ' + http;
+    return ({transfer_timeout:'Тайм-аут', tls_failed:'Сбой TLS', dns_failed:'Сбой DNS',
+        connect_failed:'Нет соединения'})[error] || 'Замер не удался';
+}
 function diagnosticError(code) {
     if (Object.hasOwn(subscriptionErrors, code)) return subscriptionErrors[code];
     if (Object.hasOwn(compatibilityReasons, code)) return compatibilityReasons[code];
@@ -350,6 +355,10 @@ function finishMessage(receipt) {
         ['Пропущено', receipt.skipped], ['Не запущено', receipt.remaining]]
         .filter(([, value]) => count(value) !== null)
         .map(([label, value]) => label + ': ' + value);
+    const measurements = [receipt.successful, receipt.failed, receipt.skipped, receipt.remaining];
+    const total = measurements.every(v => Number.isSafeInteger(v) && v >= 0)
+        ? measurements.reduce((sum, v) => sum + v, 0) : 0;
+    if (total > receipt.total) counters.unshift('Всего замеров ' + total);
     return message + (counters.length ? '. ' + counters.join(' · ') : '');
 }
 
@@ -520,7 +529,7 @@ function diagnosticReport(s, resources) {
         'validation_failed','generation_failed','generation_timeout','apply_rolled_back','rollback_failed','state_write_failed'];
     const code = value => !value ? null : errors.includes(value) ? value : 'other';
     return {
-        toolkit: '0.8.3-r2', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
+        toolkit: '0.8.5-r2', openwrt: version(versions.openwrt), podkop: version(versions.podkop), sing_box: version(versions.sing_box),
         enabled: flag(s.enabled), compatible: flag(s.compatible), servers: s.nodes?.length || 0,
         control_ok: flag(s.control?.ok), delay_ms: metric(s.control?.delay), failures: count(s.control?.failures),
         fetch_error: code(s.fetch_error), fetch_stage_error: code(s.fetch_stage_error), apply_error: code(s.last_apply_error),
@@ -566,7 +575,34 @@ function describeChanges(row) {
     const groups = [['Добавлены', row.added], ['Удалены', row.removed], ['Изменены', row.changed]];
     const fields = groups.filter(([, items]) => items?.length).map(([label, items]) =>
         E('p', {}, [E('strong', {}, [label + ' (' + items.length + ') ']), items.join(', ')]));
+    if (Number.isSafeInteger(row.preferred_removed) && row.preferred_removed > 0)
+        fields.unshift(E('strong', {}, ['Предпочтительный сервер №' + row.preferred_removed +
+            ' исчезнет из списка. Его место займёт проверенный активный сервер.']));
     return fields.length ? fields : [E('p', {}, 'Состав серверов не изменился.')];
+}
+
+function outageDetails(row, names) {
+    const reason = {
+        vpn: 'С роутера контроль прошёл, через VPN — нет',
+        wan: 'Интерфейс WAN отключён',
+        dns: 'Не удалось разрешить имя контрольного сайта',
+        control: 'Контрольный сайт не прошёл проверку и с роутера',
+        unknown: 'Причина не определена'
+    }[row.reason];
+    const status = (value, yes, no) => value === true ? yes : value === false ? no : 'Нет данных';
+    const outcome = row.ended_at ? (row.switched ? 'Сервер сменился' : 'Связь восстановилась') +
+        ' через ' + (row.ended_at - row.first_failed) + ' с' : 'Нет данных о восстановлении';
+    return E('details', {}, [
+        E('summary', {}, [timestamp(row.first_failed, true) + ' · ' + (names.get(row.id) || 'Сервер вне списка') + ' · ' + reason]),
+        E('p', {}, [outcome]),
+        detailFields([
+            ['Первая ошибка', timestamp(row.first_failed)], ['Отказ подтверждён', timestamp(row.at)],
+            ['WAN', status(row.wan, 'Подключён', 'Отключён')],
+            ['DNS', status(row.dns, 'Имя разрешено', 'Ошибка')],
+            ['HTTPS с роутера', row.http_status ? 'HTTP ' + row.http_status : status(row.direct, 'Успешно', 'Ошибка')],
+            ['HTTPS через VPN', status(row.vpn, 'Успешно', 'Ошибка')]
+        ])
+    ]);
 }
 
 function showJournal(view, data) {
@@ -581,9 +617,8 @@ function showJournal(view, data) {
             ...(data.preview ? [E('h4', {}, 'До применения подписки'),
                 ...(data.preview.held_removed ? [E('strong', {}, 'Активный сервер будет удалён из подписки. Пауза завершится.')] : []),
                 ...describeChanges(data.preview)] : []),
-            ...(data.conflict ? [E('h4', {}, 'Сопоставление одноимённых серверов неоднозначно'),
-                E('p', {}, 'Список не применён. Для сравнения спорные профили показаны как удалённые и добавленные.'),
-                ...describeChanges(data.conflict)] : []),
+            E('h4', {}, 'Обрывы'), ...(data.outages?.length ?
+                data.outages.map(row => outageDetails(row, names)) : [E('p', {}, 'Подтверждённых отказов пока нет.')]),
             E('h4', {}, 'Переключения'), transitions.length ? E('ul', {}, transitions) : E('p', {}, 'Переключений пока нет.'),
             E('h4', {}, 'Применённые подписки'), ...(changes.length ? changes : [E('p', {}, 'Записей пока нет.')]),
             E('p', {}, 'Здесь показаны последние события с момента запуска роутера.')
@@ -650,7 +685,8 @@ function siteStatus(result) {
     }
     if (result.http_status >= 400) return ['warning', 'HTTP ' + result.http_status];
     const ms = metric(result.delay_ms);
-    return [result.http_status >= 300 ? 'warning' : 'success', ms === null ? 'HTTP ' + result.http_status : number(ms) + ' мс'];
+    const warning = result.http_status >= 300 || result.retry_error;
+    return [warning ? 'warning' : 'success', ms === null ? 'HTTP ' + result.http_status : number(ms) + ' мс'];
 }
 
 function onDialogBackdrop(event) {
@@ -659,10 +695,38 @@ function onDialogBackdrop(event) {
     return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
 }
 
+// Let the browser pan and zoom. Only a click after a short, uninterrupted
+// gesture on the same row may open it. Keyboard clicks come from the title.
+function serverInteractions(open) {
+    let press;
+    const onControl = target => target.closest('.stk-mark, .stk-server-actions');
+    const moved = event => {
+        if (press && (event.pointerId !== press.id ||
+            Math.hypot(event.clientX - press.x, event.clientY - press.y) > 8)) press = null;
+    };
+    return {
+        pointerdown:event => {
+            press = event.isPrimary && event.button === 0 && !onControl(event.target)
+                ? { row:event.currentTarget, id:event.pointerId, x:event.clientX, y:event.clientY, top:window.scrollY } : null;
+        },
+        pointermove:moved,
+        pointerup:moved,
+        pointercancel:() => { press = null; },
+        click:event => {
+            const start = press;
+            press = null;
+            if (event.detail === 0) {
+                if (!event.target.matches('.stk-open-server')) return;
+            } else if (start?.row !== event.currentTarget || start.top !== window.scrollY ||
+                onControl(event.target) || !window.getSelection().isCollapsed) return;
+            return open(event.currentTarget.dataset.server);
+        }
+    };
+}
+
 function serverIcon(kind) {
     const paths = {
         close:'M6 6l12 12M6 18 18 6',
-        down:'M6 9l6 6 6-6',
         pencil:'M4 16 16.5 3.5a2.83 2.83 0 0 1 4 4L8 20l-5 1Z M14.5 5.5l4 4',
         check:'M5 12l4.5 4.5L19 7',
         latency:'M2 12h5l3-8 4 16 3-8h5',
@@ -746,17 +810,27 @@ function showSiteResults(results) {
             r.error === 'recovery_required' ? diagnosticError(r.error) : 'Не удалось получить ответ роутера.') :
             r.error === 'dns_failed' || blocked ? 'Не проверялся' : r.error ? diagnosticError(r.error) : null;
         const delay = metric(r.delay_ms);
-        const info = [code ? 'HTTP ' + code : null, delay === null ? null : number(delay) + ' мс', issue].filter(Boolean);
+        const timing = delay === null ? null : (code >= 400 ? 'ответ с ошибкой за ' :
+            r.samples > 1 ? 'медиана ' : '') + number(delay) + ' мс';
+        const info = [code ? 'HTTP ' + code : null, timing, issue].filter(Boolean);
+        const samples = [];
+        if (r.attempts > 1) {
+            samples.push('Успешных замеров ' + r.samples + ' из ' + r.attempts);
+            if (r.samples > 1 && metric(r.min_ms) !== null && metric(r.max_ms) !== null)
+                samples.push(number(r.min_ms) + '–' + number(r.max_ms) + ' мс');
+            if (r.retry_error && r.retry_error !== r.error) samples.push(diagnosticError(r.retry_error));
+        }
         return E('section', {}, [
             E('strong', {}, [name, ...(r.at ? [' · ' + timestamp(r.at)] : [])]),
             E('div', {}, [blocked ? 'Локальный или служебный IPv4' : dns[r.dns] || '',
                 r.dns ? ' · HTTPS · ' : '', info.join(' · ') || 'Нет ответа']),
+            ...(samples.length ? [E('div', {}, [samples.join(' · ')])] : []),
             ...(!r.error && code >= 300 ? [E('div', {}, code >= 400
                 ? 'Сайт отклонил запрос HEAD или вернул ошибку.' : 'Сайт предложил перенаправление. Переход не выполнялся.')] : [])
         ]);
     });
     showReport('Проверка сайтов', [
-        E('p', {}, 'Время до начала ответа HTTPS с роутера после запроса DNS. В браузере с собственным DNS или VPN результат может отличаться.'),
+        E('p', {}, 'Время до первого байта HTTPS после запроса DNS. До трёх попыток на сайт. В браузере с собственным DNS или VPN результат может отличаться.'),
         ...checks
     ], 'stk-site-report');
 }
@@ -1455,6 +1529,8 @@ return view.extend({
                 'Ошибки увеличивают расчётное время максимум на 50 %. При достаточной истории за сутки и неделю учитываем оба периода поровну. Пороги и перепроверка сохраняются.')] : []),
             ...(quarantine ? [E('p', {}, 'После 3 неудачных контрольных проб HTTPS подряд за 6 ч профиль попадает в карантин на 6 ч. ' +
                 'При повторах срок растёт до 12 и 24 ч. Плановый выбор пропускает такие серверы. Ручной выбор, мониторинг и аварийное восстановление доступны.')] : []),
+            ...(stability || quarantine || this.state.policy?.fast_recovery ? [E('p', {},
+                'После подтверждённого обрыва роутер минимум час не возвращается на этот сервер автоматически. При аварии он доступен, если другие резервы не помогли.')] : []),
             E('p', {}, 'Через 15 минут после плановой смены сервера роутер оценивает связь по контрольным пробам HTTPS. ' +
                 (verify ? 'В окне автовыбора возможен один возврат после перепроверки обоих серверов.' : 'Автовозврат выключен.')),
             E('p', {}, 'При переключении могут измениться внешний IP и страна. Восстановление связи, возврат, переключение при высокой задержке и обновление подписки настраиваются отдельно.'),
@@ -1602,7 +1678,7 @@ return view.extend({
         if (test.latency_stale && (test.latency_at || test.latency != null))
             return test.latency_expired && metric(test.latency) !== null ? number(test.latency) + ' мс (устарела)' : 'Устарела';
         if (test.latency != null) return latencyBadge(test.latency);
-        return test.latency_error ? 'Замер не удался' : '—';
+        return test.latency_error ? measurementFailure(test.latency_error, test.latency_http_status) : '—';
     },
     checkVia: async function(id, site, applied) {
         if (this.inspector?.id !== id || !this.canWrite || this.localBusy || this.running || this.state.busy || capabilityBlocked(this.state, 'measurement') ||
@@ -2125,7 +2201,10 @@ return view.extend({
         const report = s.import_summary;
         const pending = s.pending && !s.pending_stale && count(s.pending_count) > 0;
         const prepared = !subscription && !report?.blocked && (s.pending || !s.fetch_stage_error);
+        const scheduled = pending && Number.isInteger(s.pending_window_hour) && !s.fetch_error &&
+            !s.last_apply_error && !capabilityBlocked(s, 'apply');
         const status = report?.blocked ? 'Импорт остановлен' : s.pending_stale ? 'Версия подписки устарела' :
+            scheduled ? 'Автообновление с ' + String(s.pending_window_hour).padStart(2, '0') + ':00 по времени роутера' :
             s.pending ? 'Ожидает применения' : s.fetch_error ? 'Ошибка загрузки' :
             s.fetch_stage_error ? 'Ошибка подготовки' : s.last_success ? 'Нет изменений' : 'Ещё не проверена';
         const note = report?.blocked ? timestamp(report.at, true) : prepared && s.fetch_error ? diagnosticError(s.fetch_error) :
@@ -2135,7 +2214,9 @@ return view.extend({
         if (control?.ok === false) warnings.push('Нет ответа по HTTPS');
         else if (control && control.ok == null) warnings.push('Нет данных о связи по HTTPS');
         if (control?.failures > 0) warnings.push('Неудачные пробы · ' + control.failures);
-        if (s.recovery?.stage && policyLabel(s.recovery.stage) !== '—') warnings.push(policyLabel(s.recovery.stage));
+        if (s.recovery?.fast && s.recovery.stage === 'fetch' && !s.subscription_progress)
+            warnings.push('Поиск рабочего резерва');
+        else if (s.recovery?.stage && policyLabel(s.recovery.stage) !== '—') warnings.push(policyLabel(s.recovery.stage));
         if (!subscription && s.fetch_error && !prepared) warnings.push(diagnosticError(s.fetch_error));
         const apply = s.last_apply_error;
         if (!subscription && apply && apply !== s.fetch_stage_error && apply !== 'pending_changed' && apply !== 'pending_expired')
@@ -2309,12 +2390,12 @@ return view.extend({
         const now = Math.floor(Date.now() / 1000);
         const metrics = (n, card = false) => {
             const t = n.test || {};
-            let speed = metric(t.mbps) === null ? (t.error ? 'Замер не удался' : '—') :
+            let speed = metric(t.mbps) === null ? (t.error ? measurementFailure(t.error, t.http_status) : '—') :
                 number(t.mbps) + ' Мбит/с' + (t.short_sample ? ' (короткая выборка)' : '');
             if (t.speed_stale && (t.at || t.mbps != null)) speed = t.speed_expired && t.mbps != null ? speed + ' (устарело)' : 'Устарела';
             const speedIssue = this.currentFailures(n.id, t).speed?.error;
             if (speedIssue === 'speed_unreachable')
-                speed = 'Пропущен, обе проверки соединения не удались' + (t.mbps != null && !t.speed_stale ? '. Ранее ' + speed : '');
+                speed = 'Пропущен, обе проверки соединения не удались' + (t.mbps != null && (!t.speed_stale || t.speed_expired) ? '. Ранее ' + speed : '');
             else if (speedIssue === 'speed_cooldown' && !t.speed_stale)
                 speed = t.mbps != null ? 'Пропущен, ранее ' + speed : 'Пропущен';
             const age = (value, when, summary, units) => {
@@ -2349,6 +2430,7 @@ return view.extend({
                 ])))
             ]);
         };
+        const interactions = serverInteractions(id => this.openServer(id));
         const serverCard = n => {
             const name = labelFor(n), mark = this.marks.get(n.id);
             const { values, sharedAge } = metrics(n, !this.compact);
@@ -2378,28 +2460,29 @@ return view.extend({
                         () => this.operation('select', n.id), unavailable('switch'))]),
                 button('Проверить', () => this.startTests([n.id], this.selectedTests()), unavailable('measurement') || !this.selectedTests().length)
             ]);
-            const details = E('button', { type:'button', 'class':'stk-open-server', 'aria-haspopup':'dialog',
-                click:() => this.openServer(n.id) }, ['Подробности', serverIcon('down')]);
+            const title = E('button', { type:'button', 'class':'stk-open-server', 'aria-haspopup':'dialog' }, [name]);
             const badges = roles.length ? [E('p', { 'class': 'stk-server-role' }, roles.join(' · '))] : [];
-            const activeClass = n.selected ? ' stk-server-active' : '';
-            if (this.compact) return E('tr', { 'class': 'stk-server' + activeClass, 'data-server': n.id }, [
-                E('td', {}, [controls, E('strong', {}, [name]), ...badges, details]),
+            const row = { ...interactions, 'data-server':n.id, 'class':(this.compact ? '' : 'stk-card ') +
+                'stk-server' + (n.selected ? ' stk-server-active' : '') };
+            if (this.compact) return E('tr', row, [
+                E('td', {}, [controls, E('strong', {}, [title]), ...badges]),
                 ...values.map((v, i) => E('td', { 'data-title': titles[i] }, v)), E('td', {}, [actions])
             ]);
-            return E('article', { 'class': 'stk-card stk-server' + activeClass, 'data-server': n.id }, [
-                E(grouped ? 'h5' : 'h4', {}, [name]), controls, ...badges,
+            return E('article', row, [
+                E(grouped ? 'h5' : 'h4', {}, [title]), controls, ...badges,
                 E('dl', { 'class': 'stk-metrics' }, cardTitles.map((title, i) => E('div', {}, [E('dt', {}, [title]), E('dd', {}, values[i])]))),
                 ...(sharedAge ? [E('small', { 'class':'stk-when' }, ['Успех · ' + sharedAge])] : []),
-                actions, details
+                actions
             ]);
         };
+        const byMetric = this.sortMode !== 'subscription';
+        const pinned = this.pin && !byMetric;
         const score = node => this.sortSnapshot?.get(node.id) ?? sortScore(node, this.sortMode);
         const serverGrid = servers => {
-            const ordered = servers.filter(n => visible.has(n.id) || (this.pin && n.selected));
+            const ordered = servers.filter(n => visible.has(n.id) || (pinned && n.selected));
             if (!ordered.length) return null;
-            ordered.sort((a, b) => (this.pin && Number(!!b.selected) - Number(!!a.selected)) ||
-                Number(quarantined(a, now)) - Number(quarantined(b, now)) ||
-                (this.sortMode === 'subscription' ? 0 : score(a) - score(b)));
+            ordered.sort((a, b) => byMetric ? score(a) - score(b) : (pinned && Number(!!b.selected) - Number(!!a.selected)) ||
+                Number(quarantined(a, now)) - Number(quarantined(b, now)));
             if (this.compact) return E('table', { 'class': 'stk-list stk-servers' }, [
                 E('thead', {}, [E('tr', {}, ['Сервер', ...titles, 'Действия'].map(t => E('th', { scope: 'col' }, [t])))]),
                 E('tbody', {}, ordered.map(serverCard))
@@ -2407,7 +2490,8 @@ return view.extend({
             return E('div', { 'class': 'stk-grid stk-servers' }, ordered.map(serverCard));
         };
         const serverSections = () => {
-            if (active && this.pin) sections.sort(([a], [b]) =>
+            if (byMetric) return E('div', {}, [serverGrid(nodes)].filter(Boolean));
+            if (active && pinned) sections.sort(([a], [b]) =>
                 Number(b === sourceGroup(active)) - Number(a === sourceGroup(active)));
             return E('div', {}, sections.map(([group, servers]) => {
                 const grid = serverGrid(servers);
@@ -2460,7 +2544,7 @@ return view.extend({
                 f.availability || '', value => setFilter('availability', value)),
             E('label', {}, [E('input', { id: 'stk-favorites', type: 'checkbox', checked: f.favorite ? true : null,
                 change: event => setFilter('favorite', event.target.checked) }), 'Избранное']),
-            E('label', {}, [E('input', { id: 'stk-pin', type: 'checkbox', checked: this.pin ? true : null,
+            E('label', {}, [E('input', { id: 'stk-pin', type: 'checkbox', checked: pinned || null, disabled: byMetric || null,
                 change: event => { this.pin = event.target.checked; this.redraw(); } }), 'Активный первым']),
             ...(s.policy?.quarantine_enabled || f.hideQuarantine || nodes.some(n => quarantined(n, now))
                 ? [E('label', {}, [E('input', { id:'stk-hide-quarantine', type:'checkbox', checked:f.hideQuarantine || null,
@@ -2664,14 +2748,14 @@ return view.extend({
                 .stk-dashboard .stk-detail-fields dt, .stk-dashboard .stk-detail-fields dd { margin: 0; }
                 .stk-dashboard .stk-detail-fields dt { font-weight: normal; }
                 .stk-dashboard .stk-detail-fields dd { text-align: right; }
+                .stk-dashboard .stk-server { cursor: pointer; }
                 .stk-dashboard .stk-open-server {
-                    display: flex; width: 100%; gap: .35rem; align-items: center; justify-content: center;
-                    background: none; border: 0; padding: 5px 0; margin: 4px 0 -6px;
-                    font: inherit; color: inherit; cursor: pointer; min-height: 32px;
+                    background: none; border: 0; padding: 0; margin: 0; max-width: 100%; white-space: normal;
+                    font: inherit; color: inherit; cursor: pointer; text-align: start; overflow-wrap: anywhere;
                 }
-                .stk-dashboard .stk-list .stk-open-server { justify-content: start; width: auto; margin: 2px 0 0; }
-                .stk-open-server svg { width: 15px; height: 15px; transform: rotate(-90deg); }
-                .stk-open-server:hover { text-decoration: underline; }
+                @media (hover: hover) {
+                    .stk-dashboard .stk-server:hover .stk-open-server { text-decoration: underline; }
+                }
                 .stk-server-dialog {
                     --panel-bg: #fff; --ink: #223330; --subtle: #5b6969; --accent: #126d60;
                     --rule: #dce5e3; --hint: #edf5f3; --issue: #a63e23; --gutter: clamp(14px, 4vw, 24px);

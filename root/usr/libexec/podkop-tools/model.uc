@@ -345,8 +345,8 @@ function merge_subscriptions(downloads) {
     return { nodes, skipped, reports };
 }
 
-function matched_ids(previous, incoming, legacy_primary_source_key, preview) {
-    let assigned = {}, consumed = {}, profiles = {};
+function reconcile(previous, incoming, hash, legacy_primary_source_key, excluded_ids) {
+    let assigned = {}, consumed = {}, profiles = {}, replacements = {};
     for (let old in previous) {
         let key = canonical(normalized_outbound(old.outbound));
         push(profiles[key] ??= [], old);
@@ -360,25 +360,26 @@ function matched_ids(previous, incoming, legacy_primary_source_key, preview) {
         if (assigned[i]) continue;
         let current = incoming[i];
         let same_name = n => n.outbound.type == current.outbound.type && trim(n.name) == trim(current.name);
-        let remaining = filter(incoming, (n, j) => !assigned[j] && n.source_key == current.source_key && same_name(n));
-        let available = filter(previous, old => !consumed[old.id] && same_name(old));
-        let matches = filter(available, old => old.source_key == current.source_key);
-        if (!length(matches) && legacy_primary_source_key && current.source_key == legacy_primary_source_key)
-            matches = filter(available, old => !old.source_key);
-        if (length(matches) == 1 && length(remaining) == 1) { assigned[i] = matches[0].id; consumed[matches[0].id] = true; }
-        else if (length(matches) && !preview) die('ambiguous_identity');
+        // Count the whole group. An emergency insert may already have matched
+        // one of two new namesakes, leaving a misleading one-to-one remainder.
+        let group = filter(incoming, n => n.source_key == current.source_key && same_name(n));
+        let prior = filter(previous, old => old.source_key == current.source_key && same_name(old));
+        if (!length(prior) && legacy_primary_source_key && current.source_key == legacy_primary_source_key)
+            prior = filter(previous, old => !old.source_key && same_name(old));
+        let matches = filter(prior, old => !consumed[old.id]);
+        if (length(matches) && length(prior) == 1 && length(group) == 1) {
+            assigned[i] = matches[0].id;
+            consumed[matches[0].id] = true;
+        }
+        else if (length(matches)) {
+            // A name shared by several remaining connections cannot carry identity.
+            // Never silently remove a user's explicit automatic-selection exclusion.
+            let displaced = sort(map(matches, old => old.id));
+            for (let id in displaced)
+                if (index(excluded_ids ?? [], id) >= 0) die('ambiguous_exclusion');
+            replacements[i] = displaced;
+        }
     }
-    return assigned;
-}
-
-// Unmatched preview rows use deliberately invalid IDs. Only the name delta leaves the backend.
-export function preview_nodes(previous, incoming, legacy_primary_source_key) {
-    let ids = matched_ids(previous, incoming, legacy_primary_source_key, true);
-    return map(incoming, (n, i) => ({ ...n, id: ids[i] ?? ('preview-' + i) }));
-};
-
-function reconcile(previous, incoming, hash, legacy_primary_source_key) {
-    let assigned = matched_ids(previous, incoming, legacy_primary_source_key, false);
     // An old ID may be the hash of an address its owner has since rotated away from.
     // Reserve it even if that owner is absent, so reusing the address cannot adopt its selection.
     let reserved = {};
@@ -390,6 +391,7 @@ function reconcile(previous, incoming, hash, legacy_primary_source_key) {
             // after its former owner has disappeared from the accepted snapshot.
             let signature = n.source_key ? canonical(['subscription_source', n.source_key, normalized_outbound(n.outbound)]) :
                 canonical(n.outbound);
+            if (replacements[i]) signature = canonical(['replacement', replacements[i], signature]);
             let retry = 0;
             id = hash(signature);
             while (reserved[id]) id = hash(canonical(['subscription_node', signature, ++retry]));
@@ -399,8 +401,9 @@ function reconcile(previous, incoming, hash, legacy_primary_source_key) {
     });
 }
 
-function plan(previous, incoming, selected, hash, fallback, legacy_primary_source_key) {
-    let nodes = reconcile(previous, incoming, hash, legacy_primary_source_key);
+// An emergency replacement combines accepted nodes with one already verified
+// pending identity. Its peers from the full provider response are absent.
+export function plan_resolved(previous, nodes, selected, fallback) {
     let by_id = {}, old = {}, current = {}, old_names = {}, names = {}, old_sources = {}, sources = {};
     for (let n in previous) {
         old[n.id] = normalized_outbound(n.outbound);
@@ -427,6 +430,11 @@ function plan(previous, incoming, selected, hash, fallback, legacy_primary_sourc
     return { nodes: map(order, id => by_id[id]), selected_id: chosen, selected_tag: sprintf('main-%d-out', position + 1),
         runtime_changed: canonical(old) != canonical(current), labels_changed: canonical(old_names) != canonical(names),
         sources_changed: canonical(old_sources) != canonical(sources), fallback_used: selected != chosen };
+};
+
+function plan(previous, incoming, selected, hash, fallback, legacy_primary_source_key, excluded_ids) {
+    let nodes = reconcile(previous, incoming, hash, legacy_primary_source_key, excluded_ids);
+    return plan_resolved(previous, nodes, selected, fallback);
 }
 
 function render_proxy_uri(node, legacy_sni) {

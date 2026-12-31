@@ -14,8 +14,8 @@ const fs = require('node:fs');
  page.on('response',response=>{
    if(!response.ok())return;
    const path=new URL(response.url()).pathname;
-   if(path.endsWith('/view/podkop-tools/servers-v35.js'))serversModuleLoaded=true;
-   if(path.endsWith('/view/podkop-tools/settings-v11.js'))settingsModuleLoaded=true;
+   if(path.endsWith('/view/podkop-tools/servers-v39.js'))serversModuleLoaded=true;
+   if(path.endsWith('/view/podkop-tools/settings-v12.js'))settingsModuleLoaded=true;
  });
  page.on('request',r=>{
    if(!r.url().includes('/ubus'))return;
@@ -41,7 +41,7 @@ const fs = require('node:fs');
  const baseline=await read();assert.equal(baseline.nodes.length,11);assert.equal(baseline.nodes.find(n=>n.selected).name,'Латвия');
  const cards=page.locator('.stk-server'), firstCard=cards.first();
  const info=page.locator('dialog.stk-server-dialog[open]');
- const trigger=card=>card.getByRole('button',{name:'Подробности',exact:true});
+ const trigger=card=>card.locator('button.stk-open-server[aria-haspopup="dialog"]');
  const positions=()=>cards.evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().top+scrollY));
  const focused=locator=>locator.evaluate(el=>el===document.activeElement);
  const openInfo=async card=>{
@@ -126,6 +126,42 @@ const fs = require('node:fs');
  assert.ok(await cards.nth(1).evaluate(el=>el.offsetTop)>await firstCard.evaluate(el=>el.offsetTop),'mobile stacks cards');
  assert.deepEqual(await firstCard.locator('.stk-metrics dt').allTextContents(),['Задержка','Скорость']);
  assert.doesNotMatch(await firstCard.innerText(),/Telegram Web/);
+ assert.equal(await firstCard.getByRole('button',{name:'Латвия',exact:true}).count(),1);
+ assert.equal(await cards.getByText('Подробности',{exact:true}).count(),0);
+ const touch=await page.context().newCDPSession(page);
+ const metric=firstCard.locator('.stk-metrics dd').first();
+ const swipe=async start=>{
+   await firstCard.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+   const before=await page.evaluate(()=>scrollY);
+   const {x,y,width,height}=await start.boundingBox();
+   const send=(type,dy)=>touch.send('Input.dispatchTouchEvent',{type,
+     touchPoints:type==='touchEnd'?[]:[{x:Math.round(x+width/2),y:Math.round(y+height/2)-dy}]
+   });
+   await send('touchStart',0);
+   for(let dy=20;dy<=160;dy+=20)await send('touchMove',dy);
+   // Finish the drag with the finger still to avoid a momentum scroll during the next tap.
+   await page.waitForFunction(pos=>scrollY>pos+60,before,{timeout:3000});
+   await page.waitForTimeout(100);
+   await send('touchEnd');
+   assert.equal(await info.count(),0,'scrolling over the card must not open it');
+ };
+ await swipe(metric);
+ await swipe(firstCard.locator('.stk-pick'));
+ await touch.detach();
+ assert.equal(await page.locator('.stk-pick:checked').count(),0);
+ await metric.tap();
+ await info.waitFor();
+ assert.equal(await info.locator('h3').innerText(),'Латвия');
+ await closeInfo(firstCard);
+ // A drag returning to its origin can still generate a native click.
+ const point=await metric.boundingBox();
+ await page.mouse.move(point.x+2,point.y+2);
+ await page.mouse.down();
+ await page.mouse.move(point.x-36,point.y+2);
+ await page.mouse.move(point.x+2,point.y+2);
+ await page.mouse.up();
+ assert.equal(await info.count(),0,'dragging must not open the card');
+ console.log('PASS mobile cards: native scroll over metrics and checkbox, single tap for details');
  await page.evaluate(()=>window.scrollTo(0,0));
  await page.screenshot({path:dir+'/servers-mobile.png'});
  assert.ok(await firstCard.evaluate(el=>el.getBoundingClientRect().top<innerHeight),'first server visible on mobile');
@@ -167,6 +203,7 @@ const fs = require('node:fs');
  await modal.getByText('Переключения',{exact:true}).waitFor();
  await action('Закрыть').click();
  await firstCard.locator('.stk-star').click();
+ assert.equal(await info.count(),0);
  assert.ok(await page.locator('#stk-favorites').isHidden());
  assert.ok(await page.locator('#stk-search').isVisible());
  await page.locator('#stk-filter-toggle').click();
@@ -202,6 +239,7 @@ const fs = require('node:fs');
  await page.locator('#stk-search').fill('');
  assert.ok(await action('Сбросить фильтры').isHidden());
  await page.locator('.stk-pick').nth(0).check();
+ assert.equal(await info.count(),0);
  assert.ok(await measureGroup.isVisible(),'checking a server opens group measurements');
  await page.locator('.stk-pick').nth(1).check();
  await page.locator('.stk-compare').waitFor();
@@ -242,7 +280,7 @@ const fs = require('node:fs');
  await modal.getByText('Предпросмотр обезличенного отчёта').click();
  const preview=await modal.locator('pre').innerText();
  assert.equal(JSON.parse(preview).servers,11);
- assert.equal(JSON.parse(preview).toolkit,'0.8.3-r2');
+ assert.equal(JSON.parse(preview).toolkit,'0.8.5-r2');
  assert.ok(!preview.includes(baseline.selected_id)&&!preview.includes('Латвия')&&!preview.includes('Только в браузере'));
  const [download]=await Promise.all([page.waitForEvent('download'),action('Скачать JSON').click()]);
  assert.deepEqual(JSON.parse(fs.readFileSync(await download.path(),'utf8')),JSON.parse(preview));
@@ -282,7 +320,10 @@ const fs = require('node:fs');
  await page.waitForFunction(()=>document.activeElement?.textContent==='Проверить' &&
    document.activeElement.closest('.stk-server')===document.querySelector('.stk-server'));
  await page.keyboard.press('Tab');
- assert.ok(await focused(trigger(firstCard)));
+ assert.ok(await focused(trigger(cards.nth(1))),'next card starts with its server name');
+ await page.keyboard.press('Enter');
+ await info.waitFor();
+ await closeInfo(cards.nth(1),true);
  assert.ok(methods.includes('batch'));
  let actual=await read();assert.equal(actual.selected_id,baseline.selected_id);
  assert.ok(actual.nodes[0].test.latency_at);assert.ok(actual.nodes[0].test.service.at);
@@ -303,7 +344,12 @@ const fs = require('node:fs');
  assert.deepEqual(Object.keys(actual.batch.latency).sort(),baseline.nodes.map(n=>n.id).sort());
  // The baseline driver has shut down its HTTPS endpoint and VLESS listeners.
  assert.ok(Object.values(actual.batch.latency).every(value=>value===null));
- assert.equal(await page.locator('.stk-server > .stk-metrics').getByText('Замер не удался',{exact:true}).count(),11);
+ for (const n of actual.nodes) {
+   const error=n.test.latency_error;
+   assert.ok(error,'unreachable endpoint has a latency error');
+   const label={transfer_timeout:'Тайм-аут',tls_failed:'Сбой TLS',dns_failed:'Сбой DNS',connect_failed:'Нет соединения'}[error] || 'Замер не удался';
+   assert.equal((await page.locator('[data-server="'+n.id+'"] .stk-metrics dd').first().innerText()).split('\n')[0],label);
+ }
  await action('Повторить неудачные замеры').click();
  await modal.getByText('Повторить неудачные замеры?',{exact:true}).waitFor();
  await modal.getByText('Задержка · серверов 11',{exact:true}).waitFor();
@@ -351,11 +397,14 @@ const fs = require('node:fs');
        requestsBySite.push(key);
        const failed=key==='discord';
        replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,site:key,at:1700000000,dns:'fakeip',
+         ...(key==='youtube'?{attempts:3,samples:3,min_ms:121,max_ms:720}:{}),
          http_status:failed?null:key==='chatgpt'?403:200,error:failed?'transfer_timeout':null,
          delay_ms:failed?null:[142,221,167,235,65,1128,0][sites.indexOf(key)]}]});
      } else if(kind==='history') {
        replies.push({jsonrpc:'2.0',id:item.id,result:[0,{ok:true,preview_version:fixture.pending_version,
-         preview:{added:['Новый профиль'],removed:['Старый профиль'],changed:[]}}]});
+         outages:[{id:fixture.nodes[0].id,first_failed:1700000000,at:1700000030,ended_at:1700000036,
+                   switched:true,wan:true,dns:true,direct:true,vpn:false,reason:'vpn',http_status:204}],
+         preview:{added:['Новый профиль'],removed:['Старый профиль'],changed:[],preferred_removed:3}}]});
      } else if(kind==='progress') {
        const batch=fixture.batch?.token===params.token?fixture.batch:null;
        replies.push({jsonrpc:'2.0',id:item.id,result:[0,{batch}]});
@@ -512,6 +561,12 @@ const fs = require('node:fs');
  assert.ok(await modal.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'decision history fits mobile');
  await action('Закрыть').click();
  assert.ok(await action('Почему выбран?').evaluate(el=>document.activeElement===el));
+ await action('История изменений').click();
+ await modal.locator('summary').filter({hasText:'С роутера контроль прошёл'}).click();
+ assert.match(await modal.innerText(),/Сервер сменился через 36 с.*DNS.*Имя разрешено.*HTTP 204.*HTTPS через VPN.*Ошибка/s);
+ assert.ok(await modal.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'outage report fits mobile');
+ await page.screenshot({path:dir+'/outage-mobile.png',animations:'disabled'});
+ await action('Закрыть').click();
  assert.match(await page.locator('.stk-current').innerText(),/HTTPS за 7 дней · 83,33 %/);
  let sendStats;
  waitStats=new Promise(resolve=>{sendStats=resolve;});
@@ -625,6 +680,7 @@ const fs = require('node:fs');
  }
  await action('Подробности проверки сайтов').click();
  assert.match(await modal.innerText(),/Ответ Podkop.*HTTP 200.*142 мс/);
+ assert.match(await modal.innerText(),/Успешных замеров 3 из 3.*121–720 мс/);
  assert.match(await modal.innerText(),/HTTP 403.*235 мс/);
  assert.ok(await modal.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
  await action('Закрыть').click();
@@ -632,9 +688,11 @@ const fs = require('node:fs');
  console.log('PASS report details, decision, comparison and site diagnostics without switching');
  const error=page.getByRole('status').filter({hasText:'Нет ответа по HTTPS'});
  assert.ok(await error.isHidden());
+ fixture.recovery={fast:true,stage:'fetch'};
  fixture.control={ok:false,at:Math.floor(Date.now()/1000),failures:2};
  await error.waitFor();
  assert.match(await error.innerText(),/Неудачные пробы · 2/);
+ assert.match(await error.innerText(),/Поиск рабочего резерва/);
  assert.equal(await page.locator('.stk-connected').count(),0);
  await page.setViewportSize({width:997,height:900});
  await page.evaluate(()=>document.documentElement.setAttribute('data-darkmode','true'));
@@ -643,6 +701,7 @@ const fs = require('node:fs');
  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),'failure fits mobile');
  await page.screenshot({path:dir+'/failure-mobile.png'});
  await page.evaluate(()=>document.documentElement.removeAttribute('data-darkmode'));
+ delete fixture.recovery;
  fixture.control={ok:true,at:Math.floor(Date.now()/1000),failures:0,delay:172};
  await error.waitFor({state:'hidden'});
  await page.locator('.stk-connected').waitFor();
@@ -696,6 +755,7 @@ const fs = require('node:fs');
  await confirmation.getByText('Серверов',{exact:true}).waitFor();
  assert.equal(await confirmation.getByText('3',{exact:true}).count(),1);
  assert.match(await confirmation.innerText(),/Новый профиль[\s\S]*Старый профиль/);
+ assert.match(await confirmation.innerText(),/Предпочтительный сервер №3/);
  assert.ok(!(await confirmation.innerText()).includes(shownVersion),'the hash is internal to this confirmation');
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,'confirmation fits mobile width');
  fixture.pending_version='e'.repeat(64);fixture.last_apply_error=null;
@@ -887,24 +947,23 @@ const fs = require('node:fs');
  await quality.screenshot({path:dir+'/quality-direct-mobile.png'});
  await page.setViewportSize({width:1440,height:1000});
  await quality.getByText('Диагностика канала',{exact:true}).click();
- // Set the entire group. A preceding successful 154 ms retry would beat 200 ms.
- const groupNodes=fixture.nodes.filter(n=>n.source_group===1);
- const names=groupNodes.map(node=>node.name);
- assert.equal(names.length,6);
- groupNodes.forEach((node,i)=>{
-   node.test={latency:[400,200,10,520,760,null][i],mbps:[80,20,100,45,38,12][i],latency_stale:i===2,speed_stale:i===2};
+ // Interleave both subscriptions. Only the expired values remain visible.
+ fixture.nodes.forEach((node,i)=>{
+   node.test={latency:[400,200,10,520,760,null,320,100,710,800,550][i],
+     mbps:[80,20,100,45,38,12,22,110,41,52,36][i],latency_stale:i===2||i===7,speed_stale:i===2||i===7,
+     latency_expired:i===7,speed_expired:i===7};
    if(i===5)node.test.latency_error='tls_failed';
  });
- const sort=page.getByRole('combobox',{name:'Сортировка'});
+ const sortedRows=page.locator('.stk-server[data-server]');
+ await sortedRows.filter({hasText:'100 мс (устарела)'}).first().waitFor();
  await page.locator('#stk-filter-toggle').click();
- await page.locator('#stk-pin').uncheck();
- await sort.selectOption('latency');
- await primaryGroup.locator('.stk-server h5').first().filter({hasText:names[1]}).waitFor();
- assert.deepEqual(await primaryGroup.locator('.stk-server h5').allTextContents(),[1,0,3,4,2,5].map(i=>names[i]));
- await sort.selectOption('speed');
- await primaryGroup.locator('.stk-server h5').first().filter({hasText:names[0]}).waitFor();
- assert.deepEqual(await primaryGroup.locator('.stk-server h5').allTextContents(),[0,3,4,1,5,2].map(i=>names[i]));
+ for(const [mode,indices] of [['latency',[7,1,6,0,3,10,8,4,9,2,5]],['speed',[7,0,9,3,8,4,10,6,1,5,2]]]){
+   await sortControl.selectOption(mode);
+   assert.deepEqual(await sortedRows.evaluateAll(rows=>rows.map(r=>r.dataset.server)),indices.map(i=>fixture.nodes[i].id));
+ }
+ await sortControl.selectOption('subscription');
  assert.equal(await secondGroup.locator('.stk-server').count(),5);
+ console.log('PASS global metric order, expired and hidden measurements');
  fixture.nodes=[];await page.getByText('Серверов пока нет.',{exact:true}).waitFor();
  await page.getByRole('button',{name:'Загрузить серверы из MAIN',exact:true}).waitFor();
  assert.equal(await page.getByRole('button',{name:'Запустить проверку',exact:true}).isDisabled(),true);
@@ -914,11 +973,26 @@ const fs = require('node:fs');
  await page.getByText('URL подписок',{exact:true}).waitFor();
  assert.equal(await page.locator('select[id$="apply_hour"] option').count(),24);
  assert.equal(await page.locator('select[id$="auto_select_hour"] option').count(),25);
- for(const id of ['stability_enabled','quarantine_enabled']){
+ for(const id of ['stability_enabled','quarantine_enabled','fast_recovery']){
    const flag=page.locator('[data-name="'+id+'"] input[type=checkbox]');
    assert.equal(await flag.count(),1);
    assert.equal(await flag.isChecked(),false,id+' is opt-in');
  }
+ const fastFlag=page.locator('[data-name=fast_recovery] input[type=checkbox]');
+ const seconds=page.locator('input[id$="failure_seconds"]');
+ const failures=page.locator('input[id$="failure_count"]');
+ const defaults=[await seconds.inputValue(),await failures.inputValue()];
+ await seconds.fill('150');
+ await failures.fill('4');
+ await fastFlag.check();
+ await seconds.waitFor({state:'hidden'});
+ await failures.waitFor({state:'hidden'});
+ await fastFlag.uncheck();
+ await seconds.waitFor({state:'visible'});
+ await failures.waitFor({state:'visible'});
+ assert.deepEqual([await seconds.inputValue(),await failures.inputValue()],['150','4']);
+ await seconds.fill(defaults[0]);
+ await failures.fill(defaults[1]);
  const speedFlag=page.locator('[data-name=auto_speed_enabled] input[type=checkbox]');
  const fullFlag=page.locator('[data-name=auto_speed_full] input[type=checkbox]');
  const speedLimit=page.locator('select[id$="auto_speed_mib"]');

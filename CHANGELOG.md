@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.5 — 2026-12-31
+
+Package `0.8.5-r2` includes the changes since v0.8.3. Reload open LuCI tabs after upgrading. If a subscription update was staged with the old identity rules, check the subscription again before applying it.
+
+- Sort cards and table rows by displayed latency (lowest first) or speed (highest first) across subscriptions, including expired measurements. Keep pinning and quarantine ordering in subscription order.
+- Preserve exact connections and stage new identities for rotated namesakes. Respect automatic exclusions and recover the previous preference on rollback.
+- Show the scheduled window and warn when the preferred server will disappear. Distinguish probe totals from server counts.
+- Start an enabled but inactive cron service after installing the schedule. Record preparation failures in the scheduler log.
+- Add optional 15-second active route checks and verify saved reserves before refreshing the subscription in fast recovery mode.
+- Hold off automatic return to a recently failed server for an hour when fast recovery, stability or quarantine is enabled. Keep it available for emergencies.
+- Show the latest 16 confirmed outages and their WAN, DNS, router HTTPS and VPN observations in History.
+- Honor preferred and explicitly ordered reserve servers before automatic latency ranking during recovery.
+- Use the same bounded median of HTTPS response times for single and group site checks. Show sample counts, timeouts and HTTP refusals.
+- Tap a card or table row to open the server dialog. Keep scrolling, marking and switching independent of opening the dialog.
+
 ## 0.8.3 — 2026-12-26
 
 This release includes the changes since 0.6.3. Refresh open LuCI tabs after upgrading.

@@ -195,6 +195,58 @@ def continuing_scan():
  """)
  check('continuing_scan_checks_active_and_reserve_before_due_fetch',
        result['events']==['active','reserve','fetch'] and result['cursor']==1 and result['seen']==1)
+def fast_recovery(state, start_exit, endpoint, main):
+ # Use wall time and the same two task invocations as cron. Also make a
+ # separate HTTPS request through the real mixed listener before and after.
+ check('stale_fast_tick_disabled',l.task('health','fast').get('disabled'))
+ l.uci('podkop_tools.main.fast_recovery',1)
+ samples=[]
+ state['mode']='hang'
+ try:
+  for run in range(3):
+   l.task('select',main)
+   before=l.fingerprint();pid=l.pid()
+   assert l.main_connected(endpoint)
+   state['on_sub']=lambda:None
+   began=time.monotonic()
+   start_exit([14501,14503])
+   assert not l.main_connected(endpoint), 'the active route must actually fail'
+   for offset,args in [(10,['fast']),(25,[]),(40,['fast'])]:
+    time.sleep(max(0,began+offset-time.monotonic()))
+    assert l.task('health',*args)['ok']
+    if offset<40:
+     assert l.public()['selected_id']==main and 'on_sub' in state
+   assert l.main_connected(endpoint)
+   elapsed=time.monotonic()-began
+   print('FAST recovery seconds',round(elapsed,3),flush=True)
+   samples.append(round(elapsed,3))
+   view=l.public();outage=l.task('history')['outages'][0]
+   check('saved_reserve_without_fetch_'+str(run),30<=elapsed<=60 and 'on_sub' in state and
+         view['selected_id']!=main and view['preferred_id']==main and l.pid()==pid and l.fingerprint()==before)
+   check('outage_identifies_failed_route_'+str(run),outage['id']==main and outage['reason']=='vpn' and
+         outage['direct'] and not outage['vpn'] and outage['switched'] and outage['ended_at']>=outage['at'] and
+         outage['at']-outage['first_failed']>=28 and outage['dns'] is None)
+   check('recent_failure_blocks_return_'+str(run),
+         next(n for n in view['nodes'] if n['id']==main)['quarantine_until']==outage['at']+3600)
+   start_exit([14501,14502,14503])
+  # Let the usual failback conditions pass while the failed server is back.
+  driver("""
+  let st=state_seed(),m=selection_journal(),id=m.preferred_id,now=time(),n=filter(st.nodes,n=>n.id==id)[0];
+  m.last_switch=now-901;m.transitions=[];save(BASE+'/selection.json',m);
+  save(TMP+'/health-v2.json',{endpoint:health_endpoint(),boot:trim(fs.readfile('/proc/sys/kernel/random/boot_id')),
+      at:now-60,preferred_at:now-60,cursor:0,records:{[id]:{key:hash(canonical(n.outbound)),ok:true,
+      at:now-60,successes:4,success_since:now-900}}});
+  print('{}');
+  """)
+  l.task('health')
+  check('recently_failed_preferred_cannot_bypass_quarantine',l.public()['selected_id']!=main)
+  l.task('select',main)
+  check('manual_return_remains_available',l.public()['selected_id']==main)
+ finally:
+  state.pop('on_sub',None);state['mode']='valid'
+  l.uci('podkop_tools.main.fast_recovery',0)
+ return samples
+
 def custom(state,start_exit,endpoint):
  nodes=l.public()['nodes'];main=nodes[1]['id'];other=nodes[0]['id']
  check('local_probe_error_is_unknown',driver("get_through=function(out,url,path,seconds,cap){die('probe_start_failed');};print(sprintf('%J',{ok:strict_probe({outbound:{type:'direct'}},5)}));")['ok'] is None)
@@ -205,6 +257,7 @@ def custom(state,start_exit,endpoint):
  speed_selection_contracts()
  l.task('select',main)
  recovered_main(14502,main,start_exit)
+ rapid=fast_recovery(state,start_exit,endpoint,main)
  l.task('select',main);before=l.fingerprint();pid=l.pid();t=time.monotonic();l.task('health')
  check('ordinary_two_probes_no_reload',l.fingerprint()==before and l.pid()==pid and time.monotonic()-t<15)
  check('ordinary_records_two_samples',sum(len(read('/tmp/podkop-tools/history/'+f)) for f in l.dex('ls','/tmp/podkop-tools/history').stdout.split() if f.endswith('.json'))>=2)
@@ -316,4 +369,5 @@ def custom(state,start_exit,endpoint):
  rules=read('/etc/sing-box/config.json')['route']['rules'];check('apply_rollback_preserve_effective_exclusion',any(r.get('outbound')=='direct-out' and 'steam_direct' in str(r) for r in rules))
  # Back-to-back restores do not reload or change the adopted choice.
  before=l.fingerprint();pid=l.pid();l.task('restore');l.task('restore');check('boot_restore_never_reloads_healthy_runtime',before==l.fingerprint() and pid==l.pid())
- (l.LAB/'v020-results.json').write_text(json.dumps({'passed':passed,'hung_probe_seconds':hung_elapsed,'unavailable_subscription_recovery_seconds':elapsed},indent=2)+'\n')
+ (l.LAB/'v020-results.json').write_text(json.dumps({'passed':passed,'hung_probe_seconds':hung_elapsed,
+     'unavailable_subscription_recovery_seconds':elapsed,'fast_recovery_seconds':rapid},indent=2)+'\n')
